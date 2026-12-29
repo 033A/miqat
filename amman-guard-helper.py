@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""Privileged helper for Amman Schedule System-Level Content Guard.
+
+Runs via pkexec to manage:
+  - Marked block inside /etc/hosts (atomic write, preserves all other lines)
+  - NetworkManager DNS provider filtering (Cloudflare Family / CleanBrowsing)
+
+Zero third-party dependencies (Python stdlib only).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HOSTS_PATH = Path("/etc/hosts")
+HOSTS_START_MARKER = "# AMMAN-SCHEDULE-BLOCK-START"
+HOSTS_END_MARKER = "# AMMAN-SCHEDULE-BLOCK-END"
+
+DNS_PROVIDERS: dict[str, dict] = {
+    "cloudflare_family": {
+        "label": "Cloudflare Family (1.1.1.3 — Malware & Adult)",
+        "ipv4": ["1.1.1.3", "1.0.0.3"],
+        "ipv6": ["2606:4700:4700::1113", "2606:4700:4700::1003"],
+    },
+    "cleanbrowsing_adult": {
+        "label": "CleanBrowsing Adult Filter (185.228.168.10)",
+        "ipv4": ["185.228.168.10", "185.228.169.11"],
+        "ipv6": ["2a0d:2a00:1::1", "2a0d:2a00:2::1"],
+    },
+    "none": {
+        "label": "System Default (Unfiltered)",
+        "ipv4": [],
+        "ipv6": [],
+    },
+}
+
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$"
+)
+_RESERVED_HOSTS = {"localhost", "localhost.localdomain", "local"}
+_MAX_DOMAINS_FILE_BYTES = 5 * 1024 * 1024
+
+
+def validate_domain(raw: str) -> str | None:
+    """Strictly validate and normalize a bare lowercase hostname, or return None."""
+    if not isinstance(raw, str):
+        return None
+    if any(ch in raw for ch in ("\r", "\n", "\x00", "\t")):
+        return None
+    text = raw.strip()
+    if not text or text.startswith("#"):
+        return None
+    if " " in text or "*" in text or "@" in text:
+        return None
+
+    candidate = text if "://" in text else f"http://{text}"
+    try:
+        parsed = urlsplit(candidate)
+        host = parsed.hostname
+    except ValueError:
+        return None
+    if not host:
+        return None
+
+    host = host.rstrip(".").lower()
+    if host.startswith("www."):
+        stripped = host[4:]
+        if "." in stripped:
+            host = stripped
+
+    if host in _RESERVED_HOSTS:
+        return None
+
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+
+    if not _HOSTNAME_RE.match(host):
+        return None
+    return host
+
+
+def validate_connection_name(conn: str) -> str:
+    """Reject empty, flag-like, or control-character NetworkManager connection names."""
+    if not isinstance(conn, str):
+        raise ValueError("Invalid connection name.")
+    if any(ch in conn for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Connection name contains control characters.")
+    cleaned = conn.strip()
+    if not cleaned:
+        raise ValueError("Connection name cannot be empty.")
+    if cleaned.startswith("-"):
+        raise ValueError("Connection name cannot start with '-'.")
+    return cleaned
+
+
+def validate_provider(provider: str) -> str:
+    """Strictly validate DNS provider key against DNS_PROVIDERS."""
+    if provider not in DNS_PROVIDERS:
+        valid = ", ".join(DNS_PROVIDERS.keys())
+        raise ValueError(f"Unknown DNS provider '{provider}'. Valid: {valid}")
+    return provider
+
+
+def load_domains_file(path_str: str) -> list[str]:
+    """Read and strictly validate domains from a text file (one per line)."""
+    path = Path(path_str)
+    if not path.is_file():
+        raise ValueError(f"Domains file not found: {path}")
+    size = path.stat().st_size
+    if size > _MAX_DOMAINS_FILE_BYTES:
+        raise ValueError("Domains file exceeds maximum allowed size.")
+
+    raw_text = path.read_text(encoding="utf-8")
+    seen: set[str] = set()
+    for lineno, line in enumerate(raw_text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        domain = validate_domain(stripped)
+        if domain is None:
+            raise ValueError(f"Invalid domain on line {lineno}: {stripped!r}")
+        seen.add(domain)
+
+    if not seen:
+        raise ValueError("Domains file contains no valid domains.")
+    return sorted(seen)
+
+
+def render_hosts_block(domains: list[str], newline: str = "\n") -> str:
+    """Render marked hosts block with both apex and www. entries."""
+    unique: set[str] = set()
+    for d in domains:
+        norm = validate_domain(d)
+        if norm:
+            unique.add(norm)
+    lines = [HOSTS_START_MARKER]
+    for domain in sorted(unique):
+        lines.append(f"0.0.0.0 {domain}")
+        lines.append(f"0.0.0.0 www.{domain}")
+    lines.append(HOSTS_END_MARKER)
+    return newline.join(lines)
+
+
+def _find_marker_span(lines: list[str]) -> tuple[int, int] | None:
+    """Return (start_idx, end_idx) inclusive for a valid marker pair, or None."""
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        if stripped == HOSTS_START_MARKER and start_idx is None:
+            start_idx = idx
+        elif stripped == HOSTS_END_MARKER and start_idx is not None:
+            return (start_idx, idx)
+    return None
+
+
+def apply_hosts_block(existing_text: str, domains: list[str]) -> str:
+    """Idempotently replace marked block or append at end; preserve all other lines verbatim."""
+    newline = "\r\n" if "\r\n" in existing_text else "\n"
+    block_text = render_hosts_block(domains, newline=newline)
+    block_lines = block_text.splitlines(keepends=True)
+    # Ensure final marker line carries newline terminator
+    block_lines = [ln if ln.endswith(("\n", "\r\n")) else ln + newline for ln in block_lines]
+
+    if not existing_text:
+        return "".join(block_lines)
+
+    lines = existing_text.splitlines(keepends=True)
+    span = _find_marker_span(lines)
+    if span is not None:
+        start_idx, end_idx = span
+        # Preserve original end-line newline style if present
+        if not lines[end_idx].endswith(("\n", "\r\n")):
+            block_lines[-1] = block_lines[-1].rstrip("\r\n")
+        return "".join(lines[:start_idx] + block_lines + lines[end_idx + 1 :])
+
+    # Append new block with a single blank separator line
+    prefix = list(lines)
+    if prefix and not prefix[-1].endswith(("\n", "\r\n")):
+        prefix[-1] = prefix[-1] + newline
+    prefix.append(newline)
+    return "".join(prefix + block_lines)
+
+
+def remove_hosts_block(existing_text: str) -> str:
+    """Remove only the marked block (and the single blank separator line before it)."""
+    if not existing_text:
+        return existing_text
+    lines = existing_text.splitlines(keepends=True)
+    span = _find_marker_span(lines)
+    if span is None:
+        return existing_text
+
+    start_idx, end_idx = span
+    cut_start = start_idx
+    if cut_start > 0 and lines[cut_start - 1] in ("\n", "\r\n"):
+        cut_start -= 1
+    return "".join(lines[:cut_start] + lines[end_idx + 1 :])
+
+
+def write_hosts_atomic(content: str, hosts_path: Path = HOSTS_PATH) -> None:
+    """Atomically replace hosts_path using a temp file in the same directory."""
+    parent = hosts_path.parent
+    fd, tmp_name = tempfile.mkstemp(prefix=".hosts.amman.", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, hosts_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    if hosts_path == HOSTS_PATH:
+        restorecon = shutil.which("restorecon")
+        if restorecon:
+            try:
+                subprocess.run(
+                    [restorecon, str(hosts_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+
+
+def cmd_apply_hosts(domains_file: str, hosts_path: Path = HOSTS_PATH) -> str:
+    domains = load_domains_file(domains_file)
+    existing = hosts_path.read_text(encoding="utf-8") if hosts_path.exists() else ""
+    updated = apply_hosts_block(existing, domains)
+    write_hosts_atomic(updated, hosts_path=hosts_path)
+
+    verified = hosts_path.read_text(encoding="utf-8") if hosts_path.exists() else ""
+    if HOSTS_START_MARKER not in verified or HOSTS_END_MARKER not in verified:
+        raise RuntimeError(
+            f"Verification failed: {HOSTS_START_MARKER} marker missing in {hosts_path} after write."
+        )
+    return f"Applied & verified {len(domains)} blocked domains ({len(domains) * 2} entries) in {hosts_path}."
+
+
+def cmd_remove_hosts(hosts_path: Path = HOSTS_PATH) -> str:
+    if not hosts_path.exists():
+        return f"{hosts_path} does not exist."
+    existing = hosts_path.read_text(encoding="utf-8")
+    updated = remove_hosts_block(existing)
+    if updated == existing:
+        return "No Amman Schedule block found in /etc/hosts."
+    write_hosts_atomic(updated, hosts_path=hosts_path)
+
+    verified = hosts_path.read_text(encoding="utf-8") if hosts_path.exists() else ""
+    if HOSTS_START_MARKER in verified:
+        raise RuntimeError(
+            f"Verification failed: {HOSTS_START_MARKER} marker still present in {hosts_path} after removal."
+        )
+    return f"Removed & verified Amman Schedule block cleared from {hosts_path}."
+
+
+def _run_nmcli(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["nmcli", *args],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+
+def _split_nmcli_terse(line: str) -> list[str]:
+    """Split a nmcli -t line on unescaped colons."""
+    parts: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+_IGNORED_NM_TYPES = {
+    "loopback",
+    "bridge",
+    "tun",
+    "tap",
+    "veth",
+    "docker",
+    "dummy",
+    "vlan",
+}
+_PREFERRED_NM_TYPES = {"802-11-wireless", "802-3-ethernet", "wifi", "ethernet"}
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def find_active_connection_uuid() -> tuple[str, str]:
+    """Return (uuid, device) for the primary active NetworkManager connection."""
+    proc = _run_nmcli(["-t", "-f", "UUID,DEVICE,TYPE", "con", "show", "--active"])
+    preferred: list[tuple[str, str]] = []
+    fallback: list[tuple[str, str]] = []
+
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            fields = _split_nmcli_terse(line)
+            if len(fields) < 3:
+                continue
+            uuid, dev, ctype = fields[0].strip(), fields[1].strip(), fields[2].strip().lower()
+            if not uuid or not dev or dev in ("--", "lo"):
+                continue
+            if ctype in _PREFERRED_NM_TYPES:
+                preferred.append((uuid, dev))
+            elif ctype not in _IGNORED_NM_TYPES:
+                fallback.append((uuid, dev))
+    else:
+        proc2 = _run_nmcli(["-t", "-f", "UUID,DEVICE", "con", "show", "--active"])
+        if proc2.returncode != 0:
+            detail = proc2.stderr.strip() or proc2.stdout.strip() or "nmcli failed."
+            raise RuntimeError(f"Could not query active connections: {detail}")
+        for line in proc2.stdout.splitlines():
+            fields = _split_nmcli_terse(line)
+            if len(fields) < 2:
+                continue
+            uuid, dev = fields[0].strip(), fields[1].strip()
+            if not uuid or not dev or dev in ("--", "lo"):
+                continue
+            fallback.append((uuid, dev))
+
+    if preferred:
+        return preferred[0]
+    if fallback:
+        return fallback[0]
+    raise RuntimeError("No active non-loopback NetworkManager connection found.")
+
+
+def resolve_target_uuid(conn_arg: str) -> str:
+    """Resolve 'auto', a connection name, or a UUID to the exact active connection UUID."""
+    conn = validate_connection_name(conn_arg)
+    if conn.lower() == "auto":
+        uuid, _dev = find_active_connection_uuid()
+        return uuid
+
+    proc = _run_nmcli(["-t", "-f", "UUID,NAME,DEVICE", "con", "show", "--active"])
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            fields = _split_nmcli_terse(line)
+            if len(fields) < 3:
+                continue
+            uuid, name, dev = fields[0].strip(), fields[1].strip(), fields[2].strip()
+            if not uuid or dev in ("", "--", "lo"):
+                continue
+            if uuid == conn or name == conn:
+                return uuid
+
+    if _UUID_RE.match(conn):
+        return conn
+    return conn
+
+
+def _flush_dns_cache() -> None:
+    resolvectl = shutil.which("resolvectl")
+    if not resolvectl:
+        return
+    try:
+        subprocess.run(
+            [resolvectl, "flush-caches"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def _bring_connection_up(uuid: str) -> tuple[bool, str]:
+    proc = _run_nmcli(["con", "up", uuid])
+    if proc.returncode == 0:
+        return True, f"Reactivated connection {uuid}"
+    detail = proc.stderr.strip() or proc.stdout.strip() or f"nmcli con up {uuid} failed."
+    return False, detail
+
+
+def cmd_set_dns(conn_raw: str, provider_raw: str) -> str:
+    provider = validate_provider(provider_raw)
+    uuid = resolve_target_uuid(conn_raw)
+    if provider == "none":
+        return cmd_clear_dns(uuid)
+
+    info = DNS_PROVIDERS[provider]
+    v4 = " ".join(info["ipv4"])
+    v6 = " ".join(info["ipv6"])
+
+    mod = _run_nmcli([
+        "con", "mod", uuid,
+        "ipv4.dns", v4,
+        "ipv4.ignore-auto-dns", "yes",
+        "ipv6.dns", v6,
+        "ipv6.ignore-auto-dns", "yes",
+    ])
+    note = ""
+    if mod.returncode != 0:
+        err = (mod.stderr or mod.stdout).strip()
+        if "ipv6" in err.lower():
+            mod = _run_nmcli([
+                "con", "mod", uuid,
+                "ipv4.dns", v4,
+                "ipv4.ignore-auto-dns", "yes",
+            ])
+            note = " (IPv4 only; IPv6 unavailable)"
+        if mod.returncode != 0:
+            raise RuntimeError(mod.stderr.strip() or mod.stdout.strip() or "nmcli con mod failed.")
+
+    ok, detail = _bring_connection_up(uuid)
+    if not ok:
+        raise RuntimeError(f"DNS saved on UUID {uuid}, but 'nmcli con up' failed: {detail}")
+    _flush_dns_cache()
+    return f"Set DNS [{v4}] on UUID {uuid} ({info['label']}){note}."
+
+
+def cmd_clear_dns(conn_raw: str) -> str:
+    uuid = resolve_target_uuid(conn_raw)
+    mod = _run_nmcli([
+        "con", "mod", uuid,
+        "ipv4.dns", "",
+        "ipv4.ignore-auto-dns", "no",
+        "ipv6.dns", "",
+        "ipv6.ignore-auto-dns", "no",
+    ])
+    if mod.returncode != 0:
+        err = (mod.stderr or mod.stdout).strip()
+        if "ipv6" in err.lower():
+            mod = _run_nmcli([
+                "con", "mod", uuid,
+                "ipv4.dns", "",
+                "ipv4.ignore-auto-dns", "no",
+            ])
+        if mod.returncode != 0:
+            raise RuntimeError(mod.stderr.strip() or mod.stdout.strip() or "nmcli con mod failed.")
+
+    ok, detail = _bring_connection_up(uuid)
+    if not ok:
+        raise RuntimeError(f"DNS cleared on UUID {uuid}, but 'nmcli con up' failed: {detail}")
+    _flush_dns_cache()
+    return f"Restored automatic DHCP DNS on UUID {uuid}."
+
+
+def _usage() -> str:
+    return (
+        "Usage:\n"
+        "  amman-guard-helper.py apply-hosts <domains_file>\n"
+        "  amman-guard-helper.py remove-hosts\n"
+        "  amman-guard-helper.py set-dns <provider>\n"
+        "  amman-guard-helper.py set-dns <uuid|connection_name|auto> <provider>\n"
+        "  amman-guard-helper.py clear-dns\n"
+        "  amman-guard-helper.py clear-dns <uuid|connection_name|auto>\n"
+        "  amman-guard-helper.py apply-all <domains_file> <uuid|connection_name|auto> <provider>\n"
+        "  amman-guard-helper.py remove-all <uuid|connection_name|auto>"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args:
+        print(_usage(), file=sys.stderr)
+        return 2
+
+    cmd = args[0]
+    try:
+        if cmd == "apply-hosts" and len(args) == 2:
+            print(cmd_apply_hosts(args[1]))
+            return 0
+        if cmd == "remove-hosts" and len(args) == 1:
+            print(cmd_remove_hosts())
+            return 0
+        if cmd == "set-dns" and len(args) == 2:
+            print(cmd_set_dns("auto", args[1]))
+            return 0
+        if cmd == "set-dns" and len(args) == 3:
+            print(cmd_set_dns(args[1], args[2]))
+            return 0
+        if cmd == "clear-dns" and len(args) == 1:
+            print(cmd_clear_dns("auto"))
+            return 0
+        if cmd == "clear-dns" and len(args) == 2:
+            print(cmd_clear_dns(args[1]))
+            return 0
+        if cmd == "apply-all" and len(args) == 4:
+            msgs = [
+                cmd_apply_hosts(args[1]),
+                cmd_set_dns(args[2], args[3]),
+            ]
+            print("\n".join(msgs))
+            return 0
+        if cmd == "remove-all" and len(args) == 2:
+            errors: list[str] = []
+            msgs: list[str] = []
+            try:
+                msgs.append(cmd_remove_hosts())
+            except Exception as exc:
+                errors.append(str(exc))
+            try:
+                msgs.append(cmd_clear_dns(args[1]))
+            except Exception as exc:
+                errors.append(str(exc))
+            if msgs:
+                print("\n".join(msgs))
+            if errors:
+                print("\n".join(errors), file=sys.stderr)
+                return 1
+            return 0
+
+        print(_usage(), file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

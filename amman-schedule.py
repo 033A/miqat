@@ -1,0 +1,1905 @@
+#!/usr/bin/env python3
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import urllib.request
+import wave
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from content_blocker import ContentGuardTab, ensure_guard_config
+from focus_lock import (
+    FocusHudPill,
+    KWinFocusManager,
+    PreLockInTab,
+    WindowPickerDialog,
+    collect_rules,
+    confirm_early_unlock,
+    ensure_workspace_config,
+    get_block_workplace_ids,
+    window_matches_rules,
+)
+from scheduler_engine import (
+    Recommendation,
+    SolvedDay,
+    default_tasks,
+    ensure_tasks_config,
+    fmt_min,
+    generate_recommendations,
+    parse_hhmm,
+    solve_day,
+)
+from timeline_ui import (
+    CollisionBanner,
+    PrayerTimelineWidget,
+    RecommendationBanner,
+    SeasonPreviewBar,
+    TaskEditorDialog,
+)
+from updater import (
+    APP_VERSION,
+    DEFAULT_GITHUB_REPO,
+    ReleaseInfo,
+    UpdateBanner,
+    UpdateChecker,
+    UpdateInstaller,
+    has_backup,
+    rollback_last_update,
+    should_auto_check,
+)
+from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QSystemTrayIcon,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+APP_DIR = Path.home() / ".local" / "share" / "amman-schedule"
+DATA_FILE = APP_DIR / "data.json"
+CACHE_FILE = APP_DIR / "prayer_cache.json"
+WORK_CHIME = APP_DIR / "work_chime.wav"
+REST_CHIME = APP_DIR / "rest_chime.wav"
+
+AMMAN_LAT = 31.9539
+AMMAN_LON = 35.9106
+AMMAN_TZ = 3.0  # Permanent UTC+3
+
+DEFAULT_SETTINGS = {
+    "notifications": True,
+    "lead_minutes": 5,
+    "rl_cutoff_alert": True,
+    "sound_enabled": True,
+    "minimize_to_tray": True,
+    "offsets": {"Fajr": 0, "Dhuhr": 0, "Asr": 0, "Maghrib": 0, "Isha": 0},
+    "pomo_work": 25,
+    "pomo_rest": 5,
+    "pomo_long": 15,
+    "pomo_cycles": 4,
+    "update_repo": DEFAULT_GITHUB_REPO,
+    "auto_check_updates": True,
+    "last_update_check": None,
+}
+
+QSS = """
+QMainWindow, QWidget {
+    background-color: #0e131b;
+    color: #e5e9f0;
+    font-family: "Noto Sans", "Inter", sans-serif;
+    font-size: 13px;
+}
+QTabWidget::pane {
+    border: 1px solid #263246;
+    border-radius: 10px;
+    background: #121824;
+    padding: 6px;
+}
+QTabBar::tab {
+    background: #151c28;
+    color: #94a3b8;
+    padding: 7px 14px;
+    margin-right: 4px;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    font-weight: 600;
+    font-size: 12.5px;
+}
+QTabBar::tab:hover {
+    background: #1b2434;
+    color: #e2e8f0;
+}
+QTabBar::tab:selected {
+    background: #1e2a3d;
+    color: #38bdf8;
+    border-color: #263246;
+    border-bottom: 2px solid #38bdf8;
+}
+QFrame#card {
+    background-color: #151c28;
+    border: 1px solid #263246;
+    border-radius: 10px;
+}
+QFrame#activeCard {
+    background-color: #1a283d;
+    border: 1.5px solid #38bdf8;
+    border-radius: 10px;
+}
+QFrame#heroCard {
+    background-color: #131d2c;
+    border: 1px solid #263850;
+    border-radius: 10px;
+}
+QPushButton {
+    background-color: #1b2434;
+    color: #e2e8f0;
+    border: 1px solid #2d3c54;
+    border-radius: 7px;
+    padding: 5px 11px;
+    font-weight: 600;
+    font-size: 12.5px;
+}
+QPushButton:hover {
+    background-color: #243147;
+    border-color: #415575;
+}
+QPushButton:pressed {
+    background-color: #162030;
+}
+QPushButton:disabled {
+    background-color: #141a24;
+    color: #64748b;
+    border-color: #222c3c;
+}
+QPushButton#primary {
+    background-color: #0284c7;
+    border-color: #0ea5e9;
+    color: #ffffff;
+}
+QPushButton#primary:hover {
+    background-color: #0369a1;
+}
+QPushButton#primary:disabled {
+    background-color: #13394f;
+    border-color: #1d4e6b;
+    color: #94a3b8;
+}
+QPushButton#accent {
+    background-color: #059669;
+    border-color: #10b981;
+    color: #ffffff;
+}
+QPushButton#accent:hover {
+    background-color: #047857;
+}
+QPushButton#warn {
+    background-color: #b45309;
+    border-color: #f59e0b;
+    color: #ffffff;
+}
+QPushButton#warn:hover {
+    background-color: #92400e;
+}
+QLineEdit, QTextEdit, QSpinBox, QComboBox {
+    background-color: #0e131b;
+    color: #e2e8f0;
+    border: 1px solid #263246;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QComboBox:focus {
+    border-color: #38bdf8;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 18px;
+}
+QProgressBar {
+    background-color: #1b2434;
+    border: none;
+    border-radius: 2px;
+    max-height: 4px;
+    min-height: 4px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background-color: #38bdf8;
+    border-radius: 2px;
+}
+QScrollArea {
+    border: none;
+    background: transparent;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 2px 0;
+}
+QScrollBar::handle:vertical {
+    background: #2b384e;
+    border-radius: 4px;
+    min-height: 28px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #3d506e;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+QCheckBox {
+    spacing: 7px;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid #475569;
+    background: #0e131b;
+}
+QCheckBox::indicator:checked {
+    background: #10b981;
+    border-color: #10b981;
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Utilities: Audio, Notifications, Prayer Calculations
+# ---------------------------------------------------------------------------
+
+def ensure_chimes():
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    if not WORK_CHIME.exists():
+        _write_chime(WORK_CHIME, [(523.25, 0.16), (659.25, 0.16), (783.99, 0.28)])
+    if not REST_CHIME.exists():
+        _write_chime(REST_CHIME, [(659.25, 0.18), (523.25, 0.30)])
+
+
+def _write_chime(path: Path, notes: list[tuple[float, float]]):
+    rate = 22050
+    frames = bytearray()
+    for freq, dur in notes:
+        n = int(rate * dur)
+        for i in range(n):
+            t = i / rate
+            env = min(1.0, i / 400.0) * max(0.0, 1.0 - (i / n) ** 1.6)
+            val = int(14000 * env * math.sin(2.0 * math.pi * freq * t))
+            frames += struct.pack("<h", val)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(frames)
+
+
+def play_chime(kind: str = "work"):
+    path = str(WORK_CHIME if kind == "work" else REST_CHIME)
+    for player in (["pw-play", path], ["paplay", path], ["aplay", "-q", path]):
+        try:
+            subprocess.Popen(player, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except FileNotFoundError:
+            continue
+
+
+def send_desktop_notification(title: str, body: str, urgency: str = "normal", tray=None):
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "Amman Schedule", "-u", urgency, title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        if tray:
+            tray.showMessage(title, body, QSystemTrayIcon.MessageIcon.Information, 6000)
+
+
+def calc_amman_solar_fallback(d: date) -> dict[str, int]:
+    """Astronomical fallback for Amman, Jordan (18 deg Fajr/Isha, Shafi'i Asr)."""
+    doy = d.timetuple().tm_yday
+    b = 2.0 * math.pi * (doy - 81) / 365.0
+    eot = 9.87 * math.sin(2 * b) - 7.53 * math.cos(b) - 1.5 * math.sin(b)
+    decl = math.asin(math.sin(math.radians(23.44)) * math.sin(b))
+    lat = math.radians(AMMAN_LAT)
+    noon = 12.0 + AMMAN_TZ - (AMMAN_LON / 15.0) - (eot / 60.0)
+
+    def ha(alt_deg: float) -> float:
+        cos_h = (math.sin(math.radians(alt_deg)) - math.sin(lat) * math.sin(decl)) / (
+            math.cos(lat) * math.cos(decl)
+        )
+        cos_h = max(-1.0, min(1.0, cos_h))
+        return math.degrees(math.acos(cos_h)) / 15.0
+
+    asr_alt = math.degrees(math.atan(1.0 / (1.0 + math.tan(abs(lat - decl)))))
+    return {
+        "Fajr": round((noon - ha(-18.0)) * 60),
+        "Sunrise": round((noon - ha(-0.833)) * 60),
+        "Dhuhr": round(noon * 60),
+        "Asr": round((noon + ha(asr_alt)) * 60),
+        "Maghrib": round((noon + ha(-0.833)) * 60),
+        "Isha": round((noon + ha(-18.0)) * 60),
+    }
+
+
+class PrayerFetcher(QThread):
+    fetched = pyqtSignal(str, dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, target_date: date):
+        super().__init__()
+        self.target_date = target_date
+
+    def run(self):
+        iso = self.target_date.isoformat()
+        ddmmyyyy = self.target_date.strftime("%d-%m-%Y")
+        url = (
+            f"https://api.aladhan.com/v1/timingsByCity/{ddmmyyyy}"
+            "?city=Amman&country=Jordan&method=23"
+        )
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "AmmanScheduleQt/1.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            t = payload["data"]["timings"]
+            parsed = {
+                k: parse_hhmm(t[k])
+                for k in ("Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha")
+            }
+            self.fetched.emit(iso, parsed)
+        except Exception as exc:
+            self.failed.emit(f"{iso}: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Schedule Builder
+# ---------------------------------------------------------------------------
+
+def build_schedule(d: date, prayers: dict[str, int], day_mode: str = "auto") -> tuple[list[dict], list[str]]:
+    """Backward-compatible wrapper delegating to scheduler_engine.solve_day()."""
+    weekday_override = None
+    if day_mode == "uni":
+        weekday_override = 0
+    elif day_mode == "open":
+        weekday_override = 1
+    solved = solve_day(d, prayers, default_tasks(), weekday_override=weekday_override)
+    return solved.blocks, solved.badges
+
+
+# ---------------------------------------------------------------------------
+# Tray Icon Helper
+# ---------------------------------------------------------------------------
+
+def create_app_icon() -> QIcon:
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QColor("#0f172a"))
+    p.setPen(QColor("#38bdf8"))
+    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#38bdf8"))
+    p.drawEllipse(16, 14, 34, 34)
+    p.setBrush(QColor("#0f172a"))
+    p.drawEllipse(25, 11, 30, 30)
+    p.end()
+    return QIcon(pm)
+
+
+# ---------------------------------------------------------------------------
+# Main Window
+# ---------------------------------------------------------------------------
+
+class AmmanScheduleApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        ensure_chimes()
+        self.setWindowTitle("Amman Prayer-Anchored Schedule")
+        self.setMinimumSize(820, 620)
+        self.app_icon = create_app_icon()
+        self.setWindowIcon(self.app_icon)
+
+        self._force_quit = False
+        self._tray_hint_shown = False
+        self._notified_keys: set[str] = set()
+        self._fetch_thread: PrayerFetcher | None = None
+        self._update_checker: UpdateChecker | None = None
+        self._update_installer: UpdateInstaller | None = None
+        self._available_release: ReleaseInfo | None = None
+        self._last_tick_min: int = -1
+        self._last_tray_tip: str = ""
+
+        self.data = self._load_data()
+        ensure_workspace_config(self.data)
+        migrated_tasks = ensure_tasks_config(self.data)
+        migrated_guard = ensure_guard_config(self.data)
+        if migrated_tasks or migrated_guard:
+            self._save_data()
+        self.prayer_cache = self._load_cache()
+        self.selected_date = date.today()
+        self.day_mode = "auto"
+        self.current_blocks: list[dict] = []
+        self.current_solved: SolvedDay | None = None
+        self.current_recommendations: list[Recommendation] = []
+        self.dismissed_rec_ids: set[str] = set()
+        self.today_blocks: list[dict] = []
+        self.today_prayers: dict[str, int] = {}
+
+        # Pomodoro state
+        s = self.data["settings"]
+        self.pomo_phase = "work"  # work | rest | long
+        self.pomo_running = False
+        self.pomo_cycle = 1
+        self.pomo_total_sec = s["pomo_work"] * 60
+        self.pomo_left_sec = self.pomo_total_sec
+        self.pomo_linked_block: tuple[str, str] | None = None  # (id, title)
+        self.focus_lock = KWinFocusManager(self)
+        self.focus_hud = FocusHudPill(on_unlock=self._request_early_unlock)
+        self.focus_strict_unlock = False
+        self._locked_titles: list[str] = []
+
+        self._setup_tray()
+        self._build_ui()
+        self._load_date(self.selected_date)
+        self._refresh_today_prayers()
+
+        self.ticker = QTimer(self)
+        self.ticker.timeout.connect(self._on_tick)
+        self.ticker.start(1000)
+        self._on_tick()
+
+        self._startup_update_timer = QTimer(self)
+        self._startup_update_timer.setSingleShot(True)
+        self._startup_update_timer.timeout.connect(self._maybe_auto_check_updates)
+        self._startup_update_timer.start(5000)
+
+    # ---------------- Storage ----------------
+
+    def _load_data(self) -> dict:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        if DATA_FILE.exists():
+            try:
+                d = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+                d.setdefault("days", {})
+                d.setdefault("settings", {})
+                for k, v in DEFAULT_SETTINGS.items():
+                    d["settings"].setdefault(k, v if not isinstance(v, dict) else dict(v))
+                return d
+            except Exception:
+                pass
+        return {"days": {}, "settings": json.loads(json.dumps(DEFAULT_SETTINGS))}
+
+    def _save_data(self):
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        DATA_FILE.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def _load_cache(self) -> dict:
+        if CACHE_FILE.exists():
+            try:
+                return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {}
+
+    def _save_cache(self):
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        CACHE_FILE.write_text(json.dumps(self.prayer_cache, indent=2), encoding="utf-8")
+
+    def _day_record(self, iso: str) -> dict:
+        return self.data["days"].setdefault(
+            iso, {"done": {}, "notes": {}, "reflection": "", "focus_min": 0}
+        )
+
+    def _apply_offsets(self, raw: dict[str, int]) -> dict[str, int]:
+        offs = self.data["settings"]["offsets"]
+        out = dict(raw)
+        for k in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"):
+            out[k] = raw[k] + int(offs.get(k, 0))
+        return out
+
+    def _get_prayers_sync(self, d: date) -> tuple[dict[str, int], bool]:
+        iso = d.isoformat()
+        if iso in self.prayer_cache:
+            return self._apply_offsets(self.prayer_cache[iso]), True
+        return self._apply_offsets(calc_amman_solar_fallback(d)), False
+
+    def _fetch_prayers_async(self, d: date):
+        iso = d.isoformat()
+        if iso in self.prayer_cache:
+            return
+        if self._fetch_thread and self._fetch_thread.isRunning():
+            return
+        self._fetch_thread = PrayerFetcher(d)
+        self._fetch_thread.fetched.connect(self._on_prayers_fetched)
+        self._fetch_thread.start()
+
+    def _on_prayers_fetched(self, iso: str, parsed: dict):
+        self.prayer_cache[iso] = parsed
+        self._save_cache()
+        if iso == date.today().isoformat():
+            self._refresh_today_prayers()
+        if iso == self.selected_date.isoformat():
+            self._render_schedule()
+
+    def _solve_for_date(self, d: date, prayers: dict[str, int], day_mode: str = "auto") -> SolvedDay:
+        weekday_override = None
+        if day_mode == "uni":
+            weekday_override = 0
+        elif day_mode == "open":
+            weekday_override = 1
+        return solve_day(
+            d,
+            prayers,
+            self.data.get("tasks", []),
+            day_overrides=self.data.get("day_overrides"),
+            weekday_override=weekday_override,
+        )
+
+    def _refresh_today_prayers(self):
+        today = date.today()
+        prayers, cached = self._get_prayers_sync(today)
+        self.today_prayers = prayers
+        self.today_blocks = self._solve_for_date(today, prayers, "auto").blocks
+        if not cached:
+            self._fetch_prayers_async(today)
+
+    # ---------------- UI Construction ----------------
+
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        main = QVBoxLayout(root)
+        main.setContentsMargins(10, 8, 10, 8)
+        main.setSpacing(6)
+
+        # Update Available Banner (hidden until a newer GitHub release is found)
+        self.update_banner = UpdateBanner()
+        self.update_banner.release_notes_requested.connect(self._show_release_notes)
+        self.update_banner.install_requested.connect(self._start_update_install)
+        self.update_banner.dismissed.connect(self.update_banner.hide)
+        main.addWidget(self.update_banner)
+
+        # Slim single-row Now & Next Hero Banner
+        hero = QFrame()
+        hero.setObjectName("heroCard")
+        hero.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        hl = QVBoxLayout(hero)
+        hl.setContentsMargins(10, 6, 10, 6)
+        hl.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+        self.lbl_now = QLabel("Loading Amman schedule...")
+        self.lbl_now.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #f8fafc; background: transparent; border: none;")
+        self.lbl_next = QLabel("")
+        self.lbl_next.setStyleSheet("font-size: 12px; color: #38bdf8; font-weight: 600; background: transparent; border: none;")
+        top_row.addWidget(self.lbl_now)
+        top_row.addStretch()
+        top_row.addWidget(self.lbl_next)
+        hl.addLayout(top_row)
+
+        self.now_bar = QProgressBar()
+        self.now_bar.setRange(0, 100)
+        self.now_bar.setTextVisible(False)
+        self.now_bar.setFixedHeight(4)
+        hl.addWidget(self.now_bar)
+
+        # Mini focus bar (visible when timer running on another tab)
+        self.mini_bar = QFrame()
+        self.mini_bar.setStyleSheet("background: #1b2434; border-radius: 6px;")
+        ml = QHBoxLayout(self.mini_bar)
+        ml.setContentsMargins(8, 2, 8, 2)
+        self.lbl_mini = QLabel("")
+        self.lbl_mini.setStyleSheet("color: #34d399; font-weight: 700; font-size: 12px; background: transparent; border: none;")
+        btn_mini_open = QPushButton("Open Timer")
+        btn_mini_open.setFixedHeight(22)
+        btn_mini_open.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        ml.addWidget(self.lbl_mini)
+        ml.addStretch()
+        ml.addWidget(btn_mini_open)
+        self.mini_bar.hide()
+        hl.addWidget(self.mini_bar)
+
+        main.addWidget(hero)
+
+        # Tabs
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_schedule_tab(), "Schedule")
+        self.tabs.addTab(self._build_focus_tab(), "Focus Timer")
+        self.tabs.addTab(self._build_streaks_tab(), "Streaks & Log")
+        self.tabs.addTab(self._build_settings_tab(), "Settings")
+        self.prelock_tab = PreLockInTab(self.data, self.focus_lock, self._save_data, self)
+        self.tabs.addTab(self.prelock_tab, "🔒 Pre-Lock Workspaces")
+        self.guard_tab = ContentGuardTab(
+            self.data,
+            self._save_data,
+            tray=self.tray,
+            notify_fn=send_desktop_notification,
+            parent=self,
+        )
+        self.tabs.addTab(self.guard_tab, "🛡️ Content Guard")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        main.addWidget(self.tabs, 1)
+
+    def _build_schedule_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 2)
+        lay.setSpacing(6)
+
+        # Date, Add Task & Mode controls
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(6)
+        btn_prev = QPushButton("◀")
+        btn_prev.setFixedWidth(32)
+        btn_today = QPushButton("Today")
+        btn_today.setObjectName("primary")
+        btn_next = QPushButton("▶")
+        btn_next.setFixedWidth(32)
+        self.lbl_date = QLabel("")
+        self.lbl_date.setStyleSheet("font-size: 14px; font-weight: 700; padding: 0 6px;")
+
+        btn_prev.clicked.connect(lambda: self._load_date(self.selected_date - timedelta(days=1)))
+        btn_today.clicked.connect(lambda: self._load_date(date.today()))
+        btn_next.clicked.connect(lambda: self._load_date(self.selected_date + timedelta(days=1)))
+
+        ctrl.addWidget(btn_prev)
+        ctrl.addWidget(btn_today)
+        ctrl.addWidget(btn_next)
+        ctrl.addWidget(self.lbl_date)
+        ctrl.addStretch()
+
+        btn_add_task = QPushButton("+ Add Task")
+        btn_add_task.setObjectName("accent")
+        btn_add_task.clicked.connect(self._add_task)
+        ctrl.addWidget(btn_add_task)
+
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItems(["Auto (By Day)", "Force Uni Day (Mon)", "Force Open Day (Tue)"])
+        self.cmb_mode.currentIndexChanged.connect(self._on_mode_change)
+        ctrl.addWidget(self.cmb_mode)
+        lay.addLayout(ctrl)
+
+        # Season Preview slider & quick toggles (120ms debounced)
+        self.season_bar = SeasonPreviewBar(date.today())
+        self.season_bar.date_selected.connect(self._load_date)
+        lay.addWidget(self.season_bar)
+
+        # Compact prayer strip + badges
+        self.lbl_prayers = QLabel("")
+        self.lbl_prayers.setWordWrap(True)
+        self.lbl_prayers.setStyleSheet(
+            "background: #151c28; border: 1px solid #263246; border-radius: 7px; "
+            "padding: 5px 10px; color: #cbd5e1; font-size: 12px; font-weight: 600;"
+        )
+        lay.addWidget(self.lbl_prayers)
+
+        self.lbl_badges = QLabel("")
+        self.lbl_badges.setWordWrap(True)
+        self.lbl_badges.setStyleSheet("color: #38bdf8; font-size: 11.5px; font-weight: 600; padding-left: 4px;")
+        lay.addWidget(self.lbl_badges)
+
+        # Collision & Smart Recommendation banners
+        self.collision_banner = CollisionBanner()
+        lay.addWidget(self.collision_banner)
+
+        self.rec_banner = RecommendationBanner()
+        self.rec_banner.apply_today.connect(self._apply_rec_today)
+        self.rec_banner.apply_permanent.connect(self._apply_rec_permanent)
+        self.rec_banner.dismissed.connect(self._dismiss_rec)
+        lay.addWidget(self.rec_banner)
+
+        # Adaptive Prayer-Anchored Card Timeline
+        self.timeline = PrayerTimelineWidget()
+        self.timeline.task_toggled.connect(self._on_timeline_task_toggled)
+        self.timeline.task_note_edited.connect(self._on_timeline_note_edited)
+        self.timeline.task_focus_requested.connect(self._launch_focus_for_block)
+        self.timeline.task_edit_requested.connect(self._edit_task)
+        self.timeline.task_delete_requested.connect(self._delete_task)
+        lay.addWidget(self.timeline, 1)
+
+        # Daily reflection
+        ref_row = QHBoxLayout()
+        ref_row.setSpacing(8)
+        ref_lbl = QLabel("Reflection:")
+        ref_lbl.setStyleSheet("font-weight: 600; font-size: 12px; color: #94a3b8;")
+        self.txt_reflection = QLineEdit()
+        self.txt_reflection.setPlaceholderText("What went well today? What to fix tomorrow?")
+        self.txt_reflection.textEdited.connect(self._on_reflection_edited)
+        ref_row.addWidget(ref_lbl)
+        ref_row.addWidget(self.txt_reflection, 1)
+        lay.addLayout(ref_row)
+
+        return w
+
+    def _build_focus_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        lay.setSpacing(14)
+
+        # Presets
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel("Presets:"))
+        for name, wk, rs, lg in (
+            ("Classic 25/5", 25, 5, 15),
+            ("Deep Work 50/10", 50, 10, 20),
+            ("Exam 45/15", 45, 15, 25),
+            ("Ultradian 90/20", 90, 20, 30),
+            ("Quick 15/3", 15, 3, 10),
+        ):
+            b = QPushButton(name)
+            b.clicked.connect(lambda _, a=wk, r=rs, l=lg: self._apply_preset(a, r, l))
+            prow.addWidget(b)
+        prow.addStretch()
+        lay.addLayout(prow)
+
+        # Timer Card
+        card = QFrame()
+        card.setObjectName("heroCard")
+        cl = QVBoxLayout(card)
+        cl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cl.setContentsMargins(24, 24, 24, 24)
+        cl.setSpacing(12)
+
+        self.lbl_pomo_phase = QLabel("WORK SESSION • CYCLE 1/4")
+        self.lbl_pomo_phase.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_pomo_phase.setStyleSheet("color: #38bdf8; font-weight: 700; letter-spacing: 1px;")
+        cl.addWidget(self.lbl_pomo_phase)
+
+        self.lbl_pomo_link = QLabel("Linked block: None (click 'Focus' on any schedule block)")
+        self.lbl_pomo_link.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_pomo_link.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        cl.addWidget(self.lbl_pomo_link)
+
+        self.lbl_pomo_clock = QLabel("25:00")
+        self.lbl_pomo_clock.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_pomo_clock.setStyleSheet("font-size: 68px; font-weight: 800; color: #f8fafc;")
+        cl.addWidget(self.lbl_pomo_clock)
+
+        self.pomo_bar = QProgressBar()
+        self.pomo_bar.setRange(0, 100)
+        self.pomo_bar.setValue(0)
+        self.pomo_bar.setFixedWidth(420)
+        self.pomo_bar.setTextVisible(False)
+        cl.addWidget(self.pomo_bar, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        # Prayer fit button
+        self.btn_fit_prayer = QPushButton("")
+        self.btn_fit_prayer.setObjectName("warn")
+        self.btn_fit_prayer.clicked.connect(self._fit_before_prayer)
+        self.btn_fit_prayer.hide()
+        cl.addWidget(self.btn_fit_prayer, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        # Controls
+        btns = QHBoxLayout()
+        self.btn_pomo_start = QPushButton("▶ Start")
+        self.btn_pomo_start.setObjectName("primary")
+        self.btn_pomo_start.setFixedWidth(130)
+        self.btn_pomo_start.clicked.connect(self._toggle_pomo)
+
+        btn_reset = QPushButton("↺ Reset")
+        btn_reset.clicked.connect(self._reset_pomo)
+
+        btn_skip = QPushButton("⏭ Switch Work/Rest")
+        btn_skip.clicked.connect(self._skip_pomo_phase)
+
+        btns.addStretch()
+        btns.addWidget(self.btn_pomo_start)
+        btns.addWidget(btn_reset)
+        btns.addWidget(btn_skip)
+        btns.addStretch()
+        cl.addLayout(btns)
+        self.chk_window_lock = QCheckBox("🔒 Focus Window Lock (pick allowed window when starting Work)")
+        self.chk_window_lock.setChecked(True)
+        cl.addWidget(self.chk_window_lock, alignment=Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(card)
+
+        # Custom Work / Rest durations
+        cfg = QFrame()
+        cfg.setObjectName("card")
+        gl = QGridLayout(cfg)
+        gl.setContentsMargins(16, 14, 16, 14)
+
+        s = self.data["settings"]
+        self.sp_work = QSpinBox()
+        self.sp_work.setRange(1, 180)
+        self.sp_work.setValue(s["pomo_work"])
+        self.sp_work.setSuffix(" min")
+
+        self.sp_rest = QSpinBox()
+        self.sp_rest.setRange(1, 60)
+        self.sp_rest.setValue(s["pomo_rest"])
+        self.sp_rest.setSuffix(" min")
+
+        self.sp_long = QSpinBox()
+        self.sp_long.setRange(1, 90)
+        self.sp_long.setValue(s["pomo_long"])
+        self.sp_long.setSuffix(" min")
+
+        self.sp_cycles = QSpinBox()
+        self.sp_cycles.setRange(1, 10)
+        self.sp_cycles.setValue(s["pomo_cycles"])
+
+        for sp in (self.sp_work, self.sp_rest, self.sp_long, self.sp_cycles):
+            sp.valueChanged.connect(self._on_pomo_settings_changed)
+
+        gl.addWidget(QLabel("Work Duration:"), 0, 0)
+        gl.addWidget(self.sp_work, 0, 1)
+        gl.addWidget(QLabel("Short Rest:"), 0, 2)
+        gl.addWidget(self.sp_rest, 0, 3)
+        gl.addWidget(QLabel("Long Rest:"), 1, 0)
+        gl.addWidget(self.sp_long, 1, 1)
+        gl.addWidget(QLabel("Cycles before Long Rest:"), 1, 2)
+        gl.addWidget(self.sp_cycles, 1, 3)
+
+        lay.addWidget(cfg)
+        lay.addStretch()
+        return w
+
+    def _build_streaks_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setSpacing(10)
+
+        self.lbl_streak_summary = QLabel("")
+        self.lbl_streak_summary.setStyleSheet(
+            "background: #181f2c; border: 1px solid #253042; border-radius: 10px; "
+            "padding: 12px; font-size: 14px; font-weight: 700;"
+        )
+        lay.addWidget(self.lbl_streak_summary)
+
+        # Habit streaks grid
+        self.habit_frame = QFrame()
+        self.habit_frame.setObjectName("card")
+        self.habit_grid = QGridLayout(self.habit_frame)
+        lay.addWidget(self.habit_frame)
+
+        # 30-day heatmap
+        hm_title = QLabel("Last 30 Days (click any day to open it)")
+        hm_title.setStyleSheet("font-weight: 700; color: #94a3b8;")
+        lay.addWidget(hm_title)
+
+        self.hm_frame = QFrame()
+        self.hm_frame.setObjectName("card")
+        self.hm_grid = QGridLayout(self.hm_frame)
+        self.hm_grid.setSpacing(5)
+        lay.addWidget(self.hm_frame)
+
+        # Searchable history log
+        srow = QHBoxLayout()
+        srow.addWidget(QLabel("Activity Log:"))
+        self.txt_log_search = QLineEdit()
+        self.txt_log_search.setPlaceholderText("Filter notes (e.g. SprechCard, Rocket League, uni)...")
+        self.txt_log_search.textChanged.connect(self._render_log_only)
+        srow.addWidget(self.txt_log_search, 1)
+        lay.addLayout(srow)
+
+        self.txt_history = QTextEdit()
+        self.txt_history.setReadOnly(True)
+        lay.addWidget(self.txt_history, 1)
+        return w
+
+    def _build_settings_tab(self) -> QWidget:
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setSpacing(12)
+        lay.setContentsMargins(6, 6, 6, 10)
+        scroll.setWidget(w)
+        outer_lay.addWidget(scroll)
+
+        s = self.data["settings"]
+
+        # Notifications card
+        ncard = QFrame()
+        ncard.setObjectName("card")
+        nl = QGridLayout(ncard)
+        nl.setContentsMargins(16, 14, 16, 14)
+
+        self.chk_notif = QCheckBox("Enable Desktop Notifications (KDE Plasma / notify-send)")
+        self.chk_notif.setChecked(s["notifications"])
+        self.chk_rl = QCheckBox("Critical Alert at Rocket League Cutoff")
+        self.chk_rl.setChecked(s["rl_cutoff_alert"])
+        self.chk_sound = QCheckBox("Enable Audio Chimes")
+        self.chk_sound.setChecked(s["sound_enabled"])
+        self.chk_tray = QCheckBox("Minimize to System Tray on Close")
+        self.chk_tray.setChecked(s["minimize_to_tray"])
+
+        self.sp_lead = QSpinBox()
+        self.sp_lead.setRange(0, 30)
+        self.sp_lead.setValue(s["lead_minutes"])
+        self.sp_lead.setSuffix(" min before block")
+
+        for cb in (self.chk_notif, self.chk_rl, self.chk_sound, self.chk_tray):
+            cb.toggled.connect(self._save_settings_from_ui)
+        self.sp_lead.valueChanged.connect(self._save_settings_from_ui)
+
+        btn_test = QPushButton("Test Notification & Sound")
+        btn_test.setObjectName("accent")
+        btn_test.clicked.connect(self._test_notif)
+
+        nl.addWidget(self.chk_notif, 0, 0, 1, 2)
+        nl.addWidget(QLabel("Notification Lead Time:"), 1, 0)
+        nl.addWidget(self.sp_lead, 1, 1)
+        nl.addWidget(self.chk_rl, 2, 0, 1, 2)
+        nl.addWidget(self.chk_sound, 3, 0, 1, 2)
+        nl.addWidget(self.chk_tray, 4, 0, 1, 2)
+        nl.addWidget(btn_test, 5, 0)
+        lay.addWidget(ncard)
+
+        # Mosque minute offsets
+        ocard = QFrame()
+        ocard.setObjectName("card")
+        ol = QGridLayout(ocard)
+        ol.setContentsMargins(16, 14, 16, 14)
+        ol.addWidget(QLabel("Local Mosque Offsets (minutes):"), 0, 0, 1, 5)
+        self.offset_spins: dict[str, QSpinBox] = {}
+        for idx, name in enumerate(("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha")):
+            ol.addWidget(QLabel(name), 1, idx)
+            sp = QSpinBox()
+            sp.setRange(-30, 30)
+            sp.setValue(int(s["offsets"].get(name, 0)))
+            sp.valueChanged.connect(self._save_settings_from_ui)
+            self.offset_spins[name] = sp
+            ol.addWidget(sp, 2, idx)
+        lay.addWidget(ocard)
+
+        # Updates card
+        ucard = QFrame()
+        ucard.setObjectName("card")
+        ul = QVBoxLayout(ucard)
+        ul.setContentsMargins(16, 14, 16, 14)
+        ul.setSpacing(8)
+
+        uhdr = QHBoxLayout()
+        u_title = QLabel("Updates (GitHub Releases)")
+        u_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 13.5px;")
+        self.lbl_app_version = QLabel(f"Current Version: v{APP_VERSION}")
+        self.lbl_app_version.setStyleSheet("color: #94a3b8; font-weight: 700; font-size: 12px;")
+        uhdr.addWidget(u_title)
+        uhdr.addStretch()
+        uhdr.addWidget(self.lbl_app_version)
+        ul.addLayout(uhdr)
+
+        repo_row = QHBoxLayout()
+        repo_row.addWidget(QLabel("GitHub Repo:"))
+        self.txt_update_repo = QLineEdit(str(s.get("update_repo") or DEFAULT_GITHUB_REPO))
+        self.txt_update_repo.setPlaceholderText("owner/repo")
+        self.txt_update_repo.editingFinished.connect(self._save_settings_from_ui)
+        repo_row.addWidget(self.txt_update_repo, 1)
+        ul.addLayout(repo_row)
+
+        self.chk_auto_update = QCheckBox("Auto-check for updates on startup (every 6h)")
+        self.chk_auto_update.setChecked(bool(s.get("auto_check_updates", True)))
+        self.chk_auto_update.toggled.connect(self._save_settings_from_ui)
+        ul.addWidget(self.chk_auto_update)
+
+        ubtns = QHBoxLayout()
+        self.btn_check_update = QPushButton("Check for Updates")
+        self.btn_check_update.setObjectName("primary")
+        self.btn_check_update.clicked.connect(lambda: self._check_for_updates(silent=False))
+        self.btn_rollback_update = QPushButton("Rollback Previous Version")
+        self.btn_rollback_update.setObjectName("warn")
+        self.btn_rollback_update.setEnabled(has_backup())
+        self.btn_rollback_update.clicked.connect(self._rollback_update)
+        ubtns.addWidget(self.btn_check_update)
+        ubtns.addWidget(self.btn_rollback_update)
+        ubtns.addStretch()
+        ul.addLayout(ubtns)
+
+        self.lbl_update_status = QLabel("")
+        self.lbl_update_status.setWordWrap(True)
+        self.lbl_update_status.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        ul.addWidget(self.lbl_update_status)
+        lay.addWidget(ucard)
+
+        # Backup card
+        bcard = QFrame()
+        bcard.setObjectName("card")
+        bl = QHBoxLayout(bcard)
+        bl.setContentsMargins(16, 14, 16, 14)
+        lbl_path = QLabel(f"Data file: {DATA_FILE}")
+        lbl_path.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        btn_exp = QPushButton("Export JSON")
+        btn_exp.clicked.connect(self._export_json)
+        btn_imp = QPushButton("Import JSON")
+        btn_imp.clicked.connect(self._import_json)
+        bl.addWidget(lbl_path, 1)
+        bl.addWidget(btn_exp)
+        bl.addWidget(btn_imp)
+        lay.addWidget(bcard)
+
+        lay.addStretch()
+        return outer
+
+    # ---------------- System Tray ----------------
+
+    def _setup_tray(self):
+        self.tray = QSystemTrayIcon(self.app_icon, self)
+        menu = QMenu()
+        act_show = QAction("Open Schedule", self)
+        act_show.triggered.connect(self._show_and_raise)
+        act_timer = QAction("Start / Pause Focus Timer", self)
+        act_timer.triggered.connect(self._toggle_pomo)
+        act_quit = QAction("Quit", self)
+        act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_show)
+        menu.addAction(act_timer)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_click)
+        self.tray.show()
+
+    def _on_tray_click(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self._show_and_raise()
+
+    def _show_and_raise(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _prepare_clean_restart(self):
+        if hasattr(self, "ticker"):
+            self.ticker.stop()
+        if hasattr(self, "_startup_update_timer"):
+            self._startup_update_timer.stop()
+        self._release_focus_lock()
+        if hasattr(self, "guard_tab"):
+            self.guard_tab.shutdown()
+        self._force_quit = True
+        self.tray.hide()
+
+    def _quit_app(self):
+        self._prepare_clean_restart()
+        QApplication.quit()
+
+    def closeEvent(self, event):
+        if not self._force_quit and self.data["settings"].get("minimize_to_tray", True):
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                send_desktop_notification(
+                    "Running in System Tray",
+                    "Amman Schedule stays active in the background for notifications & Focus Timer.",
+                    tray=self.tray,
+                )
+        else:
+            self.tray.hide()
+            event.accept()
+
+    # ---------------- Schedule Rendering ----------------
+
+    def _on_mode_change(self, idx: int):
+        self.day_mode = ("auto", "uni", "open")[idx]
+        self._render_schedule()
+
+    def _load_date(self, d: date):
+        self.selected_date = d
+        self._render_schedule()
+        self._fetch_prayers_async(d)
+
+    def _render_schedule(self):
+        d = self.selected_date
+        iso = d.isoformat()
+        prayers, live = self._get_prayers_sync(d)
+        solved = self._solve_for_date(d, prayers, self.day_mode)
+        self.current_solved = solved
+        self.current_blocks = solved.blocks
+
+        self.season_bar.set_date(d)
+        tag = " (Today)" if d == date.today() else ""
+        self.lbl_date.setText(d.strftime("%a, %b %d, %Y") + tag)
+
+        src = "AlAdhan Live" if live else "Amman Solar Offline"
+        self.lbl_prayers.setText(
+            f"Fajr {fmt_min(prayers['Fajr'])}  •  Sunrise {fmt_min(prayers['Sunrise'])}  •  "
+            f"Dhuhr {fmt_min(prayers['Dhuhr'])}  •  Asr {fmt_min(prayers['Asr'])}  •  "
+            f"Maghrib {fmt_min(prayers['Maghrib'])}  •  Isha {fmt_min(prayers['Isha'])}   [{src}]"
+        )
+        self.lbl_badges.setText("  |  ".join(solved.badges))
+
+        self.collision_banner.set_collisions(solved.collisions)
+        recs = generate_recommendations(
+            solved.blocks,
+            prayers,
+            self.data.get("tasks", []),
+            target_date=d,
+            bedtime=solved.bedtime,
+            dismissed_ids=self.dismissed_rec_ids,
+        )
+        self.current_recommendations = recs
+        self.rec_banner.set_recommendations(recs)
+
+        rec = self._day_record(iso)
+        now_m = datetime.now().hour * 60 + datetime.now().minute if d == date.today() else -1
+        self.timeline.set_day(solved, rec, now_m)
+
+        self.txt_reflection.blockSignals(True)
+        self.txt_reflection.setText(rec.get("reflection", ""))
+        self.txt_reflection.blockSignals(False)
+
+    def _on_timeline_task_toggled(self, bid: str, checked: bool):
+        self._toggle_block(self.selected_date.isoformat(), bid, checked)
+
+    def _on_timeline_note_edited(self, bid: str, text: str):
+        self._edit_note(self.selected_date.isoformat(), bid, text)
+
+    def _add_task(self):
+        dlg = TaskEditorDialog(None, parent=self)
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            new_task = dlg.get_task_dict()
+            self.data.setdefault("tasks", []).append(new_task)
+            self._save_data()
+            self._refresh_today_prayers()
+            self._render_schedule()
+            self.prelock_tab.refresh_tasks()
+
+    def _edit_task(self, task_id: str):
+        tasks = self.data.get("tasks", [])
+        idx = next((i for i, t in enumerate(tasks) if t.get("id") == task_id), None)
+        if idx is None:
+            return
+        dlg = TaskEditorDialog(tasks[idx], parent=self)
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            tasks[idx] = dlg.get_task_dict()
+            self._save_data()
+            self._refresh_today_prayers()
+            self._render_schedule()
+            self.prelock_tab.refresh_tasks()
+
+    def _delete_task(self, task_id: str):
+        tasks = self.data.get("tasks", [])
+        target = next((t for t in tasks if t.get("id") == task_id), None)
+        if not target:
+            return
+        res = QMessageBox.question(
+            self,
+            "Delete Task",
+            f"Delete '{target.get('title', task_id)}' from your schedule?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if res != QMessageBox.StandardButton.Yes:
+            return
+        self.data["tasks"] = [t for t in tasks if t.get("id") != task_id]
+        self.data.get("block_workplaces", {}).pop(task_id, None)
+        for ov in self.data.get("day_overrides", {}).values():
+            if isinstance(ov, dict):
+                ov.pop(task_id, None)
+        self._save_data()
+        self._refresh_today_prayers()
+        self._render_schedule()
+        self.prelock_tab.refresh_tasks()
+
+    def _apply_rec_today(self, rec: Recommendation):
+        rec.apply(self.data, scope="today", target_date=self.selected_date)
+        self._save_data()
+        self._refresh_today_prayers()
+        self._render_schedule()
+
+    def _apply_rec_permanent(self, rec: Recommendation):
+        rec.apply(self.data, scope="permanent", target_date=self.selected_date)
+        self._save_data()
+        self._refresh_today_prayers()
+        self._render_schedule()
+        self.prelock_tab.refresh_tasks()
+
+    def _dismiss_rec(self, rec: Recommendation):
+        self.dismissed_rec_ids.add(rec.id)
+        remaining = [r for r in self.current_recommendations if r.id not in self.dismissed_rec_ids]
+        self.current_recommendations = remaining
+        self.rec_banner.set_recommendations(remaining)
+
+    def _toggle_block(self, iso: str, bid: str, checked: bool):
+        self._day_record(iso)["done"][bid] = checked
+        self._save_data()
+
+    def _edit_note(self, iso: str, bid: str, text: str):
+        self._day_record(iso)["notes"][bid] = text
+        self._save_data()
+
+    def _on_reflection_edited(self, text: str):
+        self._day_record(self.selected_date.isoformat())["reflection"] = text
+        self._save_data()
+
+    # ---------------- Focus Timer ----------------
+
+    def _launch_focus_for_block(self, blk: dict):
+        self.pomo_linked_block = (blk["id"], blk["title"])
+        self.lbl_pomo_link.setText(f"Linked block: {blk['title']}")
+        self.tabs.setCurrentIndex(1)
+        self._update_prayer_fit_button()
+
+    def _apply_preset(self, work: int, rest: int, long_r: int):
+        self.sp_work.setValue(work)
+        self.sp_rest.setValue(rest)
+        self.sp_long.setValue(long_r)
+        if not self.pomo_running:
+            self._reset_pomo()
+
+    def _on_pomo_settings_changed(self):
+        s = self.data["settings"]
+        s["pomo_work"] = self.sp_work.value()
+        s["pomo_rest"] = self.sp_rest.value()
+        s["pomo_long"] = self.sp_long.value()
+        s["pomo_cycles"] = self.sp_cycles.value()
+        self._save_data()
+        if not self.pomo_running:
+            self._reset_pomo()
+
+    def _phase_duration_sec(self) -> int:
+        s = self.data["settings"]
+        if self.pomo_phase == "work":
+            return s["pomo_work"] * 60
+        if self.pomo_phase == "rest":
+            return s["pomo_rest"] * 60
+        return s["pomo_long"] * 60
+
+    def _release_focus_lock(self):
+        if self.focus_lock.is_locked:
+            self.focus_lock.unlock(restore=True)
+        self.focus_hud.hide()
+        self._locked_titles = []
+
+    def _request_early_unlock(self):
+        if confirm_early_unlock(self.focus_hud, self.focus_strict_unlock):
+            self._release_focus_lock()
+            self.pomo_running = False
+            self.btn_pomo_start.setText("▶ Start")
+            self._show_and_raise()
+            self._update_pomo_display()
+
+    def _activate_prelock_dialog(self, block_id: str | None = None, block_title: str | None = None) -> bool:
+        default_wps = get_block_workplace_ids(self.data, block_id)
+        dlg = WindowPickerDialog(
+            self.focus_lock,
+            self.data,
+            default_workplace_ids=default_wps,
+            block_title=block_title,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return False
+        if not dlg.start_without_lock:
+            self.focus_strict_unlock = dlg.strict_mode
+            self._locked_titles = dlg.selected_labels
+            self.hide()
+            ok = self.focus_lock.lock_to_workspace(
+                dlg.selected_ids,
+                dlg.selected_apps,
+                dlg.selected_titles_rules,
+                dlg.restore_ids,
+            )
+            if ok:
+                mm, ss = divmod(max(0, self.pomo_left_sec), 60)
+                self.focus_hud.show_top_right(f"{mm:02d}:{ss:02d}", self._locked_titles)
+            else:
+                self._show_and_raise()
+                QMessageBox.warning(self, "KWin Lock Failed", "Could not activate KWin script. Starting timer without lock.")
+        return True
+
+    def _handle_block_auto_lock(self, blk: dict):
+        if self.pomo_running or self.focus_lock.is_locked:
+            return
+        mode = self.data.get("auto_lock_mode", "prompt")
+        if mode == "off":
+            return
+        wp_ids = get_block_workplace_ids(self.data, blk["id"])
+        if not wp_ids:
+            return
+
+        self.pomo_linked_block = (blk["id"], blk["title"])
+        self.lbl_pomo_link.setText(f"Linked block: {blk['title']}")
+        self.pomo_phase = "work"
+        dur_min = max(5, min(180, blk["end"] - blk["start"]))
+        self.pomo_total_sec = dur_min * 60
+        self.pomo_left_sec = self.pomo_total_sec
+
+        if mode == "instant":
+            apps, titles, names = collect_rules(self.data, wp_ids)
+            wins = self.focus_lock.list_windows()
+            matched_ids = [w["id"] for w in wins if window_matches_rules(w, apps, titles)]
+            if matched_ids:
+                restore_ids = [w["id"] for w in wins if not w["minimized"] and w["id"] not in matched_ids]
+                self.focus_strict_unlock = True
+                self._locked_titles = names
+                self.hide()
+                if self.focus_lock.lock_to_workspace(matched_ids, apps, titles, restore_ids):
+                    self.pomo_running = True
+                    self.btn_pomo_start.setText("⏸ Pause")
+                    mm, ss = divmod(self.pomo_left_sec, 60)
+                    self.focus_hud.show_top_right(f"{mm:02d}:{ss:02d}", self._locked_titles)
+                    self._update_pomo_display()
+                    return
+
+        # Prompt mode (or instant fallback if no matching app is open yet)
+        self._show_and_raise()
+        self.tabs.setCurrentIndex(1)
+        if self._activate_prelock_dialog(blk["id"], blk["title"]):
+            self.pomo_running = True
+            self.btn_pomo_start.setText("⏸ Pause")
+            self._update_pomo_display()
+
+    def _toggle_pomo(self):
+        if not self.pomo_running and self.pomo_phase == "work" and self.chk_window_lock.isChecked() and not self.focus_lock.is_locked:
+            bid = self.pomo_linked_block[0] if self.pomo_linked_block else None
+            btitle = self.pomo_linked_block[1] if self.pomo_linked_block else None
+            if not self._activate_prelock_dialog(bid, btitle):
+                return
+        self.pomo_running = not self.pomo_running
+        self.btn_pomo_start.setText("⏸ Pause" if self.pomo_running else "▶ Start")
+        self._update_pomo_display()
+
+    def _reset_pomo(self):
+        self._release_focus_lock()
+        self.pomo_running = False
+        self.btn_pomo_start.setText("▶ Start")
+        self.pomo_total_sec = self._phase_duration_sec()
+        self.pomo_left_sec = self.pomo_total_sec
+        self._update_pomo_display()
+
+    def _skip_pomo_phase(self):
+        self._release_focus_lock()
+        self.pomo_running = False
+        self.btn_pomo_start.setText("▶ Start")
+        if self.pomo_phase == "work":
+            cycles = self.data["settings"]["pomo_cycles"]
+            self.pomo_phase = "long" if self.pomo_cycle >= cycles else "rest"
+        else:
+            if self.pomo_phase == "long":
+                self.pomo_cycle = 1
+            else:
+                self.pomo_cycle += 1
+            self.pomo_phase = "work"
+        self.pomo_total_sec = self._phase_duration_sec()
+        self.pomo_left_sec = self.pomo_total_sec
+        self._update_pomo_display()
+
+    def _complete_pomo_phase(self):
+        s = self.data["settings"]
+        if self.pomo_phase == "work":
+            mins = max(1, round(self.pomo_total_sec / 60))
+            iso = date.today().isoformat()
+            rec = self._day_record(iso)
+            rec["focus_min"] = rec.get("focus_min", 0) + mins
+            if self.pomo_linked_block:
+                bid, _ = self.pomo_linked_block
+                prev = rec["notes"].get(bid, "").strip()
+                tag = f"[{mins}m focus]"
+                rec["notes"][bid] = f"{prev} {tag}".strip()
+            self._save_data()
+            if self.selected_date == date.today():
+                self._render_schedule()
+
+            if s["sound_enabled"]:
+                play_chime("work")
+            if s["notifications"]:
+                send_desktop_notification(
+                    "Focus Session Complete!",
+                    f"Logged {mins}m. Time for a break.",
+                    tray=self.tray,
+                )
+        else:
+            if s["sound_enabled"]:
+                play_chime("rest")
+            if s["notifications"]:
+                send_desktop_notification(
+                    "Break Finished",
+                    "Ready for the next work block.",
+                    tray=self.tray,
+                )
+        self._skip_pomo_phase()
+
+    def _update_prayer_fit_button(self):
+        if self.pomo_phase != "work" or not self.today_prayers:
+            self.btn_fit_prayer.hide()
+            return
+        now = datetime.now()
+        now_m = now.hour * 60 + now.minute
+        end_m = now_m + math.ceil(self.pomo_left_sec / 60)
+        for p in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"):
+            pt = self.today_prayers.get(p, -1)
+            if now_m < pt <= end_m + 5:
+                fit = pt - now_m - 5
+                if fit >= 5:
+                    self._fit_minutes = fit
+                    self.btn_fit_prayer.setText(f"Fit before {p} ({fit}m — ends 5m before adhan)")
+                    self.btn_fit_prayer.show()
+                    return
+        self.btn_fit_prayer.hide()
+
+    def _fit_before_prayer(self):
+        mins = getattr(self, "_fit_minutes", 15)
+        self.pomo_total_sec = mins * 60
+        self.pomo_left_sec = self.pomo_total_sec
+        self._update_pomo_display()
+
+    def _update_pomo_display(self):
+        mm, ss = divmod(max(0, self.pomo_left_sec), 60)
+        clock = f"{mm:02d}:{ss:02d}"
+        self.lbl_pomo_clock.setText(clock)
+        cycles = self.data["settings"]["pomo_cycles"]
+        phase_label = {"work": "WORK SESSION", "rest": "SHORT REST", "long": "LONG REST"}[self.pomo_phase]
+        self.lbl_pomo_phase.setText(f"{phase_label}  •  CYCLE {self.pomo_cycle}/{cycles}")
+        pct = 0 if self.pomo_total_sec <= 0 else int(100 * (1 - self.pomo_left_sec / self.pomo_total_sec))
+        self.pomo_bar.setValue(max(0, min(100, pct)))
+        self._update_prayer_fit_button()
+
+        if self.focus_lock.is_locked:
+            self.focus_hud.update_time(clock, self._locked_titles)
+        if self.pomo_running and self.tabs.currentIndex() != 1:
+            self.lbl_mini.setText(f"⏱ {phase_label}: {clock} remaining")
+            self.mini_bar.show()
+        else:
+            self.mini_bar.hide()
+
+    # ---------------- Streaks & Log ----------------
+
+    def _on_tab_changed(self, idx: int):
+        if idx == 2:
+            self._render_streaks()
+        self._update_pomo_display()
+
+    def _day_completion_pct(self, iso: str) -> float:
+        rec = self.data["days"].get(iso)
+        if not rec or not rec.get("done"):
+            return 0.0
+        d = date.fromisoformat(iso)
+        prayers, _ = self._get_prayers_sync(d)
+        blks = self._solve_for_date(d, prayers, "auto").blocks
+        done_cnt = sum(1 for b in blks if rec["done"].get(b["id"]))
+        return (done_cnt / len(blks)) if blks else 0.0
+
+    def _habit_done_on(self, iso: str, habit: str) -> bool:
+        rec = self.data["days"].get(iso)
+        if not rec or not rec.get("done"):
+            return False
+        d = date.fromisoformat(iso)
+        prayers, _ = self._get_prayers_sync(d)
+        blks = self._solve_for_date(d, prayers, "auto").blocks
+        matching = [b["id"] for b in blks if b.get("habit") == habit]
+        return any(rec["done"].get(bid) for bid in matching)
+
+    def _calc_streak(self, check_fn) -> tuple[int, int]:
+        today = date.today()
+        cur = 0
+        for i in range(365):
+            iso = (today - timedelta(days=i)).isoformat()
+            if check_fn(iso):
+                cur += 1
+            elif i == 0:
+                continue  # Today still in progress
+            else:
+                break
+
+        best = cur
+        run = 0
+        for i in range(365, -1, -1):
+            iso = (today - timedelta(days=i)).isoformat()
+            if check_fn(iso):
+                run += 1
+                best = max(best, run)
+            else:
+                run = 0
+        return cur, best
+
+    def _render_streaks(self):
+        cur, best = self._calc_streak(lambda iso: self._day_completion_pct(iso) >= 0.6)
+        total_focus = sum(v.get("focus_min", 0) for v in self.data["days"].values())
+        self.lbl_streak_summary.setText(
+            f"🔥 Current Streak (≥60%): {cur} days    •    🏆 Best Streak: {best} days    •    ⏱ Total Focus: {total_focus} min"
+        )
+
+        # Clear habit grid
+        while self.habit_grid.count():
+            it = self.habit_grid.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        habits = [
+            ("Fajr in Mosque", "fajr"),
+            ("Tahajjud", "tahajjud"),
+            ("SprechCard", "sprechcard"),
+            ("Uni Studying", "uni_study"),
+            ("Reading", "reading"),
+            ("Sleep / RL Cap", "sleep_rl"),
+        ]
+        seen_keys = {k for _, k in habits}
+        for t in self.data.get("tasks", []):
+            hk = (t.get("habit_key") or "").strip()
+            if hk and hk not in seen_keys:
+                seen_keys.add(hk)
+                habits.append((t.get("title", hk), hk))
+        for idx, (label, key) in enumerate(habits):
+            c, b = self._calc_streak(lambda iso, k=key: self._habit_done_on(iso, k))
+            box = QLabel(f"{label}\n{c}d current  (best {b}d)")
+            box.setStyleSheet(
+                "background: #111620; border: 1px solid #253042; border-radius: 8px; padding: 8px; font-weight: 600;"
+            )
+            self.habit_grid.addWidget(box, idx // 3, idx % 3)
+
+        # Clear heatmap
+        while self.hm_grid.count():
+            it = self.hm_grid.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        today = date.today()
+        for i in range(30):
+            d = today - timedelta(days=29 - i)
+            pct = self._day_completion_pct(d.isoformat())
+            color = "#1e293b"
+            if pct >= 0.8:
+                color = "#10b981"
+            elif pct >= 0.5:
+                color = "#0284c7"
+            elif pct > 0:
+                color = "#b45309"
+            btn = QPushButton(d.strftime("%d"))
+            btn.setToolTip(f"{d.isoformat()} — {int(pct * 100)}% done")
+            btn.setStyleSheet(f"background: {color}; border-radius: 6px; padding: 6px; font-weight: 700;")
+            btn.clicked.connect(lambda _, dt=d: (self._load_date(dt), self.tabs.setCurrentIndex(0)))
+            self.hm_grid.addWidget(btn, i // 10, i % 10)
+
+        self._render_log_only()
+
+    def _render_log_only(self):
+        q = self.txt_log_search.text().strip().lower()
+        lines = []
+        for iso in sorted(self.data["days"].keys(), reverse=True):
+            rec = self.data["days"][iso]
+            day_entries = []
+            for bid, note in rec.get("notes", {}).items():
+                if note.strip() and (not q or q in note.lower() or q in bid.lower() or q in iso):
+                    day_entries.append(f"  • [{bid}] {note.strip()}")
+            ref = rec.get("reflection", "").strip()
+            if ref and (not q or q in ref.lower() or q in iso):
+                day_entries.append(f"  ★ Reflection: {ref}")
+            if day_entries:
+                fmin = rec.get("focus_min", 0)
+                hdr = f"=== {iso} ({fmin}m focus) ==="
+                lines.append(hdr + "\n" + "\n".join(day_entries))
+        self.txt_history.setPlainText("\n\n".join(lines) if lines else "No activity notes logged yet.")
+
+    # ---------------- Settings & Backup ----------------
+
+    def _save_settings_from_ui(self):
+        s = self.data["settings"]
+        s["notifications"] = self.chk_notif.isChecked()
+        s["rl_cutoff_alert"] = self.chk_rl.isChecked()
+        s["sound_enabled"] = self.chk_sound.isChecked()
+        s["minimize_to_tray"] = self.chk_tray.isChecked()
+        s["lead_minutes"] = self.sp_lead.value()
+        s["auto_check_updates"] = self.chk_auto_update.isChecked()
+        repo = self.txt_update_repo.text().strip()
+        if repo:
+            s["update_repo"] = repo
+        for k, sp in self.offset_spins.items():
+            s["offsets"][k] = sp.value()
+        self._save_data()
+        self._refresh_today_prayers()
+        self._render_schedule()
+
+    # ---------------- Updates & Rollback ----------------
+
+    def _maybe_auto_check_updates(self):
+        if should_auto_check(self.data.get("settings", {})):
+            self._check_for_updates(silent=True)
+
+    def _check_for_updates(self, silent: bool = False):
+        if self._update_checker is not None and self._update_checker.isRunning():
+            return
+        if self._update_installer is not None and self._update_installer.isRunning():
+            return
+
+        repo = self.data["settings"].get("update_repo") or DEFAULT_GITHUB_REPO
+        self.data["settings"]["last_update_check"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self._save_data()
+
+        if not silent:
+            self.btn_check_update.setEnabled(False)
+            self.lbl_update_status.setStyleSheet("color: #38bdf8; font-size: 12px;")
+            self.lbl_update_status.setText(f"Checking {repo} for updates...")
+
+        checker = UpdateChecker(repo=repo, current_version=APP_VERSION, silent=silent, parent=self)
+        checker.update_available.connect(self._on_update_available)
+        checker.up_to_date.connect(lambda v, s=silent: self._on_update_up_to_date(v, s))
+        checker.check_failed.connect(lambda err, s=silent: self._on_update_check_failed(err, s))
+        checker.finished.connect(self._cleanup_update_checker)
+        self._update_checker = checker
+        checker.start()
+
+    def _cleanup_update_checker(self):
+        self.btn_check_update.setEnabled(True)
+        self._update_checker = None
+
+    def _on_update_available(self, rel: ReleaseInfo):
+        self._available_release = rel
+        self.update_banner.show_release(rel)
+        self.lbl_update_status.setStyleSheet("color: #10b981; font-size: 12px; font-weight: 700;")
+        self.lbl_update_status.setText(f"Update available: v{rel.version} (current: v{APP_VERSION})")
+
+    def _on_update_up_to_date(self, latest_ver: str, silent: bool):
+        if not silent:
+            self.lbl_update_status.setStyleSheet("color: #10b981; font-size: 12px;")
+            self.lbl_update_status.setText(f"Up to date (v{APP_VERSION}; latest: v{latest_ver}).")
+
+    def _on_update_check_failed(self, err: str, silent: bool):
+        if not silent:
+            self.lbl_update_status.setStyleSheet("color: #f59e0b; font-size: 12px;")
+            self.lbl_update_status.setText(err)
+
+    def _show_release_notes(self, rel: ReleaseInfo):
+        notes = rel.notes.strip() or "No release notes provided."
+        body = f"Release: v{rel.version}\n"
+        if rel.html_url:
+            body += f"URL: {rel.html_url}\n"
+        body += f"\n{notes}"
+        QMessageBox.information(self, f"Release Notes — v{rel.version}", body)
+
+    def _start_update_install(self, rel: ReleaseInfo):
+        if self._update_installer is not None and self._update_installer.isRunning():
+            return
+        self.btn_check_update.setEnabled(False)
+        self.btn_rollback_update.setEnabled(False)
+        self.update_banner.set_installing(f"Downloading v{rel.version}...")
+        self.lbl_update_status.setStyleSheet("color: #38bdf8; font-size: 12px;")
+        self.lbl_update_status.setText(f"Downloading v{rel.version}...")
+
+        installer = UpdateInstaller(rel, current_version=APP_VERSION, parent=self)
+        installer.progress.connect(self._on_update_progress)
+        installer.succeeded.connect(self._on_update_installed)
+        installer.failed.connect(self._on_update_failed)
+        self._update_installer = installer
+        installer.start()
+
+    def _on_update_progress(self, msg: str):
+        self.update_banner.set_installing(msg)
+        self.lbl_update_status.setText(msg)
+
+    def _on_update_installed(self, version: str, backup_path: str):
+        self._update_installer = None
+        self._save_data()
+        self.btn_rollback_update.setEnabled(has_backup())
+        self._prepare_clean_restart()
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())])
+
+    def _on_update_failed(self, err: str):
+        self._update_installer = None
+        self.btn_check_update.setEnabled(True)
+        self.btn_rollback_update.setEnabled(has_backup())
+        self.update_banner.set_error(err)
+        self.lbl_update_status.setStyleSheet("color: #f87171; font-size: 12px;")
+        self.lbl_update_status.setText(f"Update failed: {err}")
+        QMessageBox.warning(self, "Update Failed", f"Could not install update:\n\n{err}")
+
+    def _rollback_update(self):
+        if not has_backup():
+            self.btn_rollback_update.setEnabled(False)
+            return
+        res = QMessageBox.question(
+            self,
+            "Rollback Previous Version",
+            "Restore the most recent backed-up version of Amman Schedule? Your data.json will not be touched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if res != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            bname, restored = rollback_last_update()
+        except Exception as exc:
+            self.lbl_update_status.setStyleSheet("color: #f87171; font-size: 12px;")
+            self.lbl_update_status.setText(f"Rollback failed: {exc}")
+            QMessageBox.warning(self, "Rollback Failed", str(exc))
+            return
+
+        self.btn_rollback_update.setEnabled(has_backup())
+        self.lbl_update_status.setStyleSheet("color: #10b981; font-size: 12px;")
+        self.lbl_update_status.setText(f"Restored {len(restored)} module(s) from backup '{bname}'. Restart to apply.")
+        restart = QMessageBox.question(
+            self,
+            "Rollback Complete",
+            f"Restored backup '{bname}' ({len(restored)} modules).\nRestart now to run the restored version?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if restart == QMessageBox.StandardButton.Yes:
+            self._save_data()
+            self._prepare_clean_restart()
+            os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())])
+
+    def _test_notif(self):
+        if self.data["settings"]["sound_enabled"]:
+            play_chime("work")
+        send_desktop_notification(
+            "Amman Schedule",
+            "Native KDE desktop notifications & audio chimes are working!",
+            tray=self.tray,
+        )
+
+    def _export_json(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export Schedule Backup", str(Path.home() / "amman-schedule-backup.json"), "JSON (*.json)")
+        if path:
+            Path(path).write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+            QMessageBox.information(self, "Exported", f"Backup saved to {path}")
+
+    def _import_json(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import Schedule Backup", str(Path.home()), "JSON (*.json)")
+        if path:
+            try:
+                loaded = json.loads(Path(path).read_text(encoding="utf-8"))
+                changed = False
+                if "days" in loaded:
+                    self.data["days"].update(loaded["days"])
+                    changed = True
+                if "tasks" in loaded and isinstance(loaded["tasks"], list):
+                    self.data["tasks"] = loaded["tasks"]
+                    ensure_tasks_config(self.data)
+                    changed = True
+                if "day_overrides" in loaded and isinstance(loaded["day_overrides"], dict):
+                    self.data.setdefault("day_overrides", {}).update(loaded["day_overrides"])
+                    changed = True
+                if "content_guard" in loaded and isinstance(loaded["content_guard"], dict):
+                    self.data["content_guard"] = loaded["content_guard"]
+                    ensure_guard_config(self.data)
+                    changed = True
+                if changed:
+                    self._save_data()
+                    self._refresh_today_prayers()
+                    self._render_schedule()
+                    self.prelock_tab.refresh_tasks()
+                    QMessageBox.information(self, "Imported", "Backup merged successfully.")
+            except Exception as exc:
+                QMessageBox.warning(self, "Import Failed", str(exc))
+
+    # ---------------- 1-Second Ticker ----------------
+
+    def _on_tick(self):
+        now = datetime.now()
+        today = date.today()
+        if not self.today_blocks or (now.hour == 0 and now.minute == 0 and now.second < 2):
+            self._refresh_today_prayers()
+            self._notified_keys.clear()
+
+        now_sec = now.hour * 3600 + now.minute * 60 + now.second
+        now_m = now.hour * 60 + now.minute
+
+        cur_blk = None
+        next_blk = None
+        for b in self.today_blocks:
+            if b["start"] <= now_m < b["end"]:
+                cur_blk = b
+            elif b["start"] > now_m and next_blk is None:
+                next_blk = b
+
+        if cur_blk:
+            total = max(1, (cur_blk["end"] - cur_blk["start"]) * 60)
+            elapsed = now_sec - cur_blk["start"] * 60
+            rem_m = max(0, (cur_blk["end"] * 60 - now_sec) // 60)
+            self.lbl_now.setText(f"NOW: {cur_blk['title']}  ({rem_m}m left)")
+            self.now_bar.setValue(max(0, min(100, int(100 * elapsed / total))))
+        else:
+            self.lbl_now.setText("NOW: Free / Sleep Window")
+            self.now_bar.setValue(0)
+
+        if next_blk:
+            wait_m = max(0, (next_blk["start"] * 60 - now_sec) // 60)
+            h, m = divmod(wait_m, 60)
+            eta = f"{h}h {m}m" if h else f"{m}m"
+            self.lbl_next.setText(f"NEXT: {next_blk['title']} in {eta} ({fmt_min(next_blk['start'])})")
+            tray_tip = f"Amman Schedule — {next_blk['title']} in {eta}"
+        else:
+            self.lbl_next.setText("Done for today — rest up for Tahajjud")
+            tray_tip = "Amman Schedule — Sleep well"
+
+        # Zero-rebuild live indicator update (only when minute changes)
+        if self.selected_date == today and now_m != self._last_tick_min:
+            self._last_tick_min = now_m
+            self.timeline.update_now(now_m)
+
+        # Pomodoro tick
+        if self.pomo_running:
+            self.pomo_left_sec -= 1
+            if self.pomo_left_sec <= 0:
+                self._complete_pomo_phase()
+            else:
+                self._update_pomo_display()
+                mm, ss = divmod(self.pomo_left_sec, 60)
+                tray_tip = f"⏱ {mm:02d}:{ss:02d} ({self.pomo_phase.upper()}) | {tray_tip}"
+
+        if tray_tip != self._last_tray_tip:
+            self._last_tray_tip = tray_tip
+            self.tray.setToolTip(tray_tip)
+
+        # Desktop notifications check
+        s = self.data["settings"]
+        if s["notifications"]:
+            lead = int(s["lead_minutes"])
+            iso = today.isoformat()
+            for b in self.today_blocks:
+                # Upcoming block lead alert
+                key_pre = f"{iso}:pre:{b['id']}"
+                if lead > 0 and now_m == b["start"] - lead and key_pre not in self._notified_keys:
+                    self._notified_keys.add(key_pre)
+                    if s["sound_enabled"]:
+                        play_chime("rest")
+                    send_desktop_notification(
+                        f"In {lead}m: {b['title']}",
+                        f"{fmt_min(b['start'])} – {fmt_min(b['end'])} • {b['desc']}",
+                        tray=self.tray,
+                    )
+                # Exact start alert
+                key_start = f"{iso}:start:{b['id']}"
+                if now_m == b["start"] and key_start not in self._notified_keys:
+                    self._notified_keys.add(key_start)
+                    if s["sound_enabled"]:
+                        play_chime("work")
+                    send_desktop_notification(
+                        f"Now: {b['title']}",
+                        b["desc"],
+                        tray=self.tray,
+                    )
+                    self._handle_block_auto_lock(b)
+                # Rocket League hard cutoff alert
+                if s["rl_cutoff_alert"] and b["id"] == "rl":
+                    key_rl = f"{iso}:rl_cut"
+                    if now_m == b["end"] and key_rl not in self._notified_keys:
+                        self._notified_keys.add(key_rl)
+                        if s["sound_enabled"]:
+                            play_chime("work")
+                        send_desktop_notification(
+                            "🛑 Rocket League Hard Cutoff!",
+                            "Close the game now — time to read and protect Tahajjud & Fajr.",
+                            urgency="critical",
+                            tray=self.tray,
+                        )
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Amman Schedule")
+    app.setStyleSheet(QSS)
+    win = AmmanScheduleApp()
+    if "--minimized" not in sys.argv:
+        win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
