@@ -36,6 +36,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from i18n import tr, tr_prayer
 from scheduler_engine import (
     ANCHOR_OPTIONS,
     CATEGORIES,
@@ -232,17 +233,17 @@ class RecommendationBanner(QFrame):
         actions = QHBoxLayout()
         actions.setSpacing(6)
 
-        self._btn_today = QPushButton("Move Today")
+        self._btn_today = QPushButton(tr("rec_move_today"))
         self._btn_today.setObjectName("primary")
         self._btn_today.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_today.clicked.connect(self._emit_today)
 
-        self._btn_perm = QPushButton("Move Permanently")
+        self._btn_perm = QPushButton(tr("rec_move_perm"))
         self._btn_perm.setObjectName("accent")
         self._btn_perm.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_perm.clicked.connect(self._emit_permanent)
 
-        self._btn_dismiss = QPushButton("Dismiss")
+        self._btn_dismiss = QPushButton(tr("rec_dismiss"))
         self._btn_dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_dismiss.clicked.connect(self._emit_dismiss)
 
@@ -363,8 +364,7 @@ class CollisionBanner(QFrame):
             self._lbl_body.setText("")
             self.hide()
             return
-        noun = "Collision" if len(items) == 1 else "Collisions"
-        self._lbl_title.setText(f"⚠️ Schedule {noun} Detected ({len(items)})")
+        self._lbl_title.setText(f"⚠️ {tr('collision_title', count=len(items))}")
         self._lbl_body.setText("\n".join(f"• {c.message}" for c in items))
         self.show()
 
@@ -450,12 +450,12 @@ class SeasonPreviewBar(QWidget):
         row.setContentsMargins(8, 5, 10, 5)
         row.setSpacing(6)
 
-        self._btn_today = QPushButton("Today")
-        self._btn_winter = QPushButton("Winter")
+        self._btn_today = QPushButton(tr("btn_today"))
+        self._btn_winter = QPushButton(tr("season_winter"))
         self._btn_winter.setToolTip("Dec 21 — Winter Solstice")
-        self._btn_spring = QPushButton("Spring")
+        self._btn_spring = QPushButton(tr("season_spring"))
         self._btn_spring.setToolTip("Mar 21 — Spring Equinox")
-        self._btn_summer = QPushButton("Summer")
+        self._btn_summer = QPushButton(tr("season_summer"))
         self._btn_summer.setToolTip("Jun 21 — Summer Solstice")
 
         self._buttons = (
@@ -1207,30 +1207,30 @@ class _AdaptiveTaskCard(QFrame):
 
         # Badges
         if self._is_collision:
-            b_col = QLabel("⚠ Overlap")
+            b_col = QLabel(tr("badge_overlap"))
             b_col.setStyleSheet(_badge_style("#fecaca", "#450a0a", COL_DANGER))
             top.addWidget(b_col)
 
         if blk.get("overridden"):
-            b_ov = QLabel("✨ Today")
+            b_ov = QLabel(tr("badge_today"))
             b_ov.setStyleSheet(_badge_style("#fde68a", "#3b2a08", COL_WARN))
             top.addWidget(b_ov)
 
         mode = blk.get("mode", "prayer_window")
         if mode in ("prayer_relative", "prayer_window"):
-            b_mode = QLabel("🌊 Prayer")
-            b_mode.setToolTip("Moves automatically with Amman prayer times")
+            b_mode = QLabel(tr("badge_prayer"))
+            b_mode.setToolTip("Moves automatically with prayer times")
             b_mode.setStyleSheet(_badge_style("#a7f3d0", "#063b2d", COL_ACCENT))
             top.addWidget(b_mode)
         elif mode == "fixed":
-            b_mode = QLabel("📌 Fixed")
+            b_mode = QLabel(tr("badge_fixed"))
             b_mode.setToolTip("Pinned to an exact clock time")
             b_mode.setStyleSheet(_badge_style("#bae6fd", "#0c3550", COL_PRIMARY))
             top.addWidget(b_mode)
 
         # Compact action buttons
         if blk.get("focusable"):
-            bf = QPushButton("⏱ Focus")
+            bf = QPushButton(tr("btn_focus"))
             bf.setObjectName("tlAction")
             bf.setFixedHeight(22)
             bf.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1270,7 +1270,7 @@ class _AdaptiveTaskCard(QFrame):
 
         note = QLineEdit(note_text)
         note.setObjectName("tlNote")
-        note.setPlaceholderText("Add note...")
+        note.setPlaceholderText(tr("ph_note"))
         note.setMinimumWidth(140)
         note.setMaximumWidth(280)
         note.setFixedHeight(23)
@@ -1429,7 +1429,7 @@ class PrayerTimelineWidget(QWidget):
 
         bar.addStretch()
 
-        self._btn_jump_now = QPushButton("● Now")
+        self._btn_jump_now = QPushButton(tr("btn_now"))
         self._btn_jump_now.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_jump_now.setFixedHeight(24)
         self._btn_jump_now.setStyleSheet(
@@ -1441,7 +1441,7 @@ class PrayerTimelineWidget(QWidget):
         self._btn_jump_now.setVisible(False)
         bar.addWidget(self._btn_jump_now)
 
-        self._btn_compact = QPushButton("Compact View")
+        self._btn_compact = QPushButton(tr("btn_compact"))
         self._btn_compact.setCheckable(True)
         self._btn_compact.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_compact.setFixedHeight(24)
@@ -1522,10 +1522,10 @@ class PrayerTimelineWidget(QWidget):
         for name in PRAYERS:
             if name in prayers:
                 icon = "☀" if name == "Sunrise" else "🕌"
-                events.append((int(prayers[name]), 0, "prayer", (name, int(prayers[name]), PRAYER_COLORS.get(name, COL_PRIMARY), icon)))
+                events.append((int(prayers[name]), 0, "prayer", (tr_prayer(name), int(prayers[name]), PRAYER_COLORS.get(name, COL_PRIMARY), icon)))
 
         if solved_day.bedtime is not None and 0 <= int(solved_day.bedtime) < 1440:
-            events.append((int(solved_day.bedtime), 0, "prayer", ("Bedtime", int(solved_day.bedtime), COL_BEDTIME, "🌙")))
+            events.append((int(solved_day.bedtime), 0, "prayer", (tr_prayer("Bedtime"), int(solved_day.bedtime), COL_BEDTIME, "🌙")))
 
         prev_end: int | None = None
         for blk in blocks:
@@ -1542,7 +1542,7 @@ class PrayerTimelineWidget(QWidget):
         events.sort(key=lambda item: (item[0], item[1]))
 
         if not events:
-            empty = QLabel("No tasks scheduled for this day. Click '+ Add Task' to create one.")
+            empty = QLabel(tr("no_tasks"))
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setStyleSheet(f"color: {COL_MUTED}; padding: 28px; font-size: 13px;")
             self._list_layout.addWidget(empty)

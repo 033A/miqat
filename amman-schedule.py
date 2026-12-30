@@ -5,13 +5,16 @@ import os
 import struct
 import subprocess
 import sys
+import threading
+import time
 import urllib.request
 import wave
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
-from content_blocker import ContentGuardTab, ensure_guard_config
+from bridge_server import DEFAULT_BRIDGE_PORT, LocalBridgeServer, ensure_bridge_config
+from content_blocker import ContentGuardTab, ensure_guard_config, is_strict_locked
 from focus_lock import (
     FocusHudPill,
     KWinFocusManager,
@@ -22,6 +25,28 @@ from focus_lock import (
     ensure_workspace_config,
     get_block_workplace_ids,
     window_matches_rules,
+)
+from i18n import (
+    SUPPORTED_LANGUAGES,
+    apply_qt_layout_direction,
+    get_language,
+    is_rtl,
+    set_language,
+    tr,
+    tr_prayer,
+)
+from location_prayer import (
+    ALADHAN_METHODS,
+    ASR_SCHOOLS,
+    DEFAULT_LOCATION,
+    HIGH_LAT_METHODS,
+    CitySearcher,
+    GlobalPrayerFetcher,
+    LocationAutoDetector,
+    calc_solar_fallback,
+    ensure_location_config,
+    method_for_country,
+    prayer_cache_key,
 )
 from scheduler_engine import (
     Recommendation,
@@ -101,6 +126,8 @@ DEFAULT_SETTINGS = {
     "update_repo": DEFAULT_GITHUB_REPO,
     "auto_check_updates": True,
     "last_update_check": None,
+    "language": "en",
+    "location": dict(DEFAULT_LOCATION),
 }
 
 QSS = """
@@ -321,30 +348,16 @@ def send_desktop_notification(title: str, body: str, urgency: str = "normal", tr
 
 
 def calc_amman_solar_fallback(d: date) -> dict[str, int]:
-    """Astronomical fallback for Amman, Jordan (18 deg Fajr/Isha, Shafi'i Asr)."""
-    doy = d.timetuple().tm_yday
-    b = 2.0 * math.pi * (doy - 81) / 365.0
-    eot = 9.87 * math.sin(2 * b) - 7.53 * math.cos(b) - 1.5 * math.sin(b)
-    decl = math.asin(math.sin(math.radians(23.44)) * math.sin(b))
-    lat = math.radians(AMMAN_LAT)
-    noon = 12.0 + AMMAN_TZ - (AMMAN_LON / 15.0) - (eot / 60.0)
-
-    def ha(alt_deg: float) -> float:
-        cos_h = (math.sin(math.radians(alt_deg)) - math.sin(lat) * math.sin(decl)) / (
-            math.cos(lat) * math.cos(decl)
-        )
-        cos_h = max(-1.0, min(1.0, cos_h))
-        return math.degrees(math.acos(cos_h)) / 15.0
-
-    asr_alt = math.degrees(math.atan(1.0 / (1.0 + math.tan(abs(lat - decl)))))
-    return {
-        "Fajr": round((noon - ha(-18.0)) * 60),
-        "Sunrise": round((noon - ha(-0.833)) * 60),
-        "Dhuhr": round(noon * 60),
-        "Asr": round((noon + ha(asr_alt)) * 60),
-        "Maghrib": round((noon + ha(-0.833)) * 60),
-        "Isha": round((noon + ha(-18.0)) * 60),
-    }
+    """Backward-compatible wrapper for Amman, Jordan using global calc_solar_fallback."""
+    return calc_solar_fallback(
+        d,
+        lat=AMMAN_LAT,
+        lon=AMMAN_LON,
+        tz_name="Asia/Amman",
+        method=23,
+        school=0,
+        high_lat_method=3,
+    )
 
 
 class PrayerFetcher(QThread):
@@ -416,6 +429,40 @@ def create_app_icon() -> QIcon:
 # Main Window
 # ---------------------------------------------------------------------------
 
+_DETACHED_BG_THREADS: set[QThread] = set()
+_THREAD_SIGNAL_NAMES = (
+    "fetched",
+    "failed",
+    "detected",
+    "results_ready",
+    "update_available",
+    "up_to_date",
+    "check_failed",
+    "progress",
+    "succeeded",
+    "finished",
+)
+
+
+def _disconnect_thread_signals(thr: QThread) -> None:
+    for name in _THREAD_SIGNAL_NAMES:
+        sig = getattr(thr, name, None)
+        if sig is None:
+            continue
+        try:
+            sig.disconnect()
+        except (TypeError, RuntimeError):
+            pass
+
+
+def _on_detached_thread_finished(thr: QThread) -> None:
+    _DETACHED_BG_THREADS.discard(thr)
+    try:
+        thr.deleteLater()
+    except RuntimeError:
+        pass
+
+
 class AmmanScheduleApp(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -426,9 +473,15 @@ class AmmanScheduleApp(QMainWindow):
         self.setWindowIcon(self.app_icon)
 
         self._force_quit = False
+        self._shutting_down = False
         self._tray_hint_shown = False
         self._notified_keys: set[str] = set()
-        self._fetch_thread: PrayerFetcher | None = None
+        self._bg_threads: set[QThread] = set()
+        self._pending_fetch_date: date | None = None
+        self._fetch_thread: GlobalPrayerFetcher | None = None
+        self._loc_detector: LocationAutoDetector | None = None
+        self._city_searcher: CitySearcher | None = None
+        self._city_search_results: list[dict] = []
         self._update_checker: UpdateChecker | None = None
         self._update_installer: UpdateInstaller | None = None
         self._available_release: ReleaseInfo | None = None
@@ -439,8 +492,20 @@ class AmmanScheduleApp(QMainWindow):
         ensure_workspace_config(self.data)
         migrated_tasks = ensure_tasks_config(self.data)
         migrated_guard = ensure_guard_config(self.data)
-        if migrated_tasks or migrated_guard:
+        migrated_loc = ensure_location_config(self.data)
+        migrated_bridge = ensure_bridge_config(self.data)
+        if "language" not in self.data["settings"]:
+            self.data["settings"]["language"] = "en"
+            migrated_loc = True
+        if migrated_tasks or migrated_guard or migrated_loc or migrated_bridge:
             self._save_data()
+
+        lang = set_language(str(self.data["settings"].get("language", "en")))
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            apply_qt_layout_direction(app_inst, lang)
+        apply_qt_layout_direction(self, lang)
+        self._update_window_title()
         self.prayer_cache = self._load_cache()
         self.selected_date = date.today()
         self.day_mode = "auto"
@@ -463,6 +528,19 @@ class AmmanScheduleApp(QMainWindow):
         self.focus_hud = FocusHudPill(on_unlock=self._request_early_unlock)
         self.focus_strict_unlock = False
         self._locked_titles: list[str] = []
+        self._locked_title_rules: list[str] = []
+
+        # Secure localhost bridge for X Guard MV3 browser extension
+        self._bridge_lock = threading.Lock()
+        self.bridge_server = LocalBridgeServer(
+            token=str(self.data["settings"].get("bridge_token", "")),
+            status_provider=self._build_bridge_status,
+            port=int(self.data["settings"].get("bridge_port", DEFAULT_BRIDGE_PORT)),
+            on_urge_defeated=self._increment_urge_from_bridge,
+            parent=self,
+        )
+        self.bridge_server.urge_defeated_received.connect(self._on_bridge_urge_defeated)
+        self.bridge_server.start()
 
         self._setup_tray()
         self._build_ui()
@@ -523,28 +601,142 @@ class AmmanScheduleApp(QMainWindow):
             out[k] = raw[k] + int(offs.get(k, 0))
         return out
 
+    def _location(self) -> dict:
+        ensure_location_config(self.data)
+        return self.data["settings"]["location"]
+
+    def _update_window_title(self):
+        loc = self._location()
+        city = str(loc.get("city") or "Amman")
+        self.setWindowTitle(tr("app_title", city=city))
+
     def _get_prayers_sync(self, d: date) -> tuple[dict[str, int], bool]:
-        iso = d.isoformat()
-        if iso in self.prayer_cache:
-            return self._apply_offsets(self.prayer_cache[iso]), True
-        return self._apply_offsets(calc_amman_solar_fallback(d)), False
+        loc = self._location()
+        ckey = prayer_cache_key(d, loc)
+        if ckey in self.prayer_cache:
+            return self._apply_offsets(self.prayer_cache[ckey]), True
+        fallback = calc_solar_fallback(
+            d,
+            lat=float(loc["lat"]),
+            lon=float(loc["lon"]),
+            tz_name=str(loc["timezone"]),
+            method=int(loc["method"]),
+            school=int(loc["school"]),
+            high_lat_method=int(loc["high_lat_method"]),
+        )
+        return self._apply_offsets(fallback), False
+
+    def _track_thread(self, thr: QThread, slot_attr: str | None = None) -> None:
+        self._bg_threads.add(thr)
+        if slot_attr:
+            setattr(self, slot_attr, thr)
+        thr.finished.connect(lambda t=thr, attr=slot_attr: self._on_bg_thread_finished(t, attr))
+
+    def _on_bg_thread_finished(self, thr: QThread, slot_attr: str | None = None) -> None:
+        self._bg_threads.discard(thr)
+        if slot_attr and getattr(self, slot_attr, None) is thr:
+            setattr(self, slot_attr, None)
+        try:
+            thr.deleteLater()
+        except RuntimeError:
+            pass
+        if (
+            slot_attr == "_fetch_thread"
+            and self._pending_fetch_date is not None
+            and not self._shutting_down
+            and not self._force_quit
+        ):
+            pending = self._pending_fetch_date
+            self._pending_fetch_date = None
+            self._fetch_prayers_async(pending)
+
+    def stop_background_threads(self, timeout_ms: int = 2000) -> None:
+        self._shutting_down = True
+        self._pending_fetch_date = None
+        if hasattr(self, "ticker"):
+            self.ticker.stop()
+        if hasattr(self, "_startup_update_timer"):
+            self._startup_update_timer.stop()
+        if hasattr(self, "season_bar") and hasattr(self.season_bar, "_debounce_timer"):
+            self.season_bar._debounce_timer.stop()
+
+        threads: list[QThread] = []
+        seen: set[int] = set()
+        for thr in (
+            *list(self._bg_threads),
+            self._fetch_thread,
+            self._loc_detector,
+            self._city_searcher,
+            self._update_checker,
+            self._update_installer,
+        ):
+            if thr is None or id(thr) in seen:
+                continue
+            seen.add(id(thr))
+            threads.append(thr)
+
+        for thr in threads:
+            _disconnect_thread_signals(thr)
+            try:
+                if thr.isRunning():
+                    thr.requestInterruption()
+                    thr.quit()
+            except RuntimeError:
+                pass
+
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+        for thr in threads:
+            try:
+                if not thr.isRunning():
+                    continue
+                remaining = int((deadline - time.monotonic()) * 1000)
+                if remaining > 0:
+                    thr.wait(remaining)
+            except RuntimeError:
+                pass
+
+        self._bg_threads.clear()
+        self._fetch_thread = None
+        self._loc_detector = None
+        self._city_searcher = None
+        self._update_checker = None
+        self._update_installer = None
+
+        for thr in threads:
+            try:
+                if thr.isRunning():
+                    thr.setParent(None)
+                    _DETACHED_BG_THREADS.add(thr)
+                    thr.finished.connect(lambda t=thr: _on_detached_thread_finished(t))
+                    if not thr.isRunning():
+                        _on_detached_thread_finished(thr)
+                else:
+                    thr.deleteLater()
+            except RuntimeError:
+                pass
 
     def _fetch_prayers_async(self, d: date):
-        iso = d.isoformat()
-        if iso in self.prayer_cache:
+        if self._shutting_down or self._force_quit:
             return
-        if self._fetch_thread and self._fetch_thread.isRunning():
+        loc = self._location()
+        ckey = prayer_cache_key(d, loc)
+        if ckey in self.prayer_cache:
             return
-        self._fetch_thread = PrayerFetcher(d)
-        self._fetch_thread.fetched.connect(self._on_prayers_fetched)
-        self._fetch_thread.start()
+        if self._fetch_thread is not None and self._fetch_thread.isRunning():
+            self._pending_fetch_date = d
+            return
+        thr = GlobalPrayerFetcher(d, loc, parent=self)
+        thr.fetched.connect(self._on_prayers_fetched)
+        self._track_thread(thr, "_fetch_thread")
+        thr.start()
 
-    def _on_prayers_fetched(self, iso: str, parsed: dict):
-        self.prayer_cache[iso] = parsed
+    def _on_prayers_fetched(self, cache_key: str, parsed: dict):
+        self.prayer_cache[cache_key] = parsed
         self._save_cache()
-        if iso == date.today().isoformat():
+        loc = self._location()
+        if cache_key == prayer_cache_key(date.today(), loc):
             self._refresh_today_prayers()
-        if iso == self.selected_date.isoformat():
+        if cache_key == prayer_cache_key(self.selected_date, loc):
             self._render_schedule()
 
     def _solve_for_date(self, d: date, prayers: dict[str, int], day_mode: str = "auto") -> SolvedDay:
@@ -630,20 +822,21 @@ class AmmanScheduleApp(QMainWindow):
 
         # Tabs
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_schedule_tab(), "Schedule")
-        self.tabs.addTab(self._build_focus_tab(), "Focus Timer")
-        self.tabs.addTab(self._build_streaks_tab(), "Streaks & Log")
-        self.tabs.addTab(self._build_settings_tab(), "Settings")
+        self.tabs.addTab(self._build_schedule_tab(), tr("tab_schedule"))
+        self.tabs.addTab(self._build_focus_tab(), tr("tab_focus"))
+        self.tabs.addTab(self._build_streaks_tab(), tr("tab_streaks"))
+        self.tabs.addTab(self._build_settings_tab(), tr("tab_settings"))
         self.prelock_tab = PreLockInTab(self.data, self.focus_lock, self._save_data, self)
-        self.tabs.addTab(self.prelock_tab, "🔒 Pre-Lock Workspaces")
+        self.tabs.addTab(self.prelock_tab, tr("tab_prelock"))
         self.guard_tab = ContentGuardTab(
             self.data,
             self._save_data,
             tray=self.tray,
             notify_fn=send_desktop_notification,
+            bridge_server=self.bridge_server,
             parent=self,
         )
-        self.tabs.addTab(self.guard_tab, "🛡️ Content Guard")
+        self.tabs.addTab(self.guard_tab, tr("tab_guard"))
         self.tabs.currentChanged.connect(self._on_tab_changed)
         main.addWidget(self.tabs, 1)
 
@@ -675,13 +868,13 @@ class AmmanScheduleApp(QMainWindow):
         ctrl.addWidget(self.lbl_date)
         ctrl.addStretch()
 
-        btn_add_task = QPushButton("+ Add Task")
+        btn_add_task = QPushButton(tr("btn_add_task"))
         btn_add_task.setObjectName("accent")
         btn_add_task.clicked.connect(self._add_task)
         ctrl.addWidget(btn_add_task)
 
         self.cmb_mode = QComboBox()
-        self.cmb_mode.addItems(["Auto (By Day)", "Force Uni Day (Mon)", "Force Open Day (Tue)"])
+        self.cmb_mode.addItems([tr("mode_auto"), tr("mode_uni"), tr("mode_open")])
         self.cmb_mode.currentIndexChanged.connect(self._on_mode_change)
         ctrl.addWidget(self.cmb_mode)
         lay.addLayout(ctrl)
@@ -976,6 +1169,93 @@ class AmmanScheduleApp(QMainWindow):
             ol.addWidget(sp, 2, idx)
         lay.addWidget(ocard)
 
+        # Location & Prayer Calculation card
+        loc = self._location()
+        lcard = QFrame()
+        lcard.setObjectName("card")
+        lcl = QVBoxLayout(lcard)
+        lcl.setContentsMargins(16, 14, 16, 14)
+        lcl.setSpacing(8)
+
+        l_title = QLabel(tr("card_location"))
+        l_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 13.5px;")
+        lcl.addWidget(l_title)
+
+        self.lbl_current_loc = QLabel(self._format_location_label(loc))
+        self.lbl_current_loc.setWordWrap(True)
+        self.lbl_current_loc.setStyleSheet("color: #e2e8f0; font-size: 12.5px; font-weight: 600;")
+        lcl.addWidget(self.lbl_current_loc)
+
+        search_row = QHBoxLayout()
+        self.btn_autodetect_loc = QPushButton(tr("btn_autodetect"))
+        self.btn_autodetect_loc.setObjectName("accent")
+        self.btn_autodetect_loc.clicked.connect(self._autodetect_location)
+        self.txt_city_search = QLineEdit()
+        self.txt_city_search.setPlaceholderText(tr("ph_city_search"))
+        self.txt_city_search.returnPressed.connect(self._search_city)
+        self.btn_city_search = QPushButton(tr("btn_search"))
+        self.btn_city_search.setObjectName("primary")
+        self.btn_city_search.clicked.connect(self._search_city)
+        search_row.addWidget(self.btn_autodetect_loc)
+        search_row.addWidget(self.txt_city_search, 1)
+        search_row.addWidget(self.btn_city_search)
+        lcl.addLayout(search_row)
+
+        self.cmb_city_results = QComboBox()
+        self.cmb_city_results.setVisible(False)
+        self.cmb_city_results.currentIndexChanged.connect(self._on_city_result_selected)
+        lcl.addWidget(self.cmb_city_results)
+
+        self.lbl_loc_status = QLabel("")
+        self.lbl_loc_status.setWordWrap(True)
+        self.lbl_loc_status.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
+        lcl.addWidget(self.lbl_loc_status)
+
+        calc_grid = QGridLayout()
+        calc_grid.addWidget(QLabel(tr("lbl_method")), 0, 0)
+        self.cmb_method = QComboBox()
+        for mid, mlabel in ALADHAN_METHODS:
+            self.cmb_method.addItem(f"{mid}: {mlabel}", mid)
+        m_idx = self.cmb_method.findData(int(loc["method"]))
+        if m_idx >= 0:
+            self.cmb_method.setCurrentIndex(m_idx)
+        self.cmb_method.currentIndexChanged.connect(self._save_location_prefs_from_ui)
+        calc_grid.addWidget(self.cmb_method, 0, 1, 1, 3)
+
+        calc_grid.addWidget(QLabel(tr("lbl_school")), 1, 0)
+        self.cmb_school = QComboBox()
+        for sid, slabel in ASR_SCHOOLS:
+            self.cmb_school.addItem(slabel, sid)
+        s_idx = self.cmb_school.findData(int(loc["school"]))
+        if s_idx >= 0:
+            self.cmb_school.setCurrentIndex(s_idx)
+        self.cmb_school.currentIndexChanged.connect(self._save_location_prefs_from_ui)
+        calc_grid.addWidget(self.cmb_school, 1, 1)
+
+        calc_grid.addWidget(QLabel(tr("lbl_high_lat")), 1, 2)
+        self.cmb_high_lat = QComboBox()
+        for hid, hlabel in HIGH_LAT_METHODS:
+            self.cmb_high_lat.addItem(hlabel, hid)
+        h_idx = self.cmb_high_lat.findData(int(loc["high_lat_method"]))
+        if h_idx >= 0:
+            self.cmb_high_lat.setCurrentIndex(h_idx)
+        self.cmb_high_lat.currentIndexChanged.connect(self._save_location_prefs_from_ui)
+        calc_grid.addWidget(self.cmb_high_lat, 1, 3)
+
+        calc_grid.addWidget(QLabel(tr("lbl_language")), 2, 0)
+        self.cmb_language = QComboBox()
+        for code, native_name, rtl_flag in SUPPORTED_LANGUAGES:
+            suffix = " (RTL)" if rtl_flag else ""
+            self.cmb_language.addItem(f"{native_name}{suffix}", code)
+        lang_idx = self.cmb_language.findData(get_language())
+        if lang_idx >= 0:
+            self.cmb_language.setCurrentIndex(lang_idx)
+        self.cmb_language.currentIndexChanged.connect(self._on_language_changed)
+        calc_grid.addWidget(self.cmb_language, 2, 1, 1, 3)
+
+        lcl.addLayout(calc_grid)
+        lay.addWidget(lcard)
+
         # Updates card
         ucard = QFrame()
         ucard.setObjectName("card")
@@ -1049,11 +1329,11 @@ class AmmanScheduleApp(QMainWindow):
     def _setup_tray(self):
         self.tray = QSystemTrayIcon(self.app_icon, self)
         menu = QMenu()
-        act_show = QAction("Open Schedule", self)
+        act_show = QAction(tr("tray_open"), self)
         act_show.triggered.connect(self._show_and_raise)
-        act_timer = QAction("Start / Pause Focus Timer", self)
+        act_timer = QAction(tr("tray_timer"), self)
         act_timer.triggered.connect(self._toggle_pomo)
-        act_quit = QAction("Quit", self)
+        act_quit = QAction(tr("tray_quit"), self)
         act_quit.triggered.connect(self._quit_app)
         menu.addAction(act_show)
         menu.addAction(act_timer)
@@ -1076,11 +1356,10 @@ class AmmanScheduleApp(QMainWindow):
         self.activateWindow()
 
     def _prepare_clean_restart(self):
-        if hasattr(self, "ticker"):
-            self.ticker.stop()
-        if hasattr(self, "_startup_update_timer"):
-            self._startup_update_timer.stop()
+        self.stop_background_threads()
         self._release_focus_lock()
+        if hasattr(self, "bridge_server"):
+            self.bridge_server.stop()
         if hasattr(self, "guard_tab"):
             self.guard_tab.shutdown()
         self._force_quit = True
@@ -1102,6 +1381,7 @@ class AmmanScheduleApp(QMainWindow):
                     tray=self.tray,
                 )
         else:
+            self.stop_background_threads()
             self.tray.hide()
             event.accept()
 
@@ -1128,11 +1408,15 @@ class AmmanScheduleApp(QMainWindow):
         tag = " (Today)" if d == date.today() else ""
         self.lbl_date.setText(d.strftime("%a, %b %d, %Y") + tag)
 
-        src = "AlAdhan Live" if live else "Amman Solar Offline"
+        loc = self._location()
+        src = tr("src_live") if live else tr("src_offline")
         self.lbl_prayers.setText(
-            f"Fajr {fmt_min(prayers['Fajr'])}  •  Sunrise {fmt_min(prayers['Sunrise'])}  •  "
-            f"Dhuhr {fmt_min(prayers['Dhuhr'])}  •  Asr {fmt_min(prayers['Asr'])}  •  "
-            f"Maghrib {fmt_min(prayers['Maghrib'])}  •  Isha {fmt_min(prayers['Isha'])}   [{src}]"
+            f"{tr_prayer('Fajr')} {fmt_min(prayers['Fajr'])}  •  "
+            f"{tr_prayer('Sunrise')} {fmt_min(prayers['Sunrise'])}  •  "
+            f"{tr_prayer('Dhuhr')} {fmt_min(prayers['Dhuhr'])}  •  "
+            f"{tr_prayer('Asr')} {fmt_min(prayers['Asr'])}  •  "
+            f"{tr_prayer('Maghrib')} {fmt_min(prayers['Maghrib'])}  •  "
+            f"{tr_prayer('Isha')} {fmt_min(prayers['Isha'])}   [{loc['city']} • {src}]"
         )
         self.lbl_badges.setText("  |  ".join(solved.badges))
 
@@ -1277,6 +1561,72 @@ class AmmanScheduleApp(QMainWindow):
             self.focus_lock.unlock(restore=True)
         self.focus_hud.hide()
         self._locked_titles = []
+        self._locked_title_rules = []
+
+    def _build_bridge_status(self) -> dict:
+        """Thread-safe status snapshot served to the paired browser extension."""
+        now = datetime.now()
+        now_sec = now.hour * 3600 + now.minute * 60 + now.second
+        now_m = now.hour * 60 + now.minute
+        loc = dict(self.data.get("settings", {}).get("location") or DEFAULT_LOCATION)
+        cfg = self.data.get("content_guard") or {}
+
+        now_block = None
+        for b in list(self.today_blocks):
+            if int(b["start"]) <= now_m < int(b["end"]):
+                rem_m = max(0, (int(b["end"]) * 60 - now_sec) // 60)
+                now_block = {"title": str(b.get("title", "")), "ends_in_min": int(rem_m)}
+                break
+
+        next_prayer = None
+        prayers_copy = dict(self.today_prayers)
+        for p_name in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"):
+            pt = prayers_copy.get(p_name)
+            if pt is not None and int(pt) > now_m:
+                in_min = max(0, (int(pt) * 60 - now_sec) // 60)
+                next_prayer = {
+                    "name": p_name,
+                    "time": fmt_min(int(pt)),
+                    "in_min": int(in_min),
+                }
+                break
+
+        locked, rem_sec = is_strict_locked(cfg)
+        until_epoch = int(datetime.now(timezone.utc).timestamp() + rem_sec) if locked else 0
+
+        return {
+            "app_version": APP_VERSION,
+            "city": str(loc.get("city") or "Amman"),
+            "now_block": now_block,
+            "next_prayer": next_prayer,
+            "focus_lock": {
+                "active": bool(self.focus_lock.is_locked),
+                "labels": list(self._locked_titles),
+                "allowed_titles": list(self._locked_title_rules),
+                "remaining_sec": int(self.pomo_left_sec) if self.pomo_running else 0,
+            },
+            "guard": {
+                "strict_locked": bool(locked),
+                "strict_until_epoch": until_epoch,
+                "calm_levels": int(cfg.get("calm_gate_levels", 5)),
+                "urges_defeated": int(cfg.get("urges_defeated", 0)),
+            },
+        }
+
+    def _increment_urge_from_bridge(self) -> int:
+        """Increment urges_defeated thread-safely when reported by the browser extension."""
+        with self._bridge_lock:
+            cfg = self.data.setdefault("content_guard", {})
+            next_count = max(0, int(cfg.get("urges_defeated", 0))) + 1
+            cfg["urges_defeated"] = next_count
+            self.data.setdefault("guard", {})["urges_defeated"] = next_count
+            return next_count
+
+    def _on_bridge_urge_defeated(self, _count: int):
+        """Main-thread Qt slot persisting updated urge count and refreshing badge."""
+        self._save_data()
+        if hasattr(self, "guard_tab"):
+            self.guard_tab.refresh_urges_badge()
 
     def _request_early_unlock(self):
         if confirm_early_unlock(self.focus_hud, self.focus_strict_unlock):
@@ -1299,7 +1649,8 @@ class AmmanScheduleApp(QMainWindow):
             return False
         if not dlg.start_without_lock:
             self.focus_strict_unlock = dlg.strict_mode
-            self._locked_titles = dlg.selected_labels
+            self._locked_titles = list(dlg.selected_labels)
+            self._locked_title_rules = list(dlg.selected_titles_rules)
             self.hide()
             ok = self.focus_lock.lock_to_workspace(
                 dlg.selected_ids,
@@ -1339,7 +1690,8 @@ class AmmanScheduleApp(QMainWindow):
             if matched_ids:
                 restore_ids = [w["id"] for w in wins if not w["minimized"] and w["id"] not in matched_ids]
                 self.focus_strict_unlock = True
-                self._locked_titles = names
+                self._locked_titles = list(names)
+                self._locked_title_rules = list(titles)
                 self.hide()
                 if self.focus_lock.lock_to_workspace(matched_ids, apps, titles, restore_ids):
                     self.pomo_running = True
@@ -1617,6 +1969,152 @@ class AmmanScheduleApp(QMainWindow):
         self._refresh_today_prayers()
         self._render_schedule()
 
+    # ---------------- Location & Language ----------------
+
+    def _format_location_label(self, loc: dict) -> str:
+        return tr(
+            "lbl_current_loc",
+            city=loc.get("city", "Amman"),
+            country=loc.get("country", "Jordan"),
+            lat=float(loc.get("lat", AMMAN_LAT)),
+            lon=float(loc.get("lon", AMMAN_LON)),
+            tz=loc.get("timezone", "Asia/Amman"),
+        )
+
+    def _apply_new_location(self, new_loc: dict):
+        loc = self._location()
+        for k in ("city", "country", "country_code", "lat", "lon", "timezone", "method", "school", "high_lat_method"):
+            if k in new_loc and new_loc[k] is not None:
+                loc[k] = new_loc[k]
+        ensure_location_config(self.data)
+        self._save_data()
+        self._sync_location_ui()
+        self._update_window_title()
+        self._refresh_today_prayers()
+        self._render_schedule()
+        self._fetch_prayers_async(self.selected_date)
+
+    def _sync_location_ui(self):
+        loc = self._location()
+        self.lbl_current_loc.setText(self._format_location_label(loc))
+        for combo, key in (
+            (self.cmb_method, "method"),
+            (self.cmb_school, "school"),
+            (self.cmb_high_lat, "high_lat_method"),
+        ):
+            idx = combo.findData(int(loc[key]))
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+
+    def _save_location_prefs_from_ui(self):
+        loc = self._location()
+        loc["method"] = int(self.cmb_method.currentData())
+        loc["school"] = int(self.cmb_school.currentData())
+        loc["high_lat_method"] = int(self.cmb_high_lat.currentData())
+        self._save_data()
+        self._sync_location_ui()
+        self._refresh_today_prayers()
+        self._render_schedule()
+        self._fetch_prayers_async(self.selected_date)
+
+    def _autodetect_location(self):
+        if self._shutting_down or self._force_quit:
+            return
+        if self._loc_detector is not None and self._loc_detector.isRunning():
+            return
+        self.btn_autodetect_loc.setEnabled(False)
+        self.lbl_loc_status.setStyleSheet("color: #38bdf8; font-size: 11.5px;")
+        self.lbl_loc_status.setText("Detecting location via IP...")
+        det = LocationAutoDetector(parent=self)
+        det.detected.connect(self._on_location_detected)
+        det.failed.connect(self._on_location_error)
+        det.finished.connect(lambda: self.btn_autodetect_loc.setEnabled(True))
+        self._track_thread(det, "_loc_detector")
+        det.start()
+
+    def _on_location_detected(self, info: dict):
+        self._apply_new_location(info)
+        self.lbl_loc_status.setStyleSheet("color: #10b981; font-size: 11.5px;")
+        self.lbl_loc_status.setText(
+            f"Detected: {info['city']}, {info['country']} (method {info['method']})"
+        )
+
+    def _search_city(self):
+        if self._shutting_down or self._force_quit:
+            return
+        query = self.txt_city_search.text().strip()
+        if not query:
+            return
+        if self._city_searcher is not None and self._city_searcher.isRunning():
+            return
+        self.btn_city_search.setEnabled(False)
+        self.lbl_loc_status.setStyleSheet("color: #38bdf8; font-size: 11.5px;")
+        self.lbl_loc_status.setText(f"Searching '{query}'...")
+        searcher = CitySearcher(query, parent=self)
+        searcher.results_ready.connect(self._on_city_results)
+        searcher.failed.connect(self._on_location_error)
+        searcher.finished.connect(lambda: self.btn_city_search.setEnabled(True))
+        self._track_thread(searcher, "_city_searcher")
+        searcher.start()
+
+    def _on_city_results(self, results: list):
+        self._city_search_results = list(results)
+        self.cmb_city_results.blockSignals(True)
+        self.cmb_city_results.clear()
+        if not results:
+            self.cmb_city_results.setVisible(False)
+            self.lbl_loc_status.setStyleSheet("color: #f59e0b; font-size: 11.5px;")
+            self.lbl_loc_status.setText("No matching cities found.")
+            self.cmb_city_results.blockSignals(False)
+            return
+        self.cmb_city_results.addItem("Select a city...", None)
+        for item in results:
+            self.cmb_city_results.addItem(item.get("display_name", item.get("city", "")), item)
+        self.cmb_city_results.setVisible(True)
+        self.cmb_city_results.blockSignals(False)
+        self.lbl_loc_status.setStyleSheet("color: #10b981; font-size: 11.5px;")
+        self.lbl_loc_status.setText(f"Found {len(results)} result(s). Pick one from the dropdown.")
+
+    def _on_city_result_selected(self, idx: int):
+        item = self.cmb_city_results.itemData(idx)
+        if not isinstance(item, dict):
+            return
+        self._apply_new_location(item)
+        self.cmb_city_results.setVisible(False)
+        self.lbl_loc_status.setStyleSheet("color: #10b981; font-size: 11.5px;")
+        self.lbl_loc_status.setText(f"Location updated to {item['city']}, {item['country']}.")
+
+    def _on_location_error(self, msg: str):
+        self.lbl_loc_status.setStyleSheet("color: #f87171; font-size: 11.5px;")
+        self.lbl_loc_status.setText(msg)
+
+    def _on_language_changed(self):
+        new_lang = str(self.cmb_language.currentData() or "en")
+        old_lang = str(self.data["settings"].get("language", "en"))
+        if new_lang == old_lang:
+            return
+        self.data["settings"]["language"] = new_lang
+        self._save_data()
+        set_language(new_lang)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            apply_qt_layout_direction(app_inst, new_lang)
+        apply_qt_layout_direction(self, new_lang)
+        self._update_window_title()
+        self._render_schedule()
+
+        restart = QMessageBox.question(
+            self,
+            tr("lang_restart_title"),
+            tr("lang_restart_body"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if restart == QMessageBox.StandardButton.Yes:
+            self._prepare_clean_restart()
+            os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())])
+
     # ---------------- Updates & Rollback ----------------
 
     def _maybe_auto_check_updates(self):
@@ -1624,6 +2122,8 @@ class AmmanScheduleApp(QMainWindow):
             self._check_for_updates(silent=True)
 
     def _check_for_updates(self, silent: bool = False):
+        if self._shutting_down or self._force_quit:
+            return
         if self._update_checker is not None and self._update_checker.isRunning():
             return
         if self._update_installer is not None and self._update_installer.isRunning():
@@ -1643,12 +2143,13 @@ class AmmanScheduleApp(QMainWindow):
         checker.up_to_date.connect(lambda v, s=silent: self._on_update_up_to_date(v, s))
         checker.check_failed.connect(lambda err, s=silent: self._on_update_check_failed(err, s))
         checker.finished.connect(self._cleanup_update_checker)
-        self._update_checker = checker
+        self._track_thread(checker, "_update_checker")
         checker.start()
 
     def _cleanup_update_checker(self):
         self.btn_check_update.setEnabled(True)
-        self._update_checker = None
+        if self._update_checker is not None and not self._update_checker.isRunning():
+            self._update_checker = None
 
     def _on_update_available(self, rel: ReleaseInfo):
         self._available_release = rel
@@ -1675,6 +2176,8 @@ class AmmanScheduleApp(QMainWindow):
         QMessageBox.information(self, f"Release Notes — v{rel.version}", body)
 
     def _start_update_install(self, rel: ReleaseInfo):
+        if self._shutting_down or self._force_quit:
+            return
         if self._update_installer is not None and self._update_installer.isRunning():
             return
         self.btn_check_update.setEnabled(False)
@@ -1687,7 +2190,7 @@ class AmmanScheduleApp(QMainWindow):
         installer.progress.connect(self._on_update_progress)
         installer.succeeded.connect(self._on_update_installed)
         installer.failed.connect(self._on_update_failed)
-        self._update_installer = installer
+        self._track_thread(installer, "_update_installer")
         installer.start()
 
     def _on_update_progress(self, msg: str):
@@ -1695,14 +2198,12 @@ class AmmanScheduleApp(QMainWindow):
         self.lbl_update_status.setText(msg)
 
     def _on_update_installed(self, version: str, backup_path: str):
-        self._update_installer = None
         self._save_data()
         self.btn_rollback_update.setEnabled(has_backup())
         self._prepare_clean_restart()
         os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())])
 
     def _on_update_failed(self, err: str):
-        self._update_installer = None
         self.btn_check_update.setEnabled(True)
         self.btn_rollback_update.setEnabled(has_backup())
         self.update_banner.set_error(err)
@@ -1812,21 +2313,22 @@ class AmmanScheduleApp(QMainWindow):
             total = max(1, (cur_blk["end"] - cur_blk["start"]) * 60)
             elapsed = now_sec - cur_blk["start"] * 60
             rem_m = max(0, (cur_blk["end"] * 60 - now_sec) // 60)
-            self.lbl_now.setText(f"NOW: {cur_blk['title']}  ({rem_m}m left)")
+            self.lbl_now.setText(tr("hero_now", title=cur_blk["title"], rem=rem_m))
             self.now_bar.setValue(max(0, min(100, int(100 * elapsed / total))))
         else:
-            self.lbl_now.setText("NOW: Free / Sleep Window")
+            self.lbl_now.setText(tr("hero_now_free"))
             self.now_bar.setValue(0)
 
+        city = str(self._location().get("city") or "Amman")
         if next_blk:
             wait_m = max(0, (next_blk["start"] * 60 - now_sec) // 60)
             h, m = divmod(wait_m, 60)
             eta = f"{h}h {m}m" if h else f"{m}m"
-            self.lbl_next.setText(f"NEXT: {next_blk['title']} in {eta} ({fmt_min(next_blk['start'])})")
-            tray_tip = f"Amman Schedule — {next_blk['title']} in {eta}"
+            self.lbl_next.setText(tr("hero_next", title=next_blk["title"], eta=eta, time=fmt_min(next_blk["start"])))
+            tray_tip = f"{city} Schedule — {next_blk['title']} in {eta}"
         else:
-            self.lbl_next.setText("Done for today — rest up for Tahajjud")
-            tray_tip = "Amman Schedule — Sleep well"
+            self.lbl_next.setText(tr("hero_done"))
+            tray_tip = f"{city} Schedule — {tr('hero_done')}"
 
         # Zero-rebuild live indicator update (only when minute changes)
         if self.selected_date == today and now_m != self._last_tick_min:
@@ -1893,7 +2395,8 @@ class AmmanScheduleApp(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("Amman Schedule")
+    app.setDesktopFileName("amman-schedule")
+    app.setApplicationName("Prayer-Anchored Schedule")
     app.setStyleSheet(QSS)
     win = AmmanScheduleApp()
     if "--minimized" not in sys.argv:

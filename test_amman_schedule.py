@@ -7,13 +7,19 @@ import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 BIN_DIR = Path("/home/a033/.local/bin")
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
+import bridge_server as bs
+import calm_gate as cg
 import content_blocker as cb
 import focus_lock as fl
+import i18n
+import location_prayer as lp
+import package_extension as pkg
 import scheduler_engine as se
 import timeline_ui as tu
 import updater as upd
@@ -573,6 +579,416 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue(upd.should_auto_check({"auto_check_updates": True, "last_update_check": old}, now=now))
 
 
+class TestLocationPrayer(unittest.TestCase):
+    def test_solar_fallback_worldwide_and_high_latitude(self):
+        cities = [
+            ("Amman", 31.9539, 35.9106, "Asia/Amman", 23, date(2026, 6, 21)),
+            ("London", 51.5074, -0.1278, "Europe/London", 3, date(2026, 6, 21)),
+            ("Oslo", 59.9139, 10.7522, "Europe/Oslo", 3, date(2026, 6, 21)),
+            ("Tokyo", 35.6762, 139.6503, "Asia/Tokyo", 3, date(2026, 3, 21)),
+            ("New York Winter", 40.7128, -74.0060, "America/New_York", 2, date(2026, 1, 15)),
+            ("New York Summer", 40.7128, -74.0060, "America/New_York", 2, date(2026, 7, 15)),
+        ]
+        results = {}
+        for name, lat, lon, tz, method, d in cities:
+            for hl in (1, 2, 3) if name == "Oslo" else (3,):
+                p = lp.calc_solar_fallback(d, lat=lat, lon=lon, tz_name=tz, method=method, school=0, high_lat_method=hl)
+                self.assertEqual(set(p.keys()), {"Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"})
+                self.assertTrue(
+                    0 <= p["Fajr"] < p["Sunrise"] < p["Dhuhr"] < p["Asr"] < p["Maghrib"] < p["Isha"] <= 1439,
+                    f"{name} hl={hl}: invalid ordering {p}",
+                )
+            results[name] = p
+
+        # DST check: New York Dhuhr shifts ~1h between Jan (EST) and Jul (EDT)
+        self.assertGreater(results["New York Summer"]["Dhuhr"] - results["New York Winter"]["Dhuhr"], 40)
+
+        # Shafi vs Hanafi Asr: Hanafi Asr is later
+        shafi = lp.calc_solar_fallback(date(2026, 6, 21), 31.9539, 35.9106, "Asia/Amman", method=23, school=0)
+        hanafi = lp.calc_solar_fallback(date(2026, 6, 21), 31.9539, 35.9106, "Asia/Amman", method=23, school=1)
+        self.assertGreater(hanafi["Asr"] - shafi["Asr"], 45)
+
+    def test_country_method_mapping_and_cache_keys(self):
+        expected = {
+            "JO": 23, "SA": 4, "US": 2, "CA": 2, "EG": 5, "TR": 13,
+            "MY": 17, "ID": 20, "PK": 1, "IN": 1, "BD": 1, "FR": 12,
+            "AE": 16, "KW": 9, "QA": 10, "SG": 11, "TN": 18, "DZ": 19,
+            "MA": 21, "PT": 22, "RU": 14,
+        }
+        for cc, mid in expected.items():
+            self.assertEqual(lp.method_for_country(cc), mid)
+            self.assertEqual(lp.method_for_country(cc.lower()), mid)
+        self.assertEqual(lp.method_for_country("ZZ"), 3)
+        self.assertEqual(lp.method_for_country(None), 3)
+
+        d = date(2026, 12, 29)
+        amman_loc = dict(lp.DEFAULT_LOCATION)
+        berlin_loc = {"lat": 52.52, "lon": 13.405, "method": 3, "school": 0}
+        hanafi_loc = dict(amman_loc, school=1)
+        k_amman = lp.prayer_cache_key(d, amman_loc)
+        k_berlin = lp.prayer_cache_key(d, berlin_loc)
+        k_hanafi = lp.prayer_cache_key(d, hanafi_loc)
+        self.assertNotEqual(k_amman, k_berlin)
+        self.assertNotEqual(k_amman, k_hanafi)
+
+
+class TestI18n(unittest.TestCase):
+    def tearDown(self):
+        i18n.set_language("en")
+
+    def test_all_7_languages_complete_and_rtl(self):
+        codes = [c for c, _name, _rtl in i18n.SUPPORTED_LANGUAGES]
+        self.assertEqual(set(codes), {"en", "ar", "de", "tr", "fr", "id", "ur"})
+        en_keys = set(i18n.TRANSLATIONS["en"].keys())
+        self.assertGreater(len(en_keys), 80)
+
+        for code in codes:
+            self.assertIn(code, i18n.TRANSLATIONS)
+            lang_dict = i18n.TRANSLATIONS[code]
+            missing = en_keys - set(lang_dict.keys())
+            self.assertEqual(missing, set(), f"Language '{code}' missing keys: {missing}")
+            for k, v in lang_dict.items():
+                self.assertTrue(isinstance(v, str) and v.strip(), f"Empty translation {code}.{k}")
+
+        self.assertTrue(i18n.is_rtl("ar"))
+        self.assertTrue(i18n.is_rtl("ur"))
+        for ltr in ("en", "de", "tr", "fr", "id"):
+            self.assertFalse(i18n.is_rtl(ltr))
+
+        # Fallback to en when a key is missing in active language
+        i18n.set_language("ar")
+        self.assertEqual(i18n.tr_prayer("Fajr"), i18n.TRANSLATIONS["ar"]["prayer_Fajr"])
+        self.assertEqual(i18n.tr("nonexistent_key_xyz"), "nonexistent_key_xyz")
+
+        # Confirm new modules are registered for auto-update
+        self.assertIn("location_prayer.py", upd.MANAGED_MODULES)
+        self.assertIn("i18n.py", upd.MANAGED_MODULES)
+
+
+class TestXGuardExtension(unittest.TestCase):
+    def test_install_x_guard_extension_modes(self):
+        import re
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = Path(tmp) / "x-guard-extension"
+            out = cb.install_x_guard_extension(mode="hide_post", target_dir=ext_dir, calm_levels=5)
+            self.assertEqual(out, ext_dir)
+
+            expected_files = (
+                "manifest.json",
+                "background.js",
+                "content.js",
+                "popup.html",
+                "popup.css",
+                "popup.js",
+                "calm_gate.html",
+                "calm_gate.css",
+                "calm_gate.js",
+                "focus_blocked.html",
+                "focus_blocked.css",
+                "focus_blocked.js",
+                "icons/icon16.png",
+                "icons/icon48.png",
+                "icons/icon128.png",
+            )
+            for fname in expected_files:
+                fpath = ext_dir / fname
+                self.assertTrue(fpath.is_file(), f"Missing extension file: {fname}")
+                self.assertGreater(fpath.stat().st_size, 0, f"Empty extension file: {fname}")
+
+            manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["manifest_version"], 3)
+            self.assertEqual(manifest["action"]["default_popup"], "popup.html")
+            self.assertIn("storage", manifest["permissions"])
+            self.assertIn("alarms", manifest["permissions"])
+            self.assertIn("tabs", manifest["optional_permissions"])
+            self.assertIn("http://127.0.0.1:48731/*", manifest["optional_host_permissions"])
+            self.assertEqual(manifest["background"]["service_worker"], "background.js")
+            self.assertEqual(manifest["background"]["scripts"], ["background.js"])
+            matches = manifest["content_scripts"][0]["matches"]
+            self.assertIn("https://x.com/*", matches)
+            self.assertIn("https://twitter.com/*", matches)
+            self.assertIn("gecko", manifest["browser_specific_settings"])
+
+            # Strict MV3 CSP checks: zero inline <script> body & zero inline on*= handlers
+            for html_name in ("popup.html", "calm_gate.html", "focus_blocked.html"):
+                html = (ext_dir / html_name).read_text(encoding="utf-8")
+                self.assertIsNone(
+                    re.search(r"\bon[a-z]+\s*=", html, re.IGNORECASE),
+                    f"Inline event handler found in {html_name}",
+                )
+                for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", html, re.IGNORECASE | re.DOTALL):
+                    attrs, body = m.group(1), m.group(2).strip()
+                    self.assertIn("src=", attrs.lower(), f"Inline script without src in {html_name}")
+                    self.assertEqual(body, "", f"Non-empty inline script body in {html_name}")
+                self.assertNotIn("https://cdn.", html.lower())
+
+            js_hide = (ext_dir / "content.js").read_text(encoding="utf-8")
+            self.assertIn('const MODE = "hide_post"', js_hide)
+            self.assertIn("chrome.storage.onChanged", js_hide)
+            self.assertIn("sensitiveMediaWarning", js_hide)
+            self.assertIn("محتوى للبالغين", js_hide)
+            self.assertIn("/settings/content_you_see", js_hide)
+            self.assertIn("this profile may include potentially sensitive content", js_hide)
+
+            bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
+            self.assertIn("resume_x_guard", bg_js)
+            self.assertIn("chrome.alarms.onAlarm", bg_js)
+
+            calm_js = (ext_dir / "calm_gate.js").read_text(encoding="utf-8")
+            self.assertIn("AudioContext", calm_js)
+            self.assertIn("visibilitychange", calm_js)
+            self.assertIn("Take a breath", calm_js)
+
+            status_hide = cb.get_x_guard_status(ext_dir)
+            self.assertTrue(status_hide["installed"])
+            self.assertEqual(status_hide["mode"], "hide_post")
+            self.assertEqual(status_hide["missing"], [])
+
+            cb.install_x_guard_extension(mode="replace_badge", target_dir=ext_dir)
+            js_badge = (ext_dir / "content.js").read_text(encoding="utf-8")
+            self.assertIn('const MODE = "replace_badge"', js_badge)
+            self.assertIn("Adult / Sensitive Media Blocked by Content Guard", js_badge)
+            status_badge = cb.get_x_guard_status(ext_dir)
+            self.assertEqual(status_badge["mode"], "replace_badge")
+
+            # Missing file detection
+            (ext_dir / "popup.js").unlink()
+            incomplete = cb.get_x_guard_status(ext_dir)
+            self.assertFalse(incomplete["installed"])
+            self.assertIn("popup.js", incomplete["missing"])
+
+            with self.assertRaises(ValueError):
+                cb.install_x_guard_extension(mode="invalid_mode", target_dir=ext_dir)
+
+            # Verify default config migration sets x_guard_mode
+            cfg_data: dict = {}
+            self.assertTrue(cb.ensure_guard_config(cfg_data))
+            self.assertEqual(cfg_data["content_guard"]["x_guard_mode"], "hide_post")
+
+
+class TestCalmGate(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PyQt6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_calm_wav_generation(self):
+        import wave
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = cg.ensure_calm_sounds(Path(tmp))
+            expected_keys = {"pad_0", "pad_1", "pad_2", "pad_3", "pad_4", "reset", "complete"}
+            self.assertEqual(set(paths.keys()), expected_keys)
+            for key, p in paths.items():
+                self.assertTrue(p.is_file(), f"Missing sound file for {key}")
+                self.assertGreater(p.stat().st_size, 1000)
+                with wave.open(str(p), "rb") as wf:
+                    self.assertEqual(wf.getnchannels(), 1)
+                    self.assertEqual(wf.getsampwidth(), 2)
+                    self.assertGreater(wf.getframerate(), 0)
+                    self.assertGreater(wf.getnframes(), 1000)
+
+    def test_calm_gate_sequence_validation_and_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dlg = cg.CalmGateDialog(levels=3, sound_dir=Path(tmp))
+            dlg.set_muted(True)
+            try:
+                self.assertEqual(dlg.stack.currentIndex(), 0)
+                dlg.start_echo_stage()
+                self.assertEqual(dlg.stack.currentIndex(), 1)
+                self.assertEqual(dlg.current_level, 1)
+
+                # Level 1 = 3-step sequence
+                dlg._sequence = [0, 2, 4]
+                dlg._input_pos = 0
+                dlg._input_locked = False
+                # Wrong tap gently resets current level
+                res = dlg.handle_pad_input(1, autoplay_next=False)
+                self.assertEqual(res, "wrong")
+                self.assertEqual(dlg._input_pos, 0)
+                self.assertIn("take a breath", dlg.lbl_echo_status.text().lower())
+
+                # Correct Level 1 advances to Level 2 (4 steps)
+                self.assertEqual(dlg.handle_pad_input(0, autoplay_next=False), "correct")
+                self.assertEqual(dlg.handle_pad_input(2, autoplay_next=False), "correct")
+                self.assertEqual(dlg.handle_pad_input(4, autoplay_next=False), "level_up")
+                self.assertEqual(dlg.current_level, 2)
+                self.assertEqual(len(dlg._sequence), 4)
+
+                # Complete Level 2 -> Level 3 (5 steps)
+                dlg._sequence = [1, 3, 2, 0]
+                dlg._input_pos = 0
+                for pad in dlg._sequence[:-1]:
+                    self.assertEqual(dlg.handle_pad_input(pad, autoplay_next=False), "correct")
+                self.assertEqual(dlg.handle_pad_input(dlg._sequence[-1], autoplay_next=False), "level_up")
+                self.assertEqual(dlg.current_level, 3)
+                self.assertEqual(len(dlg._sequence), 5)
+
+                # Complete Level 3 -> enters Stage 3 Self-Control Checkpoint
+                dlg._sequence = [4, 3, 2, 1, 0]
+                dlg._input_pos = 0
+                for pad in dlg._sequence[:-1]:
+                    self.assertEqual(dlg.handle_pad_input(pad, autoplay_next=False), "correct")
+                self.assertEqual(dlg.handle_pad_input(dlg._sequence[-1], autoplay_next=False), "complete")
+                self.assertEqual(dlg.stack.currentIndex(), 2)
+                self.assertFalse(dlg.btn_proceed_unlock.isEnabled())
+
+                # Distinct results for Keep Guard vs Unlock
+                dlg.done(cg.RESULT_KEPT_GUARD)
+                self.assertEqual(dlg.result(), cg.RESULT_KEPT_GUARD)
+                self.assertEqual(cg.RESULT_KEPT_GUARD, 2)
+                self.assertEqual(cg.RESULT_UNLOCK, 1)
+            finally:
+                dlg._stop_all_timers()
+                dlg.deleteLater()
+
+    def test_guard_config_persists_calm_gate_and_urges(self):
+        data: dict = {}
+        self.assertTrue(cb.ensure_guard_config(data))
+        cfg = data["content_guard"]
+        self.assertTrue(cfg["calm_gate_enabled"])
+        self.assertEqual(cfg["calm_gate_levels"], 5)
+        self.assertEqual(cfg["urges_defeated"], 0)
+
+        cfg["calm_gate_levels"] = 99
+        cfg["urges_defeated"] = 4
+        self.assertTrue(cb.ensure_guard_config(data))
+        self.assertEqual(cfg["calm_gate_levels"], 7)
+        self.assertEqual(cfg["urges_defeated"], 4)
+
+        self.assertIn("calm_gate.py", upd.MANAGED_MODULES)
+
+
+class TestBridgeServer(unittest.TestCase):
+    def test_security_and_endpoints(self):
+        import http.client
+
+        token = "a" * 32
+        state = {"urges": 0}
+
+        def get_status():
+            return {
+                "app_version": upd.APP_VERSION,
+                "city": "Amman",
+                "now_block": {"title": "Deep Work", "ends_in_min": 25},
+                "next_prayer": {"name": "Asr", "time": "3:15 PM", "in_min": 40},
+                "focus_lock": {"active": False, "labels": [], "allowed_titles": [], "remaining_sec": 0},
+                "guard": {"strict_locked": False, "strict_until_epoch": 0, "calm_levels": 5, "urges_defeated": state["urges"]},
+            }
+
+        def inc_urge():
+            state["urges"] += 1
+            return state["urges"]
+
+        srv = bs.LocalBridgeServer(token=token, status_provider=get_status, port=0, on_urge_defeated=inc_urge)
+        self.assertTrue(srv.start(), f"Bridge failed to start: {srv.last_error}")
+        try:
+            port = srv.bound_port
+            self.assertGreater(port, 0)
+
+            def req(method, path, headers=None, body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                data = resp.read().decode("utf-8")
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                conn.close()
+                return resp.status, hdrs, data
+
+            # Missing & wrong token -> 401
+            st, _, _ = req("GET", "/api/v1/status", {"Host": f"127.0.0.1:{port}"})
+            self.assertEqual(st, 401)
+            st, _, _ = req("GET", "/api/v1/status", {"Host": f"127.0.0.1:{port}", "X-Bridge-Token": "wrong"})
+            self.assertEqual(st, 401)
+
+            # Bad Host header -> 403
+            st, _, _ = req("GET", "/api/v1/status", {"Host": "evil.com:1234", "X-Bridge-Token": token})
+            self.assertEqual(st, 403)
+
+            # Bad web Origin -> 403
+            st, _, _ = req("GET", "/api/v1/status", {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.com", "X-Bridge-Token": token})
+            self.assertEqual(st, 403)
+
+            # Extension Origin CORS preflight -> 204
+            st, hdrs, _ = req("OPTIONS", "/api/v1/status", {"Host": f"127.0.0.1:{port}", "Origin": "chrome-extension://abcdef"})
+            self.assertEqual(st, 204)
+            self.assertEqual(hdrs.get("access-control-allow-origin"), "chrome-extension://abcdef")
+
+            # Valid GET /api/v1/status -> 200
+            st, hdrs, raw = req("GET", "/api/v1/status", {"Host": f"127.0.0.1:{port}", "Origin": "moz-extension://xyz", "X-Bridge-Token": token})
+            self.assertEqual(st, 200)
+            self.assertEqual(hdrs.get("access-control-allow-origin"), "moz-extension://xyz")
+            payload = json.loads(raw)
+            self.assertEqual(payload["city"], "Amman")
+            self.assertEqual(payload["guard"]["urges_defeated"], 0)
+
+            # Valid POST /api/v1/urge-defeated -> 200 + increments counter
+            st, _, raw = req("POST", "/api/v1/urge-defeated", {"Host": f"127.0.0.1:{port}", "X-Bridge-Token": token}, body="{}")
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw), {"ok": True, "urges_defeated": 1})
+            self.assertEqual(state["urges"], 1)
+        finally:
+            srv.stop()
+
+
+class TestPackageExtension(unittest.TestCase):
+    def test_builds_chromium_and_firefox_zips_without_secrets(self):
+        import re
+        import zipfile
+
+        secret = "deadbeef" * 4
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src_ext"
+            dist = root / "dist"
+            # Generate local unpacked build WITH a pairing token to prove packager strips it
+            cb.install_x_guard_extension(mode="hide_post", target_dir=src, local_bridge_token=secret)
+            self.assertTrue((src / "local_config.json").is_file())
+
+            result = pkg.package_all_stores(
+                source_dir=src,
+                dist_dir=dist,
+                mirror_dir=None,
+                forbidden_tokens=[secret],
+            )
+            cr_zip = Path(result["chromium"])
+            ff_zip = Path(result["firefox"])
+            self.assertTrue(cr_zip.is_file())
+            self.assertTrue(ff_zip.is_file())
+
+            for label, zpath in (("chromium", cr_zip), ("firefox", ff_zip)):
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    names = set(zf.namelist())
+                    self.assertNotIn("local_config.json", names)
+                    for icon in ("icons/icon16.png", "icons/icon48.png", "icons/icon128.png"):
+                        self.assertIn(icon, names)
+                        self.assertTrue(zf.read(icon).startswith(pkg.PNG_SIGNATURE))
+                    for n in names:
+                        if n.endswith((".json", ".js", ".html", ".css")):
+                            txt = zf.read(n).decode("utf-8")
+                            self.assertNotIn(secret, txt)
+                            if n.endswith(".html"):
+                                self.assertIsNone(re.search(r"\bon[a-z]+\s*=", txt, re.I))
+                                for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", txt, re.I | re.S):
+                                    self.assertIn("src=", m.group(1).lower())
+                                    self.assertEqual(m.group(2).strip(), "")
+                    mf = json.loads(zf.read("manifest.json").decode("utf-8"))
+                    self.assertEqual(mf["manifest_version"], 3)
+                    if label == "chromium":
+                        self.assertEqual(mf["background"], {"service_worker": "background.js"})
+                        self.assertNotIn("browser_specific_settings", mf)
+                    else:
+                        self.assertEqual(mf["background"], {"scripts": ["background.js"]})
+                        gecko = mf["browser_specific_settings"]["gecko"]
+                        self.assertEqual(gecko["strict_min_version"], "121.0")
+                        self.assertEqual(gecko["data_collection_permissions"]["required"], ["none"])
+
+            self.assertIn("bridge_server.py", upd.MANAGED_MODULES)
+            self.assertIn("package_extension.py", upd.MANAGED_MODULES)
+            self.assertIn("package_extension.py", upd.EXECUTABLE_MODULES)
+
+
 class TestOffscreenUISmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -582,34 +998,43 @@ class TestOffscreenUISmoke(unittest.TestCase):
     def test_season_slider_debounced_and_zero_rebuild_tick(self):
         from PyQt6.QtCore import QEventLoop, QTimer
 
-        bar = tu.SeasonPreviewBar(date(2026, 3, 1))
-        emitted: list[date] = []
-        bar.date_selected.connect(lambda d: emitted.append(d))
+        bar = None
+        tl = None
+        try:
+            bar = tu.SeasonPreviewBar(date(2026, 3, 1))
+            emitted: list[date] = []
+            bar.date_selected.connect(lambda d: emitted.append(d))
 
-        # Rapid slider scrubs should coalesce into a single emission after 120ms
-        for doy in (10, 50, 120, 172):
-            bar._slider.setValue(doy)
-        self.assertEqual(len(emitted), 0)
+            # Rapid slider scrubs should coalesce into a single emission after 120ms
+            for doy in (10, 50, 120, 172):
+                bar._slider.setValue(doy)
+            self.assertEqual(len(emitted), 0)
 
-        loop = QEventLoop()
-        QTimer.singleShot(220, loop.quit)
-        loop.exec()
-        self.assertEqual(len(emitted), 1)
-        self.assertEqual(emitted[0], date(2026, 6, 21))
+            loop = QEventLoop()
+            QTimer.singleShot(220, loop.quit)
+            loop.exec()
+            self.assertEqual(len(emitted), 1)
+            self.assertEqual(emitted[0], date(2026, 6, 21))
 
-        # Zero-rebuild update_now preserves card widget instances
-        prayers = AMMAN.calc_amman_solar_fallback(date(2026, 12, 21))
-        solved = se.solve_day(date(2026, 12, 21), prayers, se.default_tasks())
-        tl = tu.PrayerTimelineWidget()
-        tl.set_day(solved, {"done": {}, "notes": {}}, now_min=400)
-        ids_before = [id(c) for c in tl._block_cards]
-        self.assertGreater(len(ids_before), 0)
-        tl.update_now(401)
-        tl.update_now(405)
-        ids_after = [id(c) for c in tl._block_cards]
-        self.assertEqual(ids_before, ids_after)
-        bar.close()
-        tl.close()
+            # Zero-rebuild update_now preserves card widget instances
+            prayers = AMMAN.calc_amman_solar_fallback(date(2026, 12, 21))
+            solved = se.solve_day(date(2026, 12, 21), prayers, se.default_tasks())
+            tl = tu.PrayerTimelineWidget()
+            tl.set_day(solved, {"done": {}, "notes": {}}, now_min=400)
+            ids_before = [id(c) for c in tl._block_cards]
+            self.assertGreater(len(ids_before), 0)
+            tl.update_now(401)
+            tl.update_now(405)
+            ids_after = [id(c) for c in tl._block_cards]
+            self.assertEqual(ids_before, ids_after)
+        finally:
+            if bar is not None:
+                bar.close()
+                bar.deleteLater()
+            if tl is not None:
+                tl.close()
+                tl.deleteLater()
+            self.app.processEvents()
 
     def test_full_app_smoke_with_temp_data(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -624,57 +1049,153 @@ class TestOffscreenUISmoke(unittest.TestCase):
             AMMAN.DATA_FILE.write_text(
                 json.dumps({
                     "days": {"2026-12-20": {"done": {"fajr": True}, "notes": {}, "reflection": "", "focus_min": 15}},
-                    "settings": {"pomo_work": 30},
+                    "settings": {"pomo_work": 30, "bridge_port": 0},
                 }),
                 encoding="utf-8",
             )
             win = None
             try:
-                win = AMMAN.AmmanScheduleApp()
-                # Avoid network requests during test
-                win._fetch_prayers_async = lambda d: None
-                self.assertEqual(win.tabs.count(), 6)
-                self.assertEqual(win.tabs.tabText(5), "🛡️ Content Guard")
-                self.assertIsNotNone(win.update_banner)
-                self.assertIsNotNone(win.txt_update_repo)
-                self.assertIsNotNone(win.chk_auto_update)
-                self.assertIsNotNone(win.btn_check_update)
-                self.assertIsNotNone(win.btn_rollback_update)
+                with (
+                    mock.patch.object(AMMAN.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(AMMAN.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(AMMAN.LocationAutoDetector, "start", lambda self: None),
+                    mock.patch.object(AMMAN.CitySearcher, "start", lambda self: None),
+                ):
+                    win = AMMAN.AmmanScheduleApp()
+                    self.assertEqual(win.tabs.count(), 6)
+                    self.assertIsNotNone(win.update_banner)
+                    self.assertIsNotNone(win.txt_update_repo)
+                    self.assertIsNotNone(win.chk_auto_update)
+                    self.assertIsNotNone(win.btn_check_update)
+                    self.assertIsNotNone(win.btn_rollback_update)
+                    self.assertIsNotNone(win.cmb_method)
+                    self.assertIsNotNone(win.cmb_school)
+                    self.assertIsNotNone(win.cmb_high_lat)
+                    self.assertIsNotNone(win.cmb_language)
+                    self.assertIsNotNone(win.guard_tab.cmb_x_mode)
+                    self.assertIsNotNone(win.guard_tab.btn_gen_x_ext)
+                    self.assertIsNotNone(win.guard_tab.btn_open_x_ext)
+                    self.assertIsNotNone(win.guard_tab.lbl_urges_badge)
+                    self.assertIsNotNone(win.guard_tab.chk_calm_gate)
+                    self.assertIsNotNone(win.guard_tab.sp_calm_levels)
+                    self.assertIsNotNone(win.guard_tab.btn_test_calm_gate)
+                    self.assertIsNotNone(win.guard_tab.btn_copy_token)
+                    self.assertIsNotNone(win.guard_tab.btn_rotate_token)
+                    self.assertIsNotNone(win.guard_tab.btn_package_zips)
 
-                # Switch between Winter and Summer dates via SeasonPreviewBar
-                win._load_date(date(2026, 12, 21))
-                w_fajr = next(b["start"] for b in win.current_blocks if b["id"] == "fajr")
-                w_uni = next(b for b in win.current_blocks if b["id"] == "uni")
+                    # Dynamic city title & RTL switching
+                    win._apply_new_location({
+                        "city": "Berlin", "country": "Germany", "country_code": "DE",
+                        "lat": 52.52, "lon": 13.405, "timezone": "Europe/Berlin", "method": 3,
+                    })
+                    self.assertIn("Berlin", win.windowTitle())
+                    i18n.set_language("ar")
+                    i18n.apply_qt_layout_direction(win, "ar")
+                    from PyQt6.QtCore import Qt
+                    self.assertEqual(win.layoutDirection(), Qt.LayoutDirection.RightToLeft)
+                    i18n.set_language("en")
+                    i18n.apply_qt_layout_direction(win, "en")
 
-                win._load_date(date(2026, 6, 22))
-                s_fajr = next(b["start"] for b in win.current_blocks if b["id"] == "fajr")
-                s_uni = next(b for b in win.current_blocks if b["id"] == "uni")
+                    # Switch between Winter and Summer dates via SeasonPreviewBar
+                    win._load_date(date(2026, 12, 21))
+                    w_fajr = next(b["start"] for b in win.current_blocks if b["id"] == "fajr")
+                    w_uni = next(b for b in win.current_blocks if b["id"] == "uni")
 
-                self.assertGreater(w_fajr - s_fajr, 60)
-                self.assertEqual((w_uni["start"], w_uni["end"]), (390, 780))
-                self.assertEqual((s_uni["start"], s_uni["end"]), (390, 780))
+                    win._load_date(date(2026, 6, 22))
+                    s_fajr = next(b["start"] for b in win.current_blocks if b["id"] == "fajr")
+                    s_uni = next(b for b in win.current_blocks if b["id"] == "uni")
 
-                # Construct TaskEditorDialog & RecommendationBanner cleanly
-                dlg = tu.TaskEditorDialog(None, parent=win)
-                new_t = dlg.get_task_dict()
-                self.assertIn("id", new_t)
-                self.assertIn("mode", new_t)
-                dlg.close()
+                    self.assertGreater(w_fajr - s_fajr, 60)
+                    self.assertEqual((w_uni["start"], w_uni["end"]), (390, 780))
+                    self.assertEqual((s_uni["start"], s_uni["end"]), (390, 780))
 
-                # Check migration persisted to temp data.json
-                saved = json.loads(AMMAN.DATA_FILE.read_text(encoding="utf-8"))
-                self.assertIn("tasks", saved)
-                self.assertIn("content_guard", saved)
-                self.assertIn("2026-12-20", saved["days"])
+                    # Construct TaskEditorDialog & RecommendationBanner cleanly
+                    dlg = tu.TaskEditorDialog(None, parent=win)
+                    new_t = dlg.get_task_dict()
+                    self.assertIn("id", new_t)
+                    self.assertIn("mode", new_t)
+                    dlg.close()
+
+                    # Check migration persisted to temp data.json
+                    saved = json.loads(AMMAN.DATA_FILE.read_text(encoding="utf-8"))
+                    self.assertIn("tasks", saved)
+                    self.assertIn("content_guard", saved)
+                    self.assertIn("2026-12-20", saved["days"])
             finally:
                 if win is not None:
-                    win.ticker.stop()
-                    win._startup_update_timer.stop()
+                    win.stop_background_threads()
+                    win.bridge_server.stop()
                     win.guard_tab.shutdown()
                     win.tray.hide()
                     win._force_quit = True
                     win.close()
                     win.deleteLater()
+                self.app.processEvents()
+                AMMAN.APP_DIR = orig_app_dir
+                AMMAN.DATA_FILE = orig_data
+                AMMAN.CACHE_FILE = orig_cache
+
+    def test_stop_background_threads_detaches_slow_thread_without_abort(self):
+        import time as _time
+        from PyQt6.QtCore import QThread
+
+        class _SlowThread(QThread):
+            def run(self):
+                _time.sleep(0.15)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            orig_data = AMMAN.DATA_FILE
+            orig_cache = AMMAN.CACHE_FILE
+            orig_app_dir = AMMAN.APP_DIR
+            AMMAN.APP_DIR = tmp_dir
+            AMMAN.DATA_FILE = tmp_dir / "data.json"
+            AMMAN.CACHE_FILE = tmp_dir / "prayer_cache.json"
+            AMMAN.DATA_FILE.write_text(
+                json.dumps({"days": {}, "settings": {"bridge_port": 0}}),
+                encoding="utf-8",
+            )
+            win = None
+            dummy = None
+            try:
+                with (
+                    mock.patch.object(AMMAN.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(AMMAN.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(AMMAN.LocationAutoDetector, "start", lambda self: None),
+                    mock.patch.object(AMMAN.CitySearcher, "start", lambda self: None),
+                ):
+                    win = AMMAN.AmmanScheduleApp()
+                dummy = _SlowThread(parent=win)
+                win._track_thread(dummy, "_fetch_thread")
+                dummy.start()
+
+                win.stop_background_threads(timeout_ms=30)
+                if dummy.isRunning():
+                    self.assertIn(dummy, AMMAN._DETACHED_BG_THREADS)
+                win.bridge_server.stop()
+                win.guard_tab.shutdown()
+                win.tray.hide()
+                win._force_quit = True
+                win.close()
+                win.deleteLater()
+                win = None
+                self.app.processEvents()
+
+                self.assertTrue(dummy.wait(1500))
+                self.app.processEvents()
+                self.assertNotIn(dummy, AMMAN._DETACHED_BG_THREADS)
+            finally:
+                if dummy is not None and dummy.isRunning():
+                    dummy.wait(1500)
+                if win is not None:
+                    win.stop_background_threads()
+                    win.bridge_server.stop()
+                    win.guard_tab.shutdown()
+                    win.tray.hide()
+                    win._force_quit = True
+                    win.close()
+                    win.deleteLater()
+                self.app.processEvents()
                 AMMAN.APP_DIR = orig_app_dir
                 AMMAN.DATA_FILE = orig_data
                 AMMAN.CACHE_FILE = orig_cache

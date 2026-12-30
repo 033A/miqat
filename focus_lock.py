@@ -211,8 +211,10 @@ class KWinFocusManager(QObject):
         return script_id
 
     def list_windows(self, timeout_ms: int = 1200) -> list[dict]:
+        self_pid = os.getpid()
         js = f"""
         (function () {{
+            var SELF_PID = {self_pid};
             var wins = (typeof workspace.windowList === "function")
                 ? workspace.windowList()
                 : workspace.clientList();
@@ -222,7 +224,10 @@ class KWinFocusManager(QObject):
                 if (!w || !w.normalWindow || w.specialWindow || w.skipTaskbar) continue;
                 var title = String(w.caption || "");
                 var cls = String(w.resourceClass || "");
+                var clsLower = cls.toLowerCase();
                 if (!title && !cls) continue;
+                if (typeof w.pid === "number" && w.pid === SELF_PID) continue;
+                if (clsLower.indexOf("amman-schedule") !== -1) continue;
                 if (title.indexOf("Amman Prayer-Anchored Schedule") !== -1) continue;
                 if (title.indexOf("Amman Focus HUD") !== -1) continue;
                 if (title.indexOf("Pre-Lock-In") !== -1) continue;
@@ -282,8 +287,10 @@ class KWinFocusManager(QObject):
         clean_apps = [a.strip().lower() for a in allowed_apps if a.strip()]
         clean_titles = [t.strip().lower() for t in allowed_titles if t.strip()]
 
+        self_pid = os.getpid()
         js = f"""
         (function () {{
+            var SELF_PID = {self_pid};
             var ALLOWED_IDS = {json.dumps(allowed_ids)};
             var ALLOWED_APPS = {json.dumps(clean_apps)};
             var ALLOWED_TITLES = {json.dumps(clean_titles)};
@@ -299,6 +306,9 @@ class KWinFocusManager(QObject):
 
             function isHudOrSystem(w) {{
                 var cap = String(w.caption || "");
+                var clsLower = String(w.resourceClass || "").toLowerCase();
+                if (typeof w.pid === "number" && w.pid === SELF_PID) return true;
+                if (clsLower.indexOf("amman-schedule") !== -1) return true;
                 if (cap.indexOf("Amman Focus HUD") !== -1) return true;
                 if (cap.indexOf("Unlock Focus Early") !== -1) return true;
                 if (!w.normalWindow || w.specialWindow || w.skipTaskbar) return true;

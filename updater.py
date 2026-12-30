@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 DEFAULT_GITHUB_REPO = "033A/amman-schedule"
 
 APP_DIR = Path.home() / ".local" / "share" / "amman-schedule"
@@ -51,10 +51,16 @@ MANAGED_MODULES: tuple[str, ...] = (
     "content_blocker.py",
     "amman-guard-helper.py",
     "updater.py",
+    "location_prayer.py",
+    "i18n.py",
+    "calm_gate.py",
+    "bridge_server.py",
+    "package_extension.py",
 )
 EXECUTABLE_MODULES: frozenset[str] = frozenset({
     "amman-schedule.py",
     "amman-guard-helper.py",
+    "package_extension.py",
 })
 AUTO_CHECK_INTERVAL_HOURS = 6
 

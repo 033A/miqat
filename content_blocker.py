@@ -18,16 +18,21 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
+import struct
 import subprocess
 import tempfile
+import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PyQt6.QtCore import QObject, QProcess, Qt, QTimer, pyqtClassInfo, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, pyqtClassInfo, pyqtSignal, pyqtSlot
 from PyQt6.QtDBus import QDBusConnection, QDBusMessage
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -41,12 +46,16 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
+from calm_gate import CalmGateDialog, RESULT_KEPT_GUARD, RESULT_UNLOCK
 
 APP_DIR = Path.home() / ".local" / "share" / "amman-schedule"
 HELPER_PATH = Path(__file__).resolve().parent / "amman-guard-helper.py"
+X_GUARD_EXT_DIR = APP_DIR / "x-guard-extension"
+X_GUARD_MODES: tuple[str, ...] = ("hide_post", "replace_badge")
 
 HOSTS_START_MARKER = "# AMMAN-SCHEDULE-BLOCK-START"
 HOSTS_END_MARKER = "# AMMAN-SCHEDULE-BLOCK-END"
@@ -275,10 +284,20 @@ def ensure_guard_config(data: dict) -> bool:
         "cooldown_until": None,
         "doh_warn_enabled": True,
         "intercept_log": [],
+        "x_guard_mode": "hide_post",
+        "calm_gate_enabled": True,
+        "calm_gate_levels": 5,
+        "urges_defeated": 0,
     }
     for key, val in defaults.items():
         if key not in cfg:
             cfg[key] = list(val) if isinstance(val, list) else val
+            modified = True
+
+    legacy_guard = data.get("guard")
+    if isinstance(legacy_guard, dict) and isinstance(legacy_guard.get("urges_defeated"), int):
+        if cfg.get("urges_defeated", 0) < legacy_guard["urges_defeated"]:
+            cfg["urges_defeated"] = int(legacy_guard["urges_defeated"])
             modified = True
 
     if cfg.get("dns_provider") not in DNS_PROVIDERS:
@@ -290,14 +309,32 @@ def ensure_guard_config(data: dict) -> bool:
     if cfg.get("strict_mode") not in ("none", "phrase_timer", "cooldown"):
         cfg["strict_mode"] = "none"
         modified = True
+    if cfg.get("x_guard_mode") not in X_GUARD_MODES:
+        cfg["x_guard_mode"] = "hide_post"
+        modified = True
     for list_key in ("custom_domains", "custom_keywords", "intercept_log"):
         if not isinstance(cfg.get(list_key), list):
             cfg[list_key] = []
             modified = True
-    for bool_key in ("hosts_enabled", "kwin_guard_enabled", "doh_warn_enabled"):
+    for bool_key in ("hosts_enabled", "kwin_guard_enabled", "doh_warn_enabled", "calm_gate_enabled"):
         if not isinstance(cfg.get(bool_key), bool):
             cfg[bool_key] = bool(defaults[bool_key])
             modified = True
+    try:
+        lvl = int(cfg.get("calm_gate_levels", 5))
+    except (TypeError, ValueError):
+        lvl = 5
+    clamped_lvl = max(3, min(7, lvl))
+    if cfg.get("calm_gate_levels") != clamped_lvl:
+        cfg["calm_gate_levels"] = clamped_lvl
+        modified = True
+    try:
+        urges = max(0, int(cfg.get("urges_defeated", 0)))
+    except (TypeError, ValueError):
+        urges = 0
+    if cfg.get("urges_defeated") != urges:
+        cfg["urges_defeated"] = urges
+        modified = True
     if cfg.get("cooldown_until") is not None and not isinstance(cfg.get("cooldown_until"), str):
         cfg["cooldown_until"] = None
         modified = True
@@ -766,6 +803,3051 @@ def format_duration(seconds: int) -> str:
     return " ".join(parts)
 
 
+# ---------------------------------------------------------------------------
+# Layer 3: X (Twitter) Sensitive Media Guard Extension (MV3)
+# ---------------------------------------------------------------------------
+
+def generate_shield_png(size: int) -> bytes:
+    """Generate a valid RGBA PNG shield icon with dark-slate fill and teal border/check glyph."""
+    sz = int(size)
+    if sz <= 0:
+        raise ValueError(f"Icon size must be positive, got {size!r}.")
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    def _shield_half_width(ny: float) -> float:
+        """Normalized half-width [0..0.44] for vertical coord ny in [0..1]."""
+        if ny < 0.08 or ny > 0.94:
+            return -1.0
+        if ny <= 0.19:
+            # Flat/slightly domed top shoulder
+            t = (ny - 0.08) / 0.11
+            return 0.34 + 0.08 * math.sin(t * math.pi * 0.5)
+        if ny <= 0.52:
+            # Slightly tapering side walls
+            t = (ny - 0.19) / 0.33
+            return 0.42 - 0.03 * t
+        # Smoothly converging lower shield curve to bottom tip
+        t = (ny - 0.52) / 0.42
+        return 0.39 * ((1.0 - t) ** 0.72) * (1.0 - 0.08 * t)
+
+    def _dist_to_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+        vx, vy = bx - ax, by - ay
+        wx, wy = px - ax, py - ay
+        denom = vx * vx + vy * vy
+        if denom == 0.0:
+            return math.hypot(px - ax, py - ay)
+        t = max(0.0, min(1.0, (wx * vx + wy * vy) / denom))
+        return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+    # 2x2 supersampling for crisp edges at 16, 48, and 128 px
+    ss = 2
+    border_w = max(0.075, 1.35 / sz)
+    check_half_w = max(0.048, 0.9 / sz)
+    raw = bytearray()
+
+    for y in range(sz):
+        raw.append(0)  # PNG filter type 0 (None)
+        for x in range(sz):
+            acc_r = 0.0
+            acc_g = 0.0
+            acc_b = 0.0
+            acc_a = 0.0
+            for sy in range(ss):
+                for sx in range(ss):
+                    nx = (x + (sx + 0.5) / ss) / sz
+                    ny = (y + (sy + 0.5) / ss) / sz
+                    dx = abs(nx - 0.5)
+                    hw = _shield_half_width(ny)
+
+                    if hw < 0.0 or dx > hw:
+                        continue
+
+                    # Distance inside the shield edge (approximate signed distance)
+                    edge_x = hw - dx
+                    edge_y_top = ny - 0.08
+                    edge_y_bot = 0.94 - ny
+                    edge_dist = min(edge_x, edge_y_top * 1.15, edge_y_bot * 0.9)
+
+                    if edge_dist < border_w:
+                        # Teal shield border (#2dd4bf top highlight -> #0d9488 lower rim)
+                        grad = max(0.0, min(1.0, (ny - 0.08) / 0.86))
+                        r = 45.0 * (1.0 - grad) + 13.0 * grad
+                        g = 212.0 * (1.0 - grad) + 148.0 * grad
+                        b = 191.0 * (1.0 - grad) + 136.0 * grad
+                        a = 255.0
+                    else:
+                        # Dark-slate interior gradient (#1e293b top -> #0f172a bottom)
+                        grad = max(0.0, min(1.0, (ny - 0.14) / 0.72))
+                        r = 30.0 * (1.0 - grad) + 15.0 * grad
+                        g = 41.0 * (1.0 - grad) + 23.0 * grad
+                        b = 59.0 * (1.0 - grad) + 42.0 * grad
+                        a = 255.0
+
+                        # Subtle teal inner bevel line right inside the border
+                        if edge_dist < border_w + 0.025:
+                            r = r * 0.7 + 45.0 * 0.3
+                            g = g * 0.7 + 212.0 * 0.3
+                            b = b * 0.7 + 191.0 * 0.3
+
+                        # Centered teal check glyph
+                        d1 = _dist_to_segment(nx, ny, 0.31, 0.50, 0.44, 0.63)
+                        d2 = _dist_to_segment(nx, ny, 0.44, 0.63, 0.70, 0.37)
+                        d_check = min(d1, d2)
+                        if d_check <= check_half_w:
+                            r, g, b = 45.0, 212.0, 191.0
+                        elif d_check <= check_half_w + 0.03:
+                            # Soft teal halo
+                            r = r * 0.72 + 20.0 * 0.28
+                            g = g * 0.72 + 184.0 * 0.28
+                            b = b * 0.72 + 166.0 * 0.28
+
+                    acc_r += r
+                    acc_g += g
+                    acc_b += b
+                    acc_a += a
+
+            samples = float(ss * ss)
+            if acc_a <= 0.0:
+                raw.extend((0, 0, 0, 0))
+            else:
+                alpha_sum = acc_a
+                raw.append(max(0, min(255, int(round(acc_r / (alpha_sum / 255.0))))))
+                raw.append(max(0, min(255, int(round(acc_g / (alpha_sum / 255.0))))))
+                raw.append(max(0, min(255, int(round(acc_b / (alpha_sum / 255.0))))))
+                raw.append(max(0, min(255, int(round(acc_a / samples)))))
+
+    ihdr = struct.pack(">IIBBBBB", sz, sz, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=9)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+
+
+X_GUARD_REQUIRED_FILES: tuple[str, ...] = (
+    "manifest.json",
+    "background.js",
+    "content.js",
+    "popup.html",
+    "popup.css",
+    "popup.js",
+    "calm_gate.html",
+    "calm_gate.css",
+    "calm_gate.js",
+    "focus_blocked.html",
+    "focus_blocked.css",
+    "focus_blocked.js",
+    "icons/icon16.png",
+    "icons/icon48.png",
+    "icons/icon128.png",
+)
+
+
+def build_x_guard_manifest() -> dict:
+    """Return a Manifest V3 dict compatible with Chromium-family browsers and Firefox."""
+    icons = {
+        "16": "icons/icon16.png",
+        "48": "icons/icon48.png",
+        "128": "icons/icon128.png",
+    }
+    return {
+        "manifest_version": 3,
+        "name": "Content Guard — X Sensitive Media Blocker",
+        "version": "1.2.0",
+        "description": (
+            "Blocks sensitive/adult media warnings and 'Show' buttons on X (Twitter), "
+            "adds a toolbar popup and Web Audio Calm Gate cool-down challenge before "
+            "pausing or weakening protection, and optionally syncs Focus Lock and "
+            "Strict Cooldown with the Prayer-Anchored Schedule desktop app."
+        ),
+        "icons": dict(icons),
+        "permissions": ["storage", "alarms"],
+        "optional_permissions": ["tabs"],
+        "optional_host_permissions": ["http://127.0.0.1:48731/*"],
+        "action": {
+            "default_popup": "popup.html",
+            "default_title": "X Content Guard",
+            "default_icon": dict(icons),
+        },
+        "background": {
+            "service_worker": "background.js",
+            "scripts": ["background.js"],
+        },
+        "content_scripts": [
+            {
+                "matches": ["https://x.com/*", "https://twitter.com/*"],
+                "js": ["content.js"],
+                "run_at": "document_start",
+                "all_frames": False,
+            }
+        ],
+        "browser_specific_settings": {
+            "gecko": {
+                "id": "x-guard@amman-schedule.local",
+                "strict_min_version": "121.0",
+                "data_collection_permissions": {"required": ["none"]},
+            }
+        },
+    }
+
+
+def build_x_guard_background_js(default_mode: str = "hide_post", calm_levels: int = 5) -> str:
+    """Generate MV3 background service worker / script with desktop sync & Focus Lock tab guard."""
+    mode = default_mode if default_mode in X_GUARD_MODES else "hide_post"
+    levels = max(3, min(7, int(calm_levels)))
+    return f"""// Generated by Content Guard (Amman Schedule Layer 3)
+"use strict";
+
+const DEFAULT_STATE = {{
+  enabled: true,
+  mode: {json.dumps(mode)},
+  calmLevels: {levels},
+  urgesOvercome: 0,
+  pausedUntil: 0,
+  bridgeConnected: false,
+  bridgeToken: "",
+  bridgePort: 48731,
+  desktopStatus: null,
+  desktopConnected: false,
+}};
+
+const RESUME_ALARM = "resume_x_guard";
+const BRIDGE_ALARM = "bridge_poll_x_guard";
+let pollTimer = null;
+let tabListenersAttached = false;
+let currentDesktopStatus = null;
+
+function ensureDefaultsAndResume() {{
+  chrome.storage.local.get(Object.keys(DEFAULT_STATE), (items) => {{
+    const updates = {{}};
+    for (const [key, fallback] of Object.entries(DEFAULT_STATE)) {{
+      if (items[key] === undefined) {{
+        updates[key] = fallback;
+      }}
+    }}
+    const pausedUntil = Number(items.pausedUntil || 0);
+    if (pausedUntil > 0 && Date.now() >= pausedUntil) {{
+      updates.enabled = true;
+      updates.pausedUntil = 0;
+    }} else if (pausedUntil > Date.now()) {{
+      chrome.alarms.create(RESUME_ALARM, {{ when: pausedUntil }});
+    }}
+
+    const mergedToken = String(items.bridgeToken || "");
+    const mergedPort = Number(items.bridgePort || 48731) || 48731;
+    currentDesktopStatus = items.desktopStatus || null;
+
+    const finalize = () => {{
+      if (Object.keys(updates).length > 0) {{
+        chrome.storage.local.set(updates, () => {{
+          ensureTabListeners();
+          scheduleBridgePoll(250);
+        }});
+      }} else {{
+        ensureTabListeners();
+        scheduleBridgePoll(250);
+      }}
+    }};
+
+    if (!mergedToken) {{
+      loadLocalConfigIfPresent(updates, mergedPort, finalize);
+    }} else {{
+      finalize();
+    }}
+  }});
+}}
+
+function loadLocalConfigIfPresent(updates, fallbackPort, done) {{
+  try {{
+    const cfgUrl = chrome.runtime.getURL("local_config.json");
+    fetch(cfgUrl)
+      .then((res) => (res && res.ok ? res.json() : null))
+      .then((cfg) => {{
+        if (cfg && typeof cfg.bridge_token === "string" && cfg.bridge_token.trim()) {{
+          updates.bridgeToken = cfg.bridge_token.trim();
+          const p = Number(cfg.bridge_port || fallbackPort || 48731);
+          updates.bridgePort = p >= 1024 && p <= 65535 ? p : 48731;
+          updates.bridgeConnected = true;
+        }}
+      }})
+      .catch(() => {{
+        // Absent in store builds — stay standalone silently
+      }})
+      .finally(done);
+  }} catch (_err) {{
+    done();
+  }}
+}}
+
+function scheduleBridgePoll(delayMs) {{
+  if (pollTimer) {{
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }}
+  const ms = Math.max(100, Number(delayMs || 15000));
+  pollTimer = setTimeout(pollDesktopBridge, ms);
+}}
+
+function ensureBridgeAlarm() {{
+  try {{
+    chrome.alarms.create(BRIDGE_ALARM, {{ periodInMinutes: 0.5 }});
+  }} catch (_err) {{
+    try {{
+      chrome.alarms.create(BRIDGE_ALARM, {{ periodInMinutes: 1 }});
+    }} catch (_err2) {{
+      // Ignore alarm errors in restricted environments
+    }}
+  }}
+}}
+
+function pollDesktopBridge() {{
+  chrome.storage.local.get(
+    ["bridgeConnected", "bridgeToken", "bridgePort", "desktopStatus"],
+    (items) => {{
+      const connected = Boolean(items.bridgeConnected);
+      const token = String(items.bridgeToken || "").trim();
+      const port = Number(items.bridgePort || 48731) || 48731;
+      currentDesktopStatus = items.desktopStatus || null;
+
+      if (!connected || !token) {{
+        if (items.desktopStatus !== null) {{
+          chrome.storage.local.set({{ desktopConnected: false }});
+        }}
+        return;
+      }}
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      fetch("http://127.0.0.1:" + port + "/api/v1/status", {{
+        method: "GET",
+        headers: {{ "X-Bridge-Token": token }},
+        signal: controller.signal,
+      }})
+        .then((res) => {{
+          if (!res.ok) throw new Error("http_" + res.status);
+          return res.json();
+        }})
+        .then((data) => {{
+          currentDesktopStatus = data;
+          chrome.storage.local.set({{
+            desktopStatus: data,
+            desktopConnected: true,
+          }});
+          const focusActive = Boolean(data && data.focus_lock && data.focus_lock.active);
+          if (focusActive) {{
+            enforceFocusLockOnActiveTab();
+          }}
+          scheduleBridgePoll(focusActive ? 5000 : 15000);
+        }})
+        .catch(() => {{
+          chrome.storage.local.set({{ desktopConnected: false }});
+          scheduleBridgePoll(15000);
+        }})
+        .finally(() => {{
+          clearTimeout(timeoutId);
+        }});
+    }}
+  );
+}}
+
+function isGuardableHttpUrl(rawUrl) {{
+  if (typeof rawUrl !== "string" || !rawUrl) return false;
+  let parsed;
+  try {{
+    parsed = new URL(rawUrl);
+  }} catch (_err) {{
+    return false;
+  }}
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  return true;
+}}
+
+function isIgnoredSpecialUrl(rawUrl) {{
+  if (!rawUrl || typeof rawUrl !== "string") return true;
+  const low = rawUrl.toLowerCase();
+  if (
+    low.startsWith("about:") ||
+    low.startsWith("chrome:") ||
+    low.startsWith("chrome-extension:") ||
+    low.startsWith("moz-extension:") ||
+    low.startsWith("edge:") ||
+    low.indexOf("newtab") !== -1 ||
+    low.indexOf("focus_blocked.html") !== -1 ||
+    low.indexOf("calm_gate.html") !== -1
+  ) {{
+    return true;
+  }}
+  return false;
+}}
+
+function evaluateTabForFocusLock(tab) {{
+  if (!tab || tab.id === undefined || tab.id === null) return;
+  const status = currentDesktopStatus;
+  if (!status || !status.focus_lock || !status.focus_lock.active) return;
+  const allowedRaw = status.focus_lock.allowed_titles;
+  if (!Array.isArray(allowedRaw) || allowedRaw.length === 0) return;
+  const keywords = allowedRaw
+    .map((s) => String(s || "").trim().toLowerCase())
+    .filter((s) => s.length > 0);
+  if (keywords.length === 0) return;
+
+  const tabUrl = String(tab.url || "");
+  if (isIgnoredSpecialUrl(tabUrl) || !isGuardableHttpUrl(tabUrl)) return;
+
+  const titleLow = String(tab.title || "").toLowerCase();
+  const urlLow = tabUrl.toLowerCase();
+  const matched = keywords.some(
+    (kw) => titleLow.indexOf(kw) !== -1 || urlLow.indexOf(kw) !== -1
+  );
+  if (matched) return;
+
+  const labels = allowedRaw.map((s) => String(s || "").trim()).filter(Boolean).join(", ");
+  const redirectUrl = chrome.runtime.getURL(
+    "focus_blocked.html?target=" +
+      encodeURIComponent(tabUrl) +
+      "&label=" +
+      encodeURIComponent(labels)
+  );
+  try {{
+    chrome.tabs.update(tab.id, {{ url: redirectUrl }});
+  }} catch (_err) {{
+    // Tab may have been closed or restricted
+  }}
+}}
+
+function enforceFocusLockOnActiveTab() {{
+  if (!chrome.permissions || !chrome.tabs) return;
+  chrome.permissions.contains({{ permissions: ["tabs"] }}, (granted) => {{
+    if (!granted) return;
+    ensureTabListeners();
+    try {{
+      chrome.tabs.query({{ active: true, currentWindow: true }}, (tabs) => {{
+        if (Array.isArray(tabs) && tabs[0]) {{
+          evaluateTabForFocusLock(tabs[0]);
+        }}
+      }});
+    }} catch (_err) {{
+      // Ignore query failures
+    }}
+  }});
+}}
+
+function handleTabUpdated(_tabId, changeInfo, tab) {{
+  if (!tab) return;
+  if (changeInfo && (changeInfo.url || changeInfo.title || changeInfo.status === "complete")) {{
+    evaluateTabForFocusLock(tab);
+  }}
+}}
+
+function handleTabActivated(activeInfo) {{
+  if (!activeInfo || activeInfo.tabId === undefined || !chrome.tabs) return;
+  try {{
+    chrome.tabs.get(activeInfo.tabId, (tab) => {{
+      if (chrome.runtime.lastError) return;
+      evaluateTabForFocusLock(tab);
+    }});
+  }} catch (_err) {{
+    // Ignore tab lookup errors
+  }}
+}}
+
+function ensureTabListeners() {{
+  if (tabListenersAttached || !chrome.permissions || !chrome.tabs) return;
+  chrome.permissions.contains({{ permissions: ["tabs"] }}, (granted) => {{
+    if (!granted || tabListenersAttached) return;
+    if (chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
+      chrome.tabs.onUpdated.addListener(handleTabUpdated);
+    }}
+    if (chrome.tabs.onActivated && chrome.tabs.onActivated.addListener) {{
+      chrome.tabs.onActivated.addListener(handleTabActivated);
+    }}
+    tabListenersAttached = true;
+  }});
+}}
+
+if (chrome.permissions && chrome.permissions.onAdded && chrome.permissions.onAdded.addListener) {{
+  chrome.permissions.onAdded.addListener(() => {{
+    ensureTabListeners();
+    enforceFocusLockOnActiveTab();
+  }});
+}}
+
+chrome.storage.onChanged.addListener((changes, areaName) => {{
+  if (areaName !== "local") return;
+  if (changes.desktopStatus) {{
+    currentDesktopStatus = changes.desktopStatus.newValue || null;
+  }}
+  if (changes.bridgeConnected || changes.bridgeToken || changes.bridgePort) {{
+    ensureTabListeners();
+    scheduleBridgePoll(250);
+  }}
+}});
+
+chrome.runtime.onInstalled.addListener(() => {{
+  ensureDefaultsAndResume();
+  ensureBridgeAlarm();
+}});
+
+chrome.runtime.onStartup.addListener(() => {{
+  ensureDefaultsAndResume();
+  ensureBridgeAlarm();
+}});
+
+chrome.alarms.onAlarm.addListener((alarm) => {{
+  if (!alarm) return;
+  if (alarm.name === RESUME_ALARM) {{
+    chrome.storage.local.set({{ enabled: true, pausedUntil: 0 }});
+  }} else if (alarm.name === BRIDGE_ALARM) {{
+    pollDesktopBridge();
+  }}
+}});
+
+ensureTabListeners();
+ensureBridgeAlarm();
+scheduleBridgePoll(400);
+"""
+
+
+def build_x_guard_content_js(mode: str = "hide_post") -> str:
+    """Generate zero-dependency content.js for Layer 3 X/Twitter protection."""
+    if mode not in X_GUARD_MODES:
+        raise ValueError(f"Unsupported X guard mode {mode!r}. Expected one of {X_GUARD_MODES}.")
+
+    warning_phrases = [
+        "adult content",
+        "potentially sensitive content",
+        "age-restricted adult content",
+        "content warning:",
+        "may include sensitive content",
+        "محتوى للبالغين",
+        "محتوى حساس",
+        "محتوى قد يكون حساس",
+    ]
+    profile_phrases = [
+        "this profile may include potentially sensitive content",
+        "these posts are protected",
+        "قد يتضمن هذا الملف الشخصي محتوى حساس",
+        "قد يحتوي هذا الملف الشخصي على محتوى حساس",
+    ]
+    show_labels = ["show", "view", "عرض", "إظهار"]
+    profile_btn_labels = ["yes, view profile", "نعم، عرض الملف الشخصي", "نعم، عرض"]
+    setting_labels = [
+        "display media that may contain sensitive content",
+        "عرض الوسائط التي قد تحتوي على محتوى حساس",
+    ]
+
+    return f"""// Generated by Content Guard (Amman Schedule Layer 3)
+// Mode: {mode}
+(function () {{
+  "use strict";
+
+  const MODE = {json.dumps(mode)};
+  const WARNING_PHRASES = {json.dumps(warning_phrases, ensure_ascii=False)};
+  const PROFILE_PHRASES = {json.dumps(profile_phrases, ensure_ascii=False)};
+  const SHOW_LABELS = {json.dumps(show_labels, ensure_ascii=False)};
+  const PROFILE_BTN_LABELS = {json.dumps(profile_btn_labels, ensure_ascii=False)};
+  const SETTING_LABELS = {json.dumps(setting_labels, ensure_ascii=False)};
+  const SHIELD_ATTR = "data-xguard-blocked";
+  const HIDDEN_TWEET_ATTR = "data-xguard-hidden-tweet";
+
+  // Fail closed immediately at document_start before async storage resolves
+  let guardEnabled = true;
+  let activeMode = MODE;
+  let pausedUntil = 0;
+
+  function isProtectionActive() {{
+    if (pausedUntil > 0 && Date.now() >= pausedUntil) {{
+      guardEnabled = true;
+      pausedUntil = 0;
+      return true;
+    }}
+    return Boolean(guardEnabled);
+  }}
+
+  function norm(text) {{
+    return String(text || "").replace(/\\s+/g, " ").trim().toLowerCase();
+  }}
+
+  function hasAnyPhrase(text, phrases) {{
+    const t = norm(text);
+    if (!t) return false;
+    return phrases.some((p) => t.indexOf(p.toLowerCase()) !== -1);
+  }}
+
+  function isShowButton(el) {{
+    if (!el || el.nodeType !== 1) return false;
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag !== "button" && role !== "button") return false;
+    const label = norm(el.textContent);
+    if (!label || label.length > 24) return false;
+    return SHOW_LABELS.some((w) => label === w || label.startsWith(w + " "));
+  }}
+
+  function isProfileConfirmButton(el) {{
+    if (!el || el.nodeType !== 1) return false;
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag !== "button" && role !== "button") return false;
+    const label = norm(el.textContent);
+    return PROFILE_BTN_LABELS.some((w) => label.indexOf(w.toLowerCase()) !== -1);
+  }}
+
+  function createShieldElement(customText) {{
+    const badge = document.createElement("div");
+    badge.setAttribute(SHIELD_ATTR, "1");
+    badge.setAttribute("data-xguard-shield", "1");
+    badge.textContent = customText || "🛡️ Adult / Sensitive Media Blocked by Content Guard";
+    badge.style.cssText = [
+      "display: flex",
+      "align-items: center",
+      "justify-content: center",
+      "min-height: 72px",
+      "padding: 14px 16px",
+      "margin: 6px 0",
+      "border-radius: 12px",
+      "background: #141c28",
+      "border: 1px solid #ef4444",
+      "color: #fecaca",
+      "font-family: system-ui, -apple-system, sans-serif",
+      "font-size: 13px",
+      "font-weight: 700",
+      "text-align: center",
+      "user-select: none",
+      "pointer-events: none",
+      "cursor: not-allowed",
+    ].join("; ");
+    return badge;
+  }}
+
+  function stripUnderlyingMedia(container) {{
+    if (!container) return;
+    const mediaNodes = container.querySelectorAll(
+      "img, video, picture, [data-testid='tweetPhoto'], [data-testid='videoPlayer'], [data-testid='card.wrapper']"
+    );
+    mediaNodes.forEach((m) => m.remove());
+  }}
+
+  function applyLiveModeVisibility() {{
+    const hiddenTweets = document.querySelectorAll("[" + HIDDEN_TWEET_ATTR + "='1']");
+    hiddenTweets.forEach((tweet) => {{
+      if (activeMode === "hide_post" && isProtectionActive()) {{
+        tweet.style.setProperty("display", "none", "important");
+      }} else {{
+        tweet.style.removeProperty("display");
+      }}
+    }});
+  }}
+
+  function blockMediaContainer(targetEl, tweetEl) {{
+    if (!targetEl || targetEl.getAttribute(SHIELD_ATTR) === "1") return;
+    const buttons = targetEl.querySelectorAll('button, [role="button"]');
+    buttons.forEach((btn) => {{
+      if (isShowButton(btn)) btn.remove();
+    }});
+    stripUnderlyingMedia(targetEl);
+
+    if (tweetEl) {{
+      tweetEl.setAttribute(HIDDEN_TWEET_ATTR, "1");
+      if (activeMode === "hide_post") {{
+        tweetEl.style.setProperty("display", "none", "important");
+      }}
+    }}
+
+    if (targetEl !== tweetEl && targetEl.parentNode) {{
+      targetEl.replaceWith(createShieldElement());
+    }} else if (targetEl.getAttribute("data-xguard-shield") !== "1") {{
+      const existing = targetEl.querySelector('[data-xguard-shield="1"]');
+      if (!existing) {{
+        targetEl.setAttribute(SHIELD_ATTR, "1");
+        targetEl.replaceChildren(createShieldElement());
+      }}
+    }}
+  }}
+
+  function scanTweets() {{
+    if (!isProtectionActive()) return;
+
+    const testidNodes = document.querySelectorAll(
+      '[data-testid="sensitiveMediaWarning"], [data-testid="media-interstitial"]'
+    );
+    testidNodes.forEach((node) => {{
+      if (node.getAttribute(SHIELD_ATTR) === "1") return;
+      const tweet = node.closest('article[data-testid="tweet"]');
+      blockMediaContainer(node, tweet);
+    }});
+
+    const tweets = document.querySelectorAll('article[data-testid="tweet"]');
+    tweets.forEach((tweet) => {{
+      if (tweet.getAttribute(SHIELD_ATTR) === "1" || tweet.getAttribute(HIDDEN_TWEET_ATTR) === "1") {{
+        return;
+      }}
+      if (!hasAnyPhrase(tweet.textContent, WARNING_PHRASES)) return;
+
+      const btns = Array.from(tweet.querySelectorAll('button, [role="button"]')).filter(isShowButton);
+      if (btns.length === 0) return;
+
+      const btn = btns[0];
+      let container = btn.parentElement;
+      for (let i = 0; i < 4 && container && container !== tweet; i++) {{
+        if (hasAnyPhrase(container.textContent, WARNING_PHRASES)) break;
+        container = container.parentElement;
+      }}
+      blockMediaContainer(container || btn.parentElement || tweet, tweet);
+    }});
+  }}
+
+  function scanProfileWarning() {{
+    if (!isProtectionActive()) return;
+
+    const primaryCol = document.querySelector('[data-testid="primaryColumn"]') || document.body;
+    if (!primaryCol) return;
+    if (!hasAnyPhrase(primaryCol.textContent, PROFILE_PHRASES)) return;
+
+    const btns = Array.from(primaryCol.querySelectorAll('button, [role="button"]')).filter(
+      isProfileConfirmButton
+    );
+    if (btns.length === 0) return;
+
+    btns.forEach((btn) => {{
+      let box = btn.parentElement;
+      for (let i = 0; i < 4 && box && box !== primaryCol; i++) {{
+        if (hasAnyPhrase(box.textContent, PROFILE_PHRASES)) break;
+        box = box.parentElement;
+      }}
+      btn.remove();
+      if (box && box !== primaryCol && box.getAttribute(SHIELD_ATTR) !== "1") {{
+        box.setAttribute(SHIELD_ATTR, "1");
+        box.replaceChildren(
+          createShieldElement("🛡️ Adult / Sensitive Profile Blocked by Content Guard")
+        );
+      }}
+    }});
+  }}
+
+  function lockSensitiveSetting() {{
+    if (!isProtectionActive()) return;
+    const path = (window.location.pathname || "").toLowerCase();
+    if (path.indexOf("/settings/content_you_see") === -1) return;
+
+    const labels = document.querySelectorAll("label, span, div");
+    labels.forEach((el) => {{
+      if (el.getAttribute(SHIELD_ATTR) === "1") return;
+      if (el.children.length > 3) return;
+      const txt = norm(el.textContent);
+      if (!SETTING_LABELS.some((s) => txt.indexOf(s.toLowerCase()) !== -1)) return;
+
+      const row = el.closest("label") || el.parentElement;
+      if (!row || row.getAttribute(SHIELD_ATTR) === "1") return;
+      row.setAttribute(SHIELD_ATTR, "1");
+      row.style.setProperty("opacity", "0.45", "important");
+      row.style.setProperty("pointer-events", "none", "important");
+
+      const checkboxes = row.querySelectorAll('input[type="checkbox"]');
+      checkboxes.forEach((cb) => {{
+        cb.checked = false;
+        cb.disabled = true;
+      }});
+      row.setAttribute("title", "Locked OFF by Content Guard");
+    }});
+  }}
+
+  let scheduled = false;
+  function runScan() {{
+    scheduled = false;
+    try {{
+      applyLiveModeVisibility();
+      if (!isProtectionActive()) return;
+      scanTweets();
+      scanProfileWarning();
+      lockSensitiveSetting();
+    }} catch (_err) {{
+      // Never break page rendering
+    }}
+  }}
+
+  function scheduleScan() {{
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(runScan);
+  }}
+
+  function syncFromStorage() {{
+    if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) {{
+      return;
+    }}
+    chrome.storage.local.get(["enabled", "mode", "pausedUntil"], (items) => {{
+      if (items.enabled !== undefined) guardEnabled = Boolean(items.enabled);
+      if (items.mode === "hide_post" || items.mode === "replace_badge") {{
+        activeMode = items.mode;
+      }}
+      pausedUntil = Number(items.pausedUntil || 0);
+      runScan();
+    }});
+
+    chrome.storage.onChanged.addListener((changes, areaName) => {{
+      if (areaName !== "local") return;
+      if (changes.enabled) guardEnabled = Boolean(changes.enabled.newValue);
+      if (changes.mode && (changes.mode.newValue === "hide_post" || changes.mode.newValue === "replace_badge")) {{
+        activeMode = changes.mode.newValue;
+      }}
+      if (changes.pausedUntil) pausedUntil = Number(changes.pausedUntil.newValue || 0);
+      runScan();
+    }});
+  }}
+
+  const observer = new MutationObserver(scheduleScan);
+  const startObserve = () => {{
+    const target = document.documentElement || document.body;
+    if (target) {{
+      observer.observe(target, {{ childList: true, subtree: true }});
+      runScan();
+    }}
+  }};
+
+  syncFromStorage();
+  if (document.documentElement) {{
+    startObserve();
+  }} else {{
+    document.addEventListener("DOMContentLoaded", startObserve, {{ once: true }});
+  }}
+
+  let lastUrl = window.location.href;
+  setInterval(() => {{
+    if (window.location.href !== lastUrl) {{
+      lastUrl = window.location.href;
+      runScan();
+    }}
+    if (!guardEnabled && pausedUntil > 0 && Date.now() >= pausedUntil) {{
+      guardEnabled = true;
+      pausedUntil = 0;
+      runScan();
+    }}
+  }}, 800);
+}})();
+"""
+
+
+def build_x_guard_popup_html() -> str:
+    """Return strict MV3 CSP-compliant popup HTML (zero inline script or event handlers)."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>X Content Guard</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="panel">
+    <header class="hdr">
+      <div class="brand">X Content Guard</div>
+      <span id="urgesBadge" class="badge">Urges: 0</span>
+    </header>
+
+    <section id="statusCard" class="card status-active">
+      <div id="statusLabel" class="status-title">Protection Active</div>
+      <div id="statusSub" class="status-sub">Sensitive media warnings are locked</div>
+    </section>
+
+    <div id="strictBanner" class="strict-banner" hidden></div>
+
+    <section id="syncCard" class="card sync-card">
+      <div class="sync-hdr">
+        <span class="sync-title">Desktop App Sync</span>
+        <span id="bridgeBadge" class="sync-badge sync-standalone">⚪ Standalone</span>
+      </div>
+      <div id="syncLive" class="sync-live" hidden>
+        <div id="syncBlock" class="sync-line"></div>
+        <div id="syncPrayer" class="sync-line sync-muted"></div>
+        <div id="syncFocus" class="sync-focus" hidden></div>
+      </div>
+      <details id="pairDetails" class="pair-details">
+        <summary class="pair-summary">Pair Desktop App</summary>
+        <div class="pair-body">
+          <label class="field-lbl" for="bridgePortInput">Local Port</label>
+          <input id="bridgePortInput" class="control" type="number" min="1024" max="65535" value="48731">
+          <label class="field-lbl field-gap-sm" for="bridgeTokenInput">Pairing Token</label>
+          <input id="bridgeTokenInput" class="control" type="password" autocomplete="off" placeholder="Paste token from Desktop App">
+          <div class="pair-btns">
+            <button id="connectBtn" class="btn btn-accent btn-sm" type="button">Connect</button>
+            <button id="disconnectBtn" class="btn btn-muted btn-sm" type="button" hidden>Disconnect</button>
+          </div>
+          <div id="bridgeMsg" class="bridge-msg" hidden></div>
+        </div>
+      </details>
+    </section>
+
+    <section class="card">
+      <label class="field-lbl" for="modeSelect">Blocking Mode</label>
+      <select id="modeSelect" class="control">
+        <option value="hide_post">Hide Entire Post (Stricter)</option>
+        <option value="replace_badge">Shield Badge (Replace Media)</option>
+      </select>
+
+      <label class="field-lbl field-gap" for="levelsSelect">Calm Gate Levels</label>
+      <select id="levelsSelect" class="control">
+        <option value="3">3 Levels (Quick)</option>
+        <option value="4">4 Levels</option>
+        <option value="5">5 Levels (Recommended)</option>
+        <option value="6">6 Levels</option>
+        <option value="7">7 Levels (Deep Reset)</option>
+      </select>
+    </section>
+
+    <div class="actions">
+      <button id="toggleBtn" class="btn btn-warn" type="button">Pause / Disable Guard</button>
+      <button id="previewBtn" class="btn btn-accent" type="button">Test Calm Gate</button>
+    </div>
+
+    <div id="notice" class="notice" hidden></div>
+
+    <footer class="foot">
+      <a href="https://github.com/033A/amman-schedule" target="_blank" rel="noopener noreferrer">
+        Prayer-Anchored Schedule Desktop App
+      </a>
+    </footer>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>
+"""
+
+
+def build_x_guard_popup_css() -> str:
+    """Return dark-slate popup stylesheet matching Amman Schedule."""
+    return """* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  width: 320px;
+  background: #0e131b;
+  color: #e5e9f0;
+  font-family: "Noto Sans", "Inter", system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+}
+
+.panel {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.brand {
+  font-size: 15px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.badge {
+  background: #063b2d;
+  color: #a7f3d0;
+  border: 1px solid #10b981;
+  border-radius: 10px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.card {
+  background: #141c28;
+  border: 1px solid #263246;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.status-active {
+  border-color: #10b981;
+  background: #0c261f;
+}
+
+.status-paused {
+  border-color: #f59e0b;
+  background: #2e1f08;
+}
+
+.status-title {
+  font-size: 14px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.status-sub {
+  font-size: 11.5px;
+  color: #cbd5e1;
+  margin-top: 2px;
+}
+
+.strict-banner {
+  background: #332109;
+  border: 1px solid #f59e0b;
+  color: #fde68a;
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.strict-banner[hidden] {
+  display: none;
+}
+
+.sync-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sync-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #cbd5e1;
+}
+
+.sync-badge {
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.sync-connected {
+  background: #063b2d;
+  color: #a7f3d0;
+  border: 1px solid #10b981;
+}
+
+.sync-standalone {
+  background: #1a2333;
+  color: #cbd5e1;
+  border: 1px solid #334155;
+}
+
+.sync-live {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid #223047;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sync-live[hidden] {
+  display: none;
+}
+
+.sync-line {
+  font-size: 11.5px;
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.sync-muted {
+  color: #94a3b8;
+  font-weight: 500;
+}
+
+.sync-focus {
+  margin-top: 2px;
+  background: #102a36;
+  border: 1px solid #14b8a6;
+  color: #99f6e4;
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sync-focus[hidden] {
+  display: none;
+}
+
+.pair-details {
+  margin-top: 7px;
+}
+
+.pair-summary {
+  cursor: pointer;
+  color: #38bdf8;
+  font-size: 11.5px;
+  font-weight: 700;
+  user-select: none;
+  list-style: none;
+}
+
+.pair-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pair-summary::before {
+  content: "▸ ";
+}
+
+.pair-details[open] > .pair-summary::before {
+  content: "▾ ";
+}
+
+.pair-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pair-btns {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.field-lbl {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #94a3b8;
+  margin-bottom: 4px;
+}
+
+.field-gap {
+  margin-top: 9px;
+}
+
+.field-gap-sm {
+  margin-top: 5px;
+}
+
+.control {
+  width: 100%;
+  background: #0e131b;
+  color: #e5e9f0;
+  border: 1px solid #2b3a52;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+}
+
+.control:focus {
+  outline: none;
+  border-color: #38bdf8;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.btn {
+  width: 100%;
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid #334155;
+  background: #1b2434;
+  color: #f8fafc;
+}
+
+.btn-sm {
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+
+.btn:hover:enabled {
+  filter: brightness(1.08);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-warn {
+  background: #3a2308;
+  border-color: #f59e0b;
+  color: #fde68a;
+}
+
+.btn-resume {
+  background: #059669;
+  border-color: #10b981;
+  color: #ffffff;
+}
+
+.btn-accent {
+  background: #132c3d;
+  border-color: #38bdf8;
+  color: #bae6fd;
+}
+
+.btn-muted {
+  background: #182232;
+  border-color: #334155;
+  color: #cbd5e1;
+}
+
+.btn[hidden] {
+  display: none;
+}
+
+.bridge-msg {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #bae6fd;
+}
+
+.bridge-msg.err {
+  color: #fca5a5;
+}
+
+.bridge-msg[hidden] {
+  display: none;
+}
+
+.notice {
+  background: #132235;
+  border: 1px solid #2a4a6b;
+  border-radius: 7px;
+  padding: 6px 9px;
+  color: #bae6fd;
+  font-size: 11.5px;
+}
+
+.foot {
+  text-align: center;
+  padding-top: 2px;
+}
+
+.foot a {
+  color: #64748b;
+  font-size: 11px;
+  text-decoration: none;
+}
+
+.foot a:hover {
+  color: #38bdf8;
+  text-decoration: underline;
+}
+"""
+
+
+def build_x_guard_popup_js() -> str:
+    """Return popup controller implementing Calm Gate, Desktop Bridge Sync, and Strict Cooldown."""
+    return """// Generated by Content Guard (Amman Schedule Layer 3)
+(function () {
+  "use strict";
+
+  const statusCard = document.getElementById("statusCard");
+  const statusLabel = document.getElementById("statusLabel");
+  const statusSub = document.getElementById("statusSub");
+  const urgesBadge = document.getElementById("urgesBadge");
+  const strictBanner = document.getElementById("strictBanner");
+  const bridgeBadge = document.getElementById("bridgeBadge");
+  const syncLive = document.getElementById("syncLive");
+  const syncBlock = document.getElementById("syncBlock");
+  const syncPrayer = document.getElementById("syncPrayer");
+  const syncFocus = document.getElementById("syncFocus");
+  const pairDetails = document.getElementById("pairDetails");
+  const bridgePortInput = document.getElementById("bridgePortInput");
+  const bridgeTokenInput = document.getElementById("bridgeTokenInput");
+  const connectBtn = document.getElementById("connectBtn");
+  const disconnectBtn = document.getElementById("disconnectBtn");
+  const bridgeMsg = document.getElementById("bridgeMsg");
+  const modeSelect = document.getElementById("modeSelect");
+  const levelsSelect = document.getElementById("levelsSelect");
+  const toggleBtn = document.getElementById("toggleBtn");
+  const previewBtn = document.getElementById("previewBtn");
+  const notice = document.getElementById("notice");
+
+  const STORAGE_KEYS = [
+    "enabled",
+    "mode",
+    "calmLevels",
+    "urgesOvercome",
+    "pausedUntil",
+    "bridgeConnected",
+    "bridgeToken",
+    "bridgePort",
+    "desktopStatus",
+    "desktopConnected",
+  ];
+
+  let state = {
+    enabled: true,
+    mode: "hide_post",
+    calmLevels: 5,
+    urgesOvercome: 0,
+    pausedUntil: 0,
+    bridgeConnected: false,
+    bridgeToken: "",
+    bridgePort: 48731,
+    desktopStatus: null,
+    desktopConnected: false,
+  };
+
+  function isActiveNow() {
+    if (state.pausedUntil > 0 && Date.now() >= state.pausedUntil) {
+      return true;
+    }
+    return Boolean(state.enabled);
+  }
+
+  function formatTime(ms) {
+    const d = new Date(ms);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function formatHHMM(epochSec) {
+    const d = new Date(Number(epochSec) * 1000);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return hh + ":" + mm;
+  }
+
+  function formatShortDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const hrs = Math.floor(s / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (hrs > 0) return hrs + "h " + mins + "m";
+    if (mins > 0) return mins + "m " + rem + "s";
+    return rem + "s";
+  }
+
+  function getStrictLock() {
+    const g = state.desktopStatus && state.desktopStatus.guard;
+    const untilEpoch = Number(g && g.strict_until_epoch ? g.strict_until_epoch : 0);
+    if (g && g.strict_locked && untilEpoch > Date.now() / 1000) {
+      return { locked: true, untilEpoch };
+    }
+    return { locked: false, untilEpoch: 0 };
+  }
+
+  function strictLockMessage(untilEpoch) {
+    return "🔒 Locked by Desktop Strict Cooldown until " + formatHHMM(untilEpoch);
+  }
+
+  function showNotice(msg) {
+    notice.textContent = msg;
+    notice.hidden = false;
+  }
+
+  function showBridgeMsg(msg, isError) {
+    bridgeMsg.textContent = msg;
+    bridgeMsg.className = isError ? "bridge-msg err" : "bridge-msg";
+    bridgeMsg.hidden = !msg;
+  }
+
+  function describeCurrentBlock(ds) {
+    if (!ds) return "";
+    const blk = ds.current_block;
+    if (!blk) return "Block: Open / Free time";
+    if (typeof blk === "string") return "Now: " + blk;
+    const title = String(blk.title || blk.name || "Active block");
+    if (blk.remaining_min !== undefined) {
+      return "Now: " + title + " (" + Math.max(0, Number(blk.remaining_min)) + "m left)";
+    }
+    if (blk.remaining_sec !== undefined) {
+      return "Now: " + title + " (" + formatShortDuration(blk.remaining_sec) + " left)";
+    }
+    return "Now: " + title;
+  }
+
+  function describeNextPrayer(ds) {
+    if (!ds) return "";
+    const np = ds.next_prayer;
+    if (!np) return "";
+    if (typeof np === "string") return "Next Prayer: " + np;
+    const name = String(np.name || "Prayer");
+    const tStr = np.time ? " (" + np.time + ")" : "";
+    if (np.eta_sec !== undefined) {
+      return "Next: " + name + " in " + formatShortDuration(np.eta_sec) + tStr;
+    }
+    if (np.eta_min !== undefined) {
+      return "Next: " + name + " in " + Math.max(0, Number(np.eta_min)) + "m" + tStr;
+    }
+    if (np.eta_str) {
+      return "Next: " + name + " in " + np.eta_str + tStr;
+    }
+    return "Next: " + name + tStr;
+  }
+
+  function renderDesktopSync() {
+    const connected = Boolean(state.bridgeConnected && state.desktopConnected && state.desktopStatus);
+    if (connected) {
+      bridgeBadge.textContent = "🟢 Connected";
+      bridgeBadge.className = "sync-badge sync-connected";
+      syncLive.hidden = false;
+      syncBlock.textContent = describeCurrentBlock(state.desktopStatus);
+      const pTxt = describeNextPrayer(state.desktopStatus);
+      syncPrayer.textContent = pTxt;
+      syncPrayer.hidden = !pTxt;
+
+      const fl = state.desktopStatus.focus_lock;
+      if (fl && fl.active) {
+        syncFocus.hidden = false;
+        syncFocus.textContent = "🎯 Focus Lock active • " + formatShortDuration(fl.remaining_sec);
+      } else {
+        syncFocus.hidden = true;
+      }
+      disconnectBtn.hidden = false;
+    } else {
+      bridgeBadge.textContent = "⚪ Standalone";
+      bridgeBadge.className = "sync-badge sync-standalone";
+      syncLive.hidden = true;
+      syncFocus.hidden = true;
+      disconnectBtn.hidden = !state.bridgeConnected;
+    }
+
+    if (document.activeElement !== bridgePortInput) {
+      bridgePortInput.value = String(state.bridgePort || 48731);
+    }
+    if (document.activeElement !== bridgeTokenInput && state.bridgeToken && !bridgeTokenInput.value) {
+      bridgeTokenInput.value = state.bridgeToken;
+    }
+  }
+
+  function render() {
+    const active = isActiveNow();
+    const lock = getStrictLock();
+    const localUrges = Math.max(0, Number(state.urgesOvercome || 0));
+    const desktopUrges = Number(
+      state.desktopStatus && state.desktopStatus.guard && state.desktopStatus.guard.urges_defeated
+        ? state.desktopStatus.guard.urges_defeated
+        : 0
+    );
+    const displayUrges = Math.max(localUrges, desktopUrges);
+
+    urgesBadge.textContent = "🛡️ Urges: " + displayUrges;
+    modeSelect.value = state.mode;
+    levelsSelect.value = String(state.calmLevels);
+
+    // Disable weakening options while Desktop Strict Cooldown is active
+    Array.from(modeSelect.options).forEach((opt) => {
+      opt.disabled = lock.locked && state.mode === "hide_post" && opt.value === "replace_badge";
+    });
+    Array.from(levelsSelect.options).forEach((opt) => {
+      const val = Number(opt.value || 5);
+      opt.disabled = lock.locked && val < state.calmLevels;
+    });
+
+    if (lock.locked) {
+      strictBanner.textContent = strictLockMessage(lock.untilEpoch);
+      strictBanner.hidden = false;
+    } else {
+      strictBanner.hidden = true;
+    }
+
+    if (active) {
+      statusCard.className = "card status-active";
+      statusLabel.textContent = "🛡️ Protection Active";
+      statusSub.textContent =
+        state.mode === "hide_post"
+          ? "Sensitive posts are completely hidden"
+          : "Sensitive media replaced with shield badge";
+      toggleBtn.className = "btn btn-warn";
+      toggleBtn.textContent = lock.locked ? "🔒 Pause Locked (Cooldown)" : "Pause / Disable Guard";
+      toggleBtn.disabled = lock.locked;
+    } else {
+      statusCard.className = "card status-paused";
+      statusLabel.textContent =
+        state.pausedUntil > Date.now()
+          ? "⏳ Paused until " + formatTime(state.pausedUntil)
+          : "⏳ Guard Paused";
+      statusSub.textContent = "Tap below to resume protection immediately";
+      toggleBtn.className = "btn btn-resume";
+      toggleBtn.textContent = "🛡️ Resume Protection Now";
+      toggleBtn.disabled = false;
+    }
+
+    renderDesktopSync();
+  }
+
+  function openCalmGate(params) {
+    const query = new URLSearchParams(params).toString();
+    const url = chrome.runtime.getURL("calm_gate.html?" + query);
+    chrome.tabs.create({ url });
+    window.close();
+  }
+
+  function loadState() {
+    chrome.storage.local.get(STORAGE_KEYS, (items) => {
+      state = {
+        enabled: items.enabled !== undefined ? Boolean(items.enabled) : true,
+        mode: items.mode === "replace_badge" ? "replace_badge" : "hide_post",
+        calmLevels: Math.max(3, Math.min(7, Number(items.calmLevels || 5))),
+        urgesOvercome: Math.max(0, Number(items.urgesOvercome || 0)),
+        pausedUntil: Number(items.pausedUntil || 0),
+        bridgeConnected: Boolean(items.bridgeConnected),
+        bridgeToken: String(items.bridgeToken || ""),
+        bridgePort: Number(items.bridgePort || 48731) || 48731,
+        desktopStatus: items.desktopStatus || null,
+        desktopConnected: Boolean(items.desktopConnected),
+      };
+      render();
+    });
+  }
+
+  function verifyAndSaveBridge(token, port) {
+    showBridgeMsg("Verifying desktop bridge...", false);
+    connectBtn.disabled = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
+    fetch("http://127.0.0.1:" + port + "/api/v1/status", {
+      method: "GET",
+      headers: { "X-Bridge-Token": token },
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (res.status === 401) throw new Error("Invalid pairing token (401).");
+        if (!res.ok) throw new Error("Desktop bridge returned HTTP " + res.status + ".");
+        return res.json();
+      })
+      .then((data) => {
+        chrome.storage.local.set(
+          {
+            bridgeConnected: true,
+            bridgeToken: token,
+            bridgePort: port,
+            desktopStatus: data,
+            desktopConnected: true,
+          },
+          () => {
+            showBridgeMsg("Connected to Desktop App.", false);
+            pairDetails.open = false;
+            loadState();
+          }
+        );
+      })
+      .catch((err) => {
+        const msg = err && err.name === "AbortError"
+          ? "Connection timed out. Is the Desktop App running?"
+          : String((err && err.message) || "Unable to reach desktop bridge.");
+        showBridgeMsg(msg, true);
+      })
+      .finally(() => {
+        clearTimeout(timeoutId);
+        connectBtn.disabled = false;
+      });
+  }
+
+  connectBtn.addEventListener("click", () => {
+    const token = String(bridgeTokenInput.value || "").trim();
+    const port = Number(bridgePortInput.value || 48731);
+    if (!token) {
+      showBridgeMsg("Enter the pairing token from Content Guard tab.", true);
+      return;
+    }
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      showBridgeMsg("Port must be between 1024 and 65535.", true);
+      return;
+    }
+
+    const reqPayload = {
+      permissions: ["tabs"],
+      origins: ["http://127.0.0.1:48731/*"],
+    };
+
+    if (chrome.permissions && typeof chrome.permissions.request === "function") {
+      try {
+        const maybePromise = chrome.permissions.request(reqPayload, (granted) => {
+          if (chrome.runtime && chrome.runtime.lastError) {
+            showBridgeMsg(chrome.runtime.lastError.message || "Permission request failed.", true);
+            return;
+          }
+          if (!granted) {
+            showBridgeMsg("Permissions denied — staying in Standalone mode.", true);
+            return;
+          }
+          verifyAndSaveBridge(token, port);
+        });
+        if (maybePromise && typeof maybePromise.then === "function") {
+          maybePromise
+            .then((granted) => {
+              if (!granted) {
+                showBridgeMsg("Permissions denied — staying in Standalone mode.", true);
+                return;
+              }
+              verifyAndSaveBridge(token, port);
+            })
+            .catch(() => {
+              showBridgeMsg("Permission request failed.", true);
+            });
+        }
+      } catch (_err) {
+        verifyAndSaveBridge(token, port);
+      }
+    } else {
+      verifyAndSaveBridge(token, port);
+    }
+  });
+
+  disconnectBtn.addEventListener("click", () => {
+    chrome.storage.local.set(
+      {
+        bridgeConnected: false,
+        bridgeToken: "",
+        desktopStatus: null,
+        desktopConnected: false,
+      },
+      () => {
+        bridgeTokenInput.value = "";
+        showBridgeMsg("Disconnected — running in Standalone mode.", false);
+        loadState();
+      }
+    );
+  });
+
+  modeSelect.addEventListener("change", () => {
+    const nextMode = modeSelect.value;
+    if (nextMode === state.mode) return;
+
+    // Switching to stricter mode (replace_badge -> hide_post) takes effect immediately
+    if (state.mode === "replace_badge" && nextMode === "hide_post") {
+      state.mode = nextMode;
+      chrome.storage.local.set({ mode: nextMode }, () => {
+        render();
+        showNotice("Switched to Hide Entire Post.");
+      });
+      return;
+    }
+
+    const lock = getStrictLock();
+    if (lock.locked) {
+      modeSelect.value = state.mode;
+      showNotice(strictLockMessage(lock.untilEpoch));
+      return;
+    }
+
+    // Weakening mode requires Calm Gate
+    modeSelect.value = state.mode;
+    openCalmGate({ action: "mode", value: nextMode });
+  });
+
+  levelsSelect.addEventListener("change", () => {
+    const nextLevels = Math.max(3, Math.min(7, Number(levelsSelect.value || 5)));
+    if (nextLevels === state.calmLevels) return;
+
+    // Raising levels takes effect immediately
+    if (nextLevels > state.calmLevels) {
+      state.calmLevels = nextLevels;
+      chrome.storage.local.set({ calmLevels: nextLevels }, () => {
+        render();
+        showNotice("Calm Gate set to " + nextLevels + " levels.");
+      });
+      return;
+    }
+
+    const lock = getStrictLock();
+    if (lock.locked) {
+      levelsSelect.value = String(state.calmLevels);
+      showNotice(strictLockMessage(lock.untilEpoch));
+      return;
+    }
+
+    // Lowering levels requires Calm Gate
+    levelsSelect.value = String(state.calmLevels);
+    openCalmGate({ action: "levels", value: String(nextLevels) });
+  });
+
+  toggleBtn.addEventListener("click", () => {
+    if (!isActiveNow()) {
+      chrome.alarms.clear("resume_x_guard");
+      state.enabled = true;
+      state.pausedUntil = 0;
+      chrome.storage.local.set({ enabled: true, pausedUntil: 0 }, () => {
+        render();
+        showNotice("Protection resumed.");
+      });
+      return;
+    }
+    const lock = getStrictLock();
+    if (lock.locked) {
+      showNotice(strictLockMessage(lock.untilEpoch));
+      return;
+    }
+    openCalmGate({ action: "pause" });
+  });
+
+  previewBtn.addEventListener("click", () => {
+    openCalmGate({ action: "preview" });
+  });
+
+  chrome.storage.onChanged.addListener((_changes, areaName) => {
+    if (areaName !== "local") return;
+    loadState();
+  });
+
+  loadState();
+})();
+"""
+
+
+def build_x_guard_calm_gate_html() -> str:
+    """Return strict MV3 CSP-compliant full-tab Calm Gate HTML."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Calm Gate — Take a Moment</title>
+  <link rel="stylesheet" href="calm_gate.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="title">Calm Gate — Cool-Down</div>
+      <button id="muteBtn" class="mute-btn" type="button">Sound On</button>
+    </header>
+
+    <div id="strictBanner" class="strict-banner" hidden></div>
+
+    <section id="stageIntro" class="card stage">
+      <div class="intro-icon">🌿</div>
+      <h1>Pause before changing protection</h1>
+      <p id="introDesc" class="muted">
+        Take two slow breaths and complete a gentle color-and-sound echo before deciding.
+      </p>
+      <button id="beginBtn" class="btn btn-primary" type="button">Begin Cool-Down</button>
+    </section>
+
+    <section id="stageBreath" class="card stage" hidden>
+      <div id="breathHint" class="stage-sub">Follow the glowing circle gently</div>
+      <div class="breath-wrap">
+        <div id="breathOrb" class="breath-orb">
+          <div class="breath-copy">
+            <div id="breathPhase" class="breath-phase">Inhale</div>
+            <div id="breathMeta" class="breath-meta">4s • Breath 1 of 2</div>
+          </div>
+        </div>
+      </div>
+      <div id="pausedBanner1" class="paused-note" hidden>Paused while this tab is hidden — return here to continue.</div>
+    </section>
+
+    <section id="stageEcho" class="card stage" hidden>
+      <div id="levelTitle" class="level-title">Level 1 of 5</div>
+      <div id="levelDots" class="level-dots"></div>
+      <div id="echoStatus" class="stage-sub">Watch and listen carefully...</div>
+      <div class="pad-row pad-row-top">
+        <button class="pad" data-pad="0" type="button">Ocean Teal</button>
+        <button class="pad" data-pad="1" type="button">Sage Green</button>
+        <button class="pad" data-pad="2" type="button">Twilight Indigo</button>
+      </div>
+      <div class="pad-row pad-row-bot">
+        <button class="pad" data-pad="3" type="button">Warm Amber</button>
+        <button class="pad" data-pad="4" type="button">Dusty Plum</button>
+      </div>
+      <div id="pausedBanner2" class="paused-note" hidden>Paused while this tab is hidden.</div>
+    </section>
+
+    <section id="stageDone" class="card stage" hidden>
+      <div class="intro-icon">🌿</div>
+      <h1>Your mind is clear. You're back in control.</h1>
+      <p class="muted">
+        You paused, breathed, and stayed intentional. What do you want to do next?
+      </p>
+      <button id="keepBtn" class="btn btn-keep" type="button">🛡️ Keep Guard On — I'm Good</button>
+      <div class="secondary-actions">
+        <button id="unlockPauseBtn" class="btn btn-muted" type="button" disabled>Pause Guard for 15 min (5s)</button>
+        <button id="applyChangeBtn" class="btn btn-muted" type="button" disabled hidden>Apply Requested Change (5s)</button>
+      </div>
+    </section>
+
+    <footer class="foot">
+      <button id="cancelLink" class="link-btn" type="button">Close tab &amp; keep guard active</button>
+    </footer>
+  </main>
+  <script src="calm_gate.js"></script>
+</body>
+</html>
+"""
+
+
+def build_x_guard_calm_gate_css() -> str:
+    """Return low-stimulation calming stylesheet for the full-tab Calm Gate."""
+    return """* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  min-height: 100vh;
+  background: radial-gradient(circle at top, #13202e 0%, #0e131b 65%);
+  color: #e5e9f0;
+  font-family: "Noto Sans", "Inter", system-ui, -apple-system, sans-serif;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.shell {
+  width: 100%;
+  max-width: 620px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.title {
+  font-size: 18px;
+  font-weight: 800;
+  color: #d8f3f0;
+}
+
+.mute-btn {
+  background: #182334;
+  border: 1px solid #2b3e58;
+  color: #cbd5e1;
+  border-radius: 8px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mute-btn:hover {
+  background: #223047;
+}
+
+.strict-banner {
+  background: #332109;
+  border: 1px solid #f59e0b;
+  color: #fde68a;
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.strict-banner[hidden] {
+  display: none;
+}
+
+.card {
+  background: #141c28;
+  border: 1px solid #243247;
+  border-radius: 16px;
+  padding: 28px 24px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+}
+
+.stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 16px;
+}
+
+.stage[hidden] {
+  display: none;
+}
+
+.intro-icon {
+  font-size: 42px;
+}
+
+h1 {
+  font-size: 21px;
+  font-weight: 800;
+  color: #d8f3f0;
+}
+
+.muted {
+  color: #94a3b8;
+  font-size: 14px;
+  max-width: 440px;
+  line-height: 1.5;
+}
+
+.stage-sub {
+  color: #cbd5e1;
+  font-size: 14px;
+}
+
+.breath-wrap {
+  width: 260px;
+  height: 260px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.breath-orb {
+  width: 220px;
+  height: 220px;
+  border-radius: 50%;
+  background: radial-gradient(circle, #2a7b88 0%, #1f5670 62%, #283661 100%);
+  box-shadow: 0 0 42px rgba(56, 178, 172, 0.38), 0 0 85px rgba(59, 76, 139, 0.25);
+  border: 1.5px solid rgba(110, 210, 205, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform: scale(0.45);
+  will-change: transform;
+}
+
+.breath-copy {
+  pointer-events: none;
+}
+
+.breath-phase {
+  font-size: 22px;
+  font-weight: 800;
+  color: #e6f7f6;
+}
+
+.breath-meta {
+  font-size: 13px;
+  color: #b8d7e0;
+  margin-top: 4px;
+}
+
+.level-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #9bd3ce;
+}
+
+.level-dots {
+  font-size: 18px;
+  letter-spacing: 8px;
+  color: #52b788;
+}
+
+.pad-row {
+  display: flex;
+  justify-content: center;
+  gap: 14px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+.pad {
+  flex: 1 1 140px;
+  max-width: 170px;
+  height: 92px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #eef6f5;
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.18s ease, box-shadow 0.2s ease, background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.pad[data-pad="0"] { background: #1f6f78; }
+.pad[data-pad="1"] { background: #2d6a4f; }
+.pad[data-pad="2"] { background: #3b4c8b; }
+.pad[data-pad="3"] { background: #9c6b30; }
+.pad[data-pad="4"] { background: #6b4c7a; }
+
+.pad[data-pad="0"].glow { background: #38b2ac; border-color: #f8fafc; color: #0e131b; box-shadow: 0 0 28px rgba(56, 178, 172, 0.72); transform: scale(1.04); }
+.pad[data-pad="1"].glow { background: #52b788; border-color: #f8fafc; color: #0e131b; box-shadow: 0 0 28px rgba(82, 183, 136, 0.72); transform: scale(1.04); }
+.pad[data-pad="2"].glow { background: #6c83d6; border-color: #f8fafc; color: #0e131b; box-shadow: 0 0 28px rgba(108, 131, 214, 0.72); transform: scale(1.04); }
+.pad[data-pad="3"].glow { background: #e0a458; border-color: #f8fafc; color: #0e131b; box-shadow: 0 0 28px rgba(224, 164, 88, 0.72); transform: scale(1.04); }
+.pad[data-pad="4"].glow { background: #a97ec2; border-color: #f8fafc; color: #0e131b; box-shadow: 0 0 28px rgba(169, 126, 194, 0.72); transform: scale(1.04); }
+
+.pad:disabled {
+  cursor: default;
+}
+
+.paused-note {
+  background: #332109;
+  border: 1px solid #f59e0b;
+  color: #fde68a;
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.paused-note[hidden] {
+  display: none;
+}
+
+.btn {
+  border-radius: 10px;
+  font-weight: 800;
+  cursor: pointer;
+  border: none;
+  padding: 12px 22px;
+  font-size: 14px;
+}
+
+.btn-primary {
+  background: #1f6f78;
+  color: #f8fafc;
+  border: 1px solid #38b2ac;
+}
+
+.btn-primary:hover {
+  background: #28858f;
+}
+
+.btn-keep {
+  width: 100%;
+  background: #059669;
+  color: #ffffff;
+  border: 1.5px solid #10b981;
+  font-size: 15.5px;
+  padding: 14px 20px;
+}
+
+.btn-keep:hover {
+  background: #047857;
+}
+
+.secondary-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.btn-muted {
+  background: #161d29;
+  border: 1px solid #2b384e;
+  color: #94a3b8;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 8px 14px;
+}
+
+.btn-muted:hover:enabled {
+  background: #243044;
+  color: #e2e8f0;
+}
+
+.btn-muted:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.foot {
+  text-align: center;
+}
+
+.link-btn {
+  background: transparent;
+  border: none;
+  color: #64748b;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  color: #cbd5e1;
+}
+"""
+
+
+def build_x_guard_calm_gate_js() -> str:
+    """Return Web Audio API Calm Gate controller (pauses on tab blur, MV3 CSP-safe)."""
+    return """// Generated by Content Guard (Amman Schedule Layer 3)
+(function () {
+  "use strict";
+
+  const params = new URLSearchParams(window.location.search);
+  const ACTION = params.get("action") || "pause";
+  const VALUE = params.get("value") || "";
+
+  const PAD_FREQS = [261.63, 293.66, 329.63, 392.00, 440.00];
+  const INHALE_SEC = 4.0;
+  const HOLD_SEC = 2.0;
+  const EXHALE_SEC = 6.0;
+  const CYCLE_SEC = INHALE_SEC + HOLD_SEC + EXHALE_SEC;
+  const TOTAL_CYCLES = 2;
+  const PLAYBACK_GLOW_MS = 700;
+  const PLAYBACK_GAP_MS = 250;
+  const CHECKPOINT_WAIT_SEC = 5;
+
+  const stageIntro = document.getElementById("stageIntro");
+  const stageBreath = document.getElementById("stageBreath");
+  const stageEcho = document.getElementById("stageEcho");
+  const stageDone = document.getElementById("stageDone");
+  const introDesc = document.getElementById("introDesc");
+  const beginBtn = document.getElementById("beginBtn");
+  const muteBtn = document.getElementById("muteBtn");
+  const breathOrb = document.getElementById("breathOrb");
+  const breathPhase = document.getElementById("breathPhase");
+  const breathMeta = document.getElementById("breathMeta");
+  const pausedBanner1 = document.getElementById("pausedBanner1");
+  const pausedBanner2 = document.getElementById("pausedBanner2");
+  const levelTitle = document.getElementById("levelTitle");
+  const levelDots = document.getElementById("levelDots");
+  const echoStatus = document.getElementById("echoStatus");
+  const keepBtn = document.getElementById("keepBtn");
+  const unlockPauseBtn = document.getElementById("unlockPauseBtn");
+  const applyChangeBtn = document.getElementById("applyChangeBtn");
+  const cancelLink = document.getElementById("cancelLink");
+  const strictBanner = document.getElementById("strictBanner");
+  const pads = Array.from(document.querySelectorAll(".pad"));
+
+  let audioCtx = null;
+  let muted = false;
+  let totalLevels = 5;
+  let desktopStatus = null;
+  let bridgeConnected = false;
+  let bridgeToken = "";
+  let bridgePort = 48731;
+  let currentStage = "intro";
+  let currentLevel = 1;
+  let sequence = [];
+  let inputPos = 0;
+  let inputLocked = true;
+
+  let breathElapsed = 0;
+  let breathLastTs = null;
+  let breathRaf = null;
+
+  let playbackIdx = 0;
+  let playbackTimer = null;
+  let checkpointLeft = CHECKPOINT_WAIT_SEC;
+  let checkpointTimer = null;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) audioCtx = new Ctx();
+    }
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function playBellTone(freq) {
+    if (muted || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    const master = audioCtx.createGain();
+    master.gain.setValueAtTime(0.0001, now);
+    master.gain.linearRampToValueAtTime(0.24, now + 0.035);
+    master.gain.exponentialRampToValueAtTime(0.0008, now + 0.935);
+    master.connect(audioCtx.destination);
+
+    // Dual slightly detuned sine oscillators for warm pad texture
+    const oscA = audioCtx.createOscillator();
+    oscA.type = "sine";
+    oscA.frequency.setValueAtTime(freq, now);
+    oscA.detune.setValueAtTime(-3, now);
+    oscA.connect(master);
+
+    const oscB = audioCtx.createOscillator();
+    oscB.type = "sine";
+    oscB.frequency.setValueAtTime(freq, now);
+    oscB.detune.setValueAtTime(3, now);
+    oscB.connect(master);
+
+    // Subtle octave harmonic at 0.15 gain
+    const oscOct = audioCtx.createOscillator();
+    const octGain = audioCtx.createGain();
+    oscOct.type = "sine";
+    oscOct.frequency.setValueAtTime(freq * 2, now);
+    octGain.gain.setValueAtTime(0.15, now);
+    oscOct.connect(octGain);
+    octGain.connect(master);
+
+    oscA.start(now);
+    oscB.start(now);
+    oscOct.start(now);
+    oscA.stop(now + 1.0);
+    oscB.stop(now + 1.0);
+    oscOct.stop(now + 1.0);
+  }
+
+  function playResetTone() {
+    if (muted || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.2, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.55);
+    gain.connect(audioCtx.destination);
+
+    const osc = audioCtx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(174, now);
+    osc.connect(gain);
+    osc.start(now);
+    osc.stop(now + 0.6);
+  }
+
+  function playCompletionChord() {
+    if (muted || !audioCtx) return;
+    [261.63, 329.63, 392.00].forEach((freq, idx) => {
+      setTimeout(() => playBellTone(freq), idx * 140);
+    });
+  }
+
+  function showStage(name) {
+    currentStage = name;
+    stageIntro.hidden = name !== "intro";
+    stageBreath.hidden = name !== "breath";
+    stageEcho.hidden = name !== "echo";
+    stageDone.hidden = name !== "done";
+  }
+
+  function setPadsLocked(locked) {
+    inputLocked = locked;
+    pads.forEach((p) => {
+      p.disabled = locked;
+    });
+  }
+
+  function clearGlow() {
+    pads.forEach((p) => p.classList.remove("glow"));
+  }
+
+  function isVisible() {
+    return document.visibilityState === "visible";
+  }
+
+  function updatePauseBanners() {
+    const hidden = !isVisible();
+    pausedBanner1.hidden = !hidden;
+    pausedBanner2.hidden = !hidden;
+  }
+
+  // Stage 1: Breath Anchor (2 cycles, ~24s)
+  function startBreathStage() {
+    showStage("breath");
+    breathElapsed = 0;
+    breathLastTs = null;
+    breathRaf = requestAnimationFrame(stepBreath);
+  }
+
+  function stepBreath(ts) {
+    if (currentStage !== "breath") return;
+    if (!isVisible()) {
+      breathLastTs = null;
+      updatePauseBanners();
+      breathRaf = requestAnimationFrame(stepBreath);
+      return;
+    }
+    updatePauseBanners();
+    if (breathLastTs !== null) {
+      breathElapsed += Math.min(0.1, (ts - breathLastTs) / 1000);
+    }
+    breathLastTs = ts;
+
+    const totalDur = TOTAL_CYCLES * CYCLE_SEC;
+    if (breathElapsed >= totalDur) {
+      startEchoStage();
+      return;
+    }
+
+    const cycleIdx = Math.floor(breathElapsed / CYCLE_SEC);
+    const inCycle = breathElapsed % CYCLE_SEC;
+    let scale = 0.45;
+    let label = "Inhale";
+    let left = Math.ceil(INHALE_SEC - inCycle);
+
+    if (inCycle < INHALE_SEC) {
+      const p = inCycle / INHALE_SEC;
+      scale = 0.45 + 0.52 * (0.5 * (1 - Math.cos(Math.PI * p)));
+      label = "Inhale";
+      left = Math.max(1, Math.ceil(INHALE_SEC - inCycle));
+    } else if (inCycle < INHALE_SEC + HOLD_SEC) {
+      scale = 0.97;
+      label = "Hold";
+      left = Math.max(1, Math.ceil(INHALE_SEC + HOLD_SEC - inCycle));
+    } else {
+      const ex = inCycle - (INHALE_SEC + HOLD_SEC);
+      const p = ex / EXHALE_SEC;
+      scale = 0.97 - 0.52 * (0.5 * (1 - Math.cos(Math.PI * p)));
+      label = "Exhale";
+      left = Math.max(1, Math.ceil(EXHALE_SEC - ex));
+    }
+
+    breathOrb.style.transform = "scale(" + scale.toFixed(3) + ")";
+    breathPhase.textContent = label;
+    breathMeta.textContent = left + "s • Breath " + (cycleIdx + 1) + " of " + TOTAL_CYCLES;
+    breathRaf = requestAnimationFrame(stepBreath);
+  }
+
+  // Stage 2: Slow Color-Tone Echo
+  function generateSequence(len) {
+    const out = [];
+    for (let i = 0; i < len; i++) {
+      const choices = [0, 1, 2, 3, 4].filter(
+        (c) => !(out.length >= 2 && out[out.length - 1] === c && out[out.length - 2] === c)
+      );
+      out.push(choices[Math.floor(Math.random() * choices.length)]);
+    }
+    return out;
+  }
+
+  function updateLevelUI() {
+    levelTitle.textContent = "Level " + currentLevel + " of " + totalLevels;
+    const dots = [];
+    for (let i = 1; i <= totalLevels; i++) {
+      if (i < currentLevel) dots.push("●");
+      else if (i === currentLevel) dots.push("◉");
+      else dots.push("○");
+    }
+    levelDots.textContent = dots.join(" ");
+  }
+
+  function startEchoStage() {
+    if (breathRaf) cancelAnimationFrame(breathRaf);
+    showStage("echo");
+    currentLevel = 1;
+    startLevel(1);
+  }
+
+  function startLevel(lvl) {
+    currentLevel = lvl;
+    sequence = generateSequence(lvl + 2);
+    inputPos = 0;
+    updateLevelUI();
+    beginPlayback("Watch and listen carefully...");
+  }
+
+  function beginPlayback(msg) {
+    clearTimeout(playbackTimer);
+    clearGlow();
+    setPadsLocked(true);
+    playbackIdx = 0;
+    inputPos = 0;
+    echoStatus.style.color = "#cbd5e1";
+    echoStatus.textContent = msg;
+    playbackTimer = setTimeout(playbackOn, 450);
+  }
+
+  function playbackOn() {
+    if (currentStage !== "echo") return;
+    if (!isVisible()) {
+      updatePauseBanners();
+      playbackTimer = setTimeout(playbackOn, 300);
+      return;
+    }
+    updatePauseBanners();
+    if (playbackIdx >= sequence.length) {
+      setPadsLocked(false);
+      echoStatus.style.color = "#9bd3ce";
+      echoStatus.textContent = "Your turn — repeat all " + sequence.length + " tones slowly.";
+      return;
+    }
+    const padIdx = sequence[playbackIdx];
+    pads[padIdx].classList.add("glow");
+    playBellTone(PAD_FREQS[padIdx]);
+    playbackTimer = setTimeout(playbackOff, PLAYBACK_GLOW_MS);
+  }
+
+  function playbackOff() {
+    clearGlow();
+    playbackIdx += 1;
+    playbackTimer = setTimeout(playbackOn, PLAYBACK_GAP_MS);
+  }
+
+  pads.forEach((pad) => {
+    pad.addEventListener("click", () => {
+      if (inputLocked || currentStage !== "echo") return;
+      const idx = Number(pad.dataset.pad);
+      clearGlow();
+      pad.classList.add("glow");
+      playBellTone(PAD_FREQS[idx]);
+      setTimeout(() => pad.classList.remove("glow"), 260);
+
+      if (idx !== sequence[inputPos]) {
+        playResetTone();
+        echoStatus.style.color = "#e0a458";
+        echoStatus.textContent = "Take a breath — let's try this level again";
+        setPadsLocked(true);
+        clearTimeout(playbackTimer);
+        playbackIdx = 0;
+        inputPos = 0;
+        playbackTimer = setTimeout(playbackOn, 950);
+        return;
+      }
+
+      inputPos += 1;
+      if (inputPos < sequence.length) return;
+
+      if (currentLevel >= totalLevels) {
+        playCompletionChord();
+        enterCheckpointStage();
+      } else {
+        setPadsLocked(true);
+        setTimeout(() => startLevel(currentLevel + 1), 650);
+      }
+    });
+  });
+
+  function formatHHMM(epochSec) {
+    const d = new Date(Number(epochSec) * 1000);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return hh + ":" + mm;
+  }
+
+  function getStrictLock() {
+    const g = desktopStatus && desktopStatus.guard;
+    const untilEpoch = Number(g && g.strict_until_epoch ? g.strict_until_epoch : 0);
+    if (g && g.strict_locked && untilEpoch > Date.now() / 1000) {
+      return { locked: true, untilEpoch };
+    }
+    return { locked: false, untilEpoch: 0 };
+  }
+
+  function updateStrictBannerAndButtons() {
+    const lock = getStrictLock();
+    if (lock.locked && ACTION !== "preview") {
+      const msg = "🔒 Locked by Desktop Strict Cooldown until " + formatHHMM(lock.untilEpoch);
+      if (strictBanner) {
+        strictBanner.textContent = msg;
+        strictBanner.hidden = false;
+      }
+      if (currentStage === "done") {
+        unlockPauseBtn.disabled = true;
+        unlockPauseBtn.textContent = "🔒 Locked (Strict Cooldown)";
+        if (!applyChangeBtn.hidden) {
+          applyChangeBtn.disabled = true;
+          applyChangeBtn.textContent = "🔒 Locked (Strict Cooldown)";
+        }
+      }
+    } else if (strictBanner) {
+      strictBanner.hidden = true;
+    }
+    return lock;
+  }
+
+  // Stage 3: Self-Control Checkpoint
+  function enterCheckpointStage() {
+    clearTimeout(playbackTimer);
+    showStage("done");
+    checkpointLeft = CHECKPOINT_WAIT_SEC;
+
+    const lock = updateStrictBannerAndButtons();
+    if (lock.locked && ACTION !== "preview") {
+      clearInterval(checkpointTimer);
+      applyChangeBtn.hidden = ACTION !== "mode" && ACTION !== "levels";
+      unlockPauseBtn.disabled = true;
+      applyChangeBtn.disabled = true;
+      unlockPauseBtn.textContent = "🔒 Locked (Strict Cooldown)";
+      if (!applyChangeBtn.hidden) {
+        applyChangeBtn.textContent = "🔒 Locked (Strict Cooldown)";
+      }
+      return;
+    }
+
+    if (ACTION === "preview") {
+      unlockPauseBtn.textContent = "Close Preview (" + checkpointLeft + "s)";
+      applyChangeBtn.hidden = true;
+    } else if (ACTION === "mode" || ACTION === "levels") {
+      unlockPauseBtn.textContent = "Pause Guard for 15 min (" + checkpointLeft + "s)";
+      applyChangeBtn.hidden = false;
+      applyChangeBtn.textContent =
+        ACTION === "mode"
+          ? "Apply Shield Badge Mode (" + checkpointLeft + "s)"
+          : "Set Calm Gate to " + VALUE + " Levels (" + checkpointLeft + "s)";
+    } else {
+      unlockPauseBtn.textContent = "Pause Guard for 15 min (" + checkpointLeft + "s)";
+      applyChangeBtn.hidden = true;
+    }
+
+    unlockPauseBtn.disabled = true;
+    applyChangeBtn.disabled = true;
+
+    clearInterval(checkpointTimer);
+    checkpointTimer = setInterval(() => {
+      if (!isVisible()) return;
+      const curLock = updateStrictBannerAndButtons();
+      if (curLock.locked && ACTION !== "preview") {
+        clearInterval(checkpointTimer);
+        return;
+      }
+      checkpointLeft -= 1;
+      if (checkpointLeft <= 0) {
+        clearInterval(checkpointTimer);
+        unlockPauseBtn.disabled = false;
+        applyChangeBtn.disabled = false;
+        unlockPauseBtn.textContent =
+          ACTION === "preview" ? "Close Preview" : "Pause Guard for 15 min";
+        applyChangeBtn.textContent =
+          ACTION === "mode"
+            ? "Apply Shield Badge Mode"
+            : "Set Calm Gate to " + VALUE + " Levels";
+      } else if (ACTION === "preview") {
+        unlockPauseBtn.textContent = "Close Preview (" + checkpointLeft + "s)";
+      } else {
+        unlockPauseBtn.textContent = "Pause Guard for 15 min (" + checkpointLeft + "s)";
+        if (!applyChangeBtn.hidden) {
+          applyChangeBtn.textContent =
+            ACTION === "mode"
+              ? "Apply Shield Badge Mode (" + checkpointLeft + "s)"
+              : "Set Calm Gate to " + VALUE + " Levels (" + checkpointLeft + "s)";
+        }
+      }
+    }, 1000);
+  }
+
+  function closeTab() {
+    window.close();
+  }
+
+  function reportUrgeToDesktopBridge() {
+    if (!bridgeConnected || !bridgeToken) {
+      return Promise.resolve();
+    }
+    const port = Number(bridgePort || 48731) || 48731;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 1500);
+    return fetch("http://127.0.0.1:" + port + "/api/v1/urge-defeated", {
+      method: "POST",
+      headers: {
+        "X-Bridge-Token": bridgeToken,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+      signal: controller.signal,
+    })
+      .catch(() => {
+        // Best-effort sync; keep local increment regardless
+      })
+      .finally(() => {
+        clearTimeout(timeoutId);
+      });
+  }
+
+  keepBtn.addEventListener("click", () => {
+    keepBtn.disabled = true;
+    chrome.storage.local.get(
+      ["urgesOvercome", "bridgeConnected", "bridgeToken", "bridgePort"],
+      (items) => {
+        const next = Math.max(0, Number(items.urgesOvercome || 0)) + 1;
+        bridgeConnected = Boolean(items.bridgeConnected);
+        bridgeToken = String(items.bridgeToken || "").trim();
+        bridgePort = Number(items.bridgePort || 48731) || 48731;
+        chrome.storage.local.set({ urgesOvercome: next, enabled: true, pausedUntil: 0 }, () => {
+          reportUrgeToDesktopBridge().finally(closeTab);
+        });
+      }
+    );
+  });
+
+  unlockPauseBtn.addEventListener("click", () => {
+    if (ACTION === "preview") {
+      closeTab();
+      return;
+    }
+    const lock = updateStrictBannerAndButtons();
+    if (lock.locked) return;
+    const resumeAt = Date.now() + 15 * 60 * 1000;
+    chrome.storage.local.set({ enabled: false, pausedUntil: resumeAt }, () => {
+      chrome.alarms.create("resume_x_guard", { when: resumeAt });
+      closeTab();
+    });
+  });
+
+  applyChangeBtn.addEventListener("click", () => {
+    const lock = updateStrictBannerAndButtons();
+    if (lock.locked) return;
+    if (ACTION === "mode" && (VALUE === "hide_post" || VALUE === "replace_badge")) {
+      chrome.storage.local.set({ mode: VALUE }, closeTab);
+    } else if (ACTION === "levels") {
+      const lvl = Math.max(3, Math.min(7, Number(VALUE || 5)));
+      chrome.storage.local.set({ calmLevels: lvl }, closeTab);
+    } else {
+      closeTab();
+    }
+  });
+
+  cancelLink.addEventListener("click", closeTab);
+
+  muteBtn.addEventListener("click", () => {
+    muted = !muted;
+    muteBtn.textContent = muted ? "Muted" : "Sound On";
+  });
+
+  beginBtn.addEventListener("click", () => {
+    ensureAudio();
+    startBreathStage();
+  });
+
+  document.addEventListener("visibilitychange", updatePauseBanners);
+
+  // Describe requested action and read configured Calm Gate levels & desktop sync state
+  if (ACTION === "mode") {
+    introDesc.textContent = "Before switching to Shield Badge mode, take two calm breaths and complete the color-and-sound echo.";
+  } else if (ACTION === "levels") {
+    introDesc.textContent = "Before lowering Calm Gate levels, take two calm breaths and complete the current echo.";
+  } else if (ACTION === "preview") {
+    introDesc.textContent = "Preview mode: experience the breathing anchor and color-and-sound echo without changing protection.";
+  }
+
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local") return;
+    if (changes.desktopStatus) desktopStatus = changes.desktopStatus.newValue || null;
+    if (changes.bridgeConnected) bridgeConnected = Boolean(changes.bridgeConnected.newValue);
+    if (changes.bridgeToken) bridgeToken = String(changes.bridgeToken.newValue || "").trim();
+    if (changes.bridgePort) bridgePort = Number(changes.bridgePort.newValue || 48731) || 48731;
+    updateStrictBannerAndButtons();
+  });
+
+  chrome.storage.local.get(
+    ["calmLevels", "desktopStatus", "bridgeConnected", "bridgeToken", "bridgePort"],
+    (items) => {
+      totalLevels = Math.max(3, Math.min(7, Number(items.calmLevels || 5)));
+      desktopStatus = items.desktopStatus || null;
+      bridgeConnected = Boolean(items.bridgeConnected);
+      bridgeToken = String(items.bridgeToken || "").trim();
+      bridgePort = Number(items.bridgePort || 48731) || 48731;
+      levelTitle.textContent = "Level 1 of " + totalLevels;
+      updateStrictBannerAndButtons();
+    }
+  );
+})();
+"""
+
+
+def build_x_guard_focus_blocked_html() -> str:
+    """Return strict MV3 CSP-compliant Focus Lock interstitial HTML."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Return to Focus — Content Guard</title>
+  <link rel="stylesheet" href="focus_blocked.css">
+</head>
+<body>
+  <main class="shell">
+    <section class="card">
+      <div class="badge">🎯 Focus Lock Active</div>
+      <h1>Return to Focus</h1>
+      <p class="subtitle">
+        This tab is paused while your scheduled focus session is running.
+        When the session ends, you will return automatically.
+      </p>
+
+      <div class="countdown-box">
+        <div class="countdown-label">Time Remaining</div>
+        <div id="countdownVal" class="countdown-val">--:--</div>
+      </div>
+
+      <div class="allowed-box">
+        <div class="allowed-label">Allowed Working Places</div>
+        <div id="allowedVal" class="allowed-val">Your assigned focus window</div>
+      </div>
+
+      <div id="targetRow" class="target-row" hidden>
+        <span class="target-label">Paused page:</span>
+        <span id="targetVal" class="target-val"></span>
+      </div>
+
+      <div id="statusMsg" class="status-msg"></div>
+
+      <div class="actions">
+        <button id="backBtn" class="btn btn-secondary" type="button">Go Back</button>
+        <a id="returnLink" class="btn btn-primary" href="#" hidden>Return to Page</a>
+      </div>
+    </section>
+  </main>
+  <script src="focus_blocked.js"></script>
+</body>
+</html>
+"""
+
+
+def build_x_guard_focus_blocked_css() -> str:
+    """Return dark-slate calming stylesheet for the Focus Lock interstitial."""
+    return """* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  min-height: 100vh;
+  background: radial-gradient(circle at top, #122634 0%, #0e131b 65%);
+  color: #e5e9f0;
+  font-family: "Noto Sans", "Inter", system-ui, -apple-system, sans-serif;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.shell {
+  width: 100%;
+  max-width: 540px;
+}
+
+.card {
+  background: #141c28;
+  border: 1px solid #1e3a4c;
+  border-radius: 16px;
+  padding: 32px 26px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.38);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.badge {
+  align-self: center;
+  background: #0d2f3a;
+  color: #5eead4;
+  border: 1px solid #14b8a6;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+h1 {
+  font-size: 26px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.subtitle {
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.countdown-box {
+  background: #0e1622;
+  border: 1px solid #26384e;
+  border-radius: 12px;
+  padding: 16px;
+}
+
+.countdown-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #64748b;
+}
+
+.countdown-val {
+  font-size: 40px;
+  font-weight: 800;
+  color: #2dd4bf;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.allowed-box {
+  background: #101926;
+  border: 1px solid #243247;
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.allowed-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #94a3b8;
+  margin-bottom: 4px;
+}
+
+.allowed-val {
+  font-size: 14px;
+  font-weight: 700;
+  color: #e2e8f0;
+  line-height: 1.4;
+}
+
+.target-row {
+  font-size: 12px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.target-row[hidden] {
+  display: none;
+}
+
+.target-label {
+  font-weight: 700;
+  margin-right: 4px;
+}
+
+.status-msg {
+  font-size: 12.5px;
+  color: #99f6e4;
+  min-height: 18px;
+}
+
+.actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.btn {
+  display: inline-block;
+  border-radius: 9px;
+  padding: 10px 18px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  text-decoration: none;
+  border: 1px solid #334155;
+}
+
+.btn-secondary {
+  background: #1b2434;
+  color: #cbd5e1;
+}
+
+.btn-secondary:hover {
+  background: #243146;
+}
+
+.btn-primary {
+  background: #0d9488;
+  border-color: #2dd4bf;
+  color: #042f2e;
+}
+
+.btn-primary:hover {
+  filter: brightness(1.08);
+}
+
+.btn[hidden] {
+  display: none;
+}
+"""
+
+
+def build_x_guard_focus_blocked_js() -> str:
+    """Return strict MV3 CSP-compliant controller for Focus Lock interstitial."""
+    return """// Generated by Content Guard (Amman Schedule Layer 3)
+(function () {
+  "use strict";
+
+  const params = new URLSearchParams(window.location.search);
+  const rawTarget = params.get("target") || "";
+  const rawLabel = params.get("label") || "";
+
+  const countdownVal = document.getElementById("countdownVal");
+  const allowedVal = document.getElementById("allowedVal");
+  const targetRow = document.getElementById("targetRow");
+  const targetVal = document.getElementById("targetVal");
+  const statusMsg = document.getElementById("statusMsg");
+  const backBtn = document.getElementById("backBtn");
+  const returnLink = document.getElementById("returnLink");
+
+  function validateHttpUrl(candidate) {
+    if (!candidate) return null;
+    try {
+      const u = new URL(candidate);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        return u.href;
+      }
+    } catch (_err) {
+      return null;
+    }
+    return null;
+  }
+
+  const safeTarget = validateHttpUrl(rawTarget);
+  let remainingSec = null;
+  let redirectScheduled = false;
+
+  if (rawLabel.trim()) {
+    allowedVal.textContent = rawLabel.trim();
+  }
+  if (safeTarget) {
+    targetVal.textContent = safeTarget;
+    targetRow.hidden = false;
+    returnLink.href = safeTarget;
+  }
+
+  function formatCountdown(sec) {
+    if (sec === null || sec === undefined || Number.isNaN(Number(sec))) {
+      return "--:--";
+    }
+    const s = Math.max(0, Math.floor(Number(sec)));
+    const hrs = Math.floor(s / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    const mm = String(mins).padStart(2, "0");
+    const ss = String(rem).padStart(2, "0");
+    if (hrs > 0) {
+      return String(hrs).padStart(2, "0") + ":" + mm + ":" + ss;
+    }
+    return mm + ":" + ss;
+  }
+
+  function redirectBackIfAllowed() {
+    if (redirectScheduled) return;
+    redirectScheduled = true;
+    countdownVal.textContent = "00:00";
+    statusMsg.textContent = "Focus Lock ended — returning you to your page...";
+    if (safeTarget) {
+      returnLink.hidden = false;
+      setTimeout(() => {
+        window.location.replace(safeTarget);
+      }, 300);
+    } else {
+      statusMsg.textContent = "Focus Lock ended. You may safely close this tab.";
+    }
+  }
+
+  function applyDesktopStatus(ds) {
+    if (!ds || !ds.focus_lock) {
+      return;
+    }
+    const fl = ds.focus_lock;
+    if (!fl.active) {
+      redirectBackIfAllowed();
+      return;
+    }
+    if (typeof fl.remaining_sec === "number" || typeof fl.remaining_sec === "string") {
+      remainingSec = Math.max(0, Math.floor(Number(fl.remaining_sec || 0)));
+      countdownVal.textContent = formatCountdown(remainingSec);
+    }
+    if (!rawLabel.trim() && Array.isArray(fl.allowed_titles) && fl.allowed_titles.length > 0) {
+      allowedVal.textContent = fl.allowed_titles.filter(Boolean).join(", ");
+    }
+  }
+
+  function pollStorage() {
+    if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) {
+      return;
+    }
+    chrome.storage.local.get(
+      ["desktopStatus", "desktopConnected", "bridgeConnected", "bridgeToken", "bridgePort"],
+      (items) => {
+        applyDesktopStatus(items.desktopStatus || null);
+      }
+    );
+  }
+
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== "local") return;
+      if (changes.desktopStatus) {
+        applyDesktopStatus(changes.desktopStatus.newValue || null);
+      }
+    });
+  }
+
+  backBtn.addEventListener("click", () => {
+    if (window.history.length > 1) {
+      window.history.back();
+    } else {
+      window.close();
+    }
+  });
+
+  setInterval(() => {
+    if (remainingSec !== null && remainingSec > 0) {
+      remainingSec -= 1;
+      countdownVal.textContent = formatCountdown(remainingSec);
+    }
+  }, 1000);
+
+  setInterval(pollStorage, 3000);
+  pollStorage();
+})();
+"""
+
+
+def install_x_guard_extension(
+    mode: str = "hide_post",
+    target_dir: Path | None = None,
+    calm_levels: int = 5,
+    local_bridge_token: str | None = None,
+    bridge_port: int = 48731,
+) -> Path:
+    """Write the complete MV3 X/Twitter Guard extension (icons + popup + Calm Gate + Focus Lock)."""
+    if mode not in X_GUARD_MODES:
+        raise ValueError(f"Unsupported X guard mode {mode!r}. Expected one of {X_GUARD_MODES}.")
+    out_dir = Path(target_dir) if target_dir is not None else X_GUARD_EXT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    icons_dir = out_dir / "icons"
+    icons_dir.mkdir(parents=True, exist_ok=True)
+
+    text_files: dict[str, str] = {
+        "manifest.json": json.dumps(build_x_guard_manifest(), indent=2, ensure_ascii=False) + "\n",
+        "background.js": build_x_guard_background_js(default_mode=mode, calm_levels=calm_levels),
+        "content.js": build_x_guard_content_js(mode),
+        "popup.html": build_x_guard_popup_html(),
+        "popup.css": build_x_guard_popup_css(),
+        "popup.js": build_x_guard_popup_js(),
+        "calm_gate.html": build_x_guard_calm_gate_html(),
+        "calm_gate.css": build_x_guard_calm_gate_css(),
+        "calm_gate.js": build_x_guard_calm_gate_js(),
+        "focus_blocked.html": build_x_guard_focus_blocked_html(),
+        "focus_blocked.css": build_x_guard_focus_blocked_css(),
+        "focus_blocked.js": build_x_guard_focus_blocked_js(),
+    }
+    for rel, content in text_files.items():
+        (out_dir / rel).write_text(content, encoding="utf-8")
+
+    for icon_size in (16, 48, 128):
+        (icons_dir / f"icon{icon_size}.png").write_bytes(generate_shield_png(icon_size))
+
+    if isinstance(local_bridge_token, str) and local_bridge_token.strip():
+        local_cfg = {
+            "bridge_token": str(local_bridge_token.strip()),
+            "bridge_port": int(bridge_port),
+        }
+        (out_dir / "local_config.json").write_text(
+            json.dumps(local_cfg, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return out_dir
+
+
+_X_MODE_RE = re.compile(r'const\s+MODE\s*=\s*"([^"]+)"')
+
+
+def get_x_guard_status(target_dir: Path | None = None) -> dict:
+    """Inspect whether all required X/Twitter Guard extension files exist and active mode."""
+    out_dir = Path(target_dir) if target_dir is not None else X_GUARD_EXT_DIR
+    missing = [name for name in X_GUARD_REQUIRED_FILES if not (out_dir / name).is_file()]
+    if missing:
+        return {"installed": False, "mode": None, "path": str(out_dir), "missing": missing}
+
+    mode: str | None = None
+    try:
+        js_text = (out_dir / "content.js").read_text(encoding="utf-8", errors="ignore")
+        m = _X_MODE_RE.search(js_text)
+        if m:
+            mode = m.group(1)
+    except OSError:
+        return {"installed": False, "mode": None, "path": str(out_dir), "missing": ["content.js"]}
+    return {"installed": True, "mode": mode, "path": str(out_dir), "missing": []}
+
+
 def run_privileged_helper(args: list[str]) -> tuple[bool, str]:
     """Run amman-guard-helper.py via pkexec. Handles cancellation/errors gracefully."""
     pkexec_bin = shutil.which("pkexec") or "/usr/bin/pkexec"
@@ -866,8 +3948,10 @@ class KWinContentGuard(QObject):
     def _build_js(self, keywords: list[str], action: str) -> str:
         safe_action = "minimize" if action == "minimize" else "close"
         clean_kw = list(dict.fromkeys(k.strip().lower() for k in keywords if k and k.strip()))
+        self_pid = os.getpid()
         return f"""
         (function () {{
+            var SELF_PID = {self_pid};
             var KEYWORDS = {json.dumps(clean_kw)};
             var BROWSERS = {json.dumps(list(BROWSER_CLASS_KEYWORDS))};
             var EXCLUDED = {json.dumps(list(EXCLUDED_WINDOW_TITLES))};
@@ -891,7 +3975,9 @@ class KWinContentGuard(QObject):
                 return false;
             }}
 
-            function isExcluded(cap) {{
+            function isExcluded(cap, cls, w) {{
+                if (w && typeof w.pid === "number" && w.pid === SELF_PID) return true;
+                if (cls && cls.indexOf("amman-schedule") !== -1) return true;
                 for (var i = 0; i < EXCLUDED.length; i++) {{
                     if (cap.indexOf(EXCLUDED[i]) !== -1) return true;
                 }}
@@ -908,8 +3994,8 @@ class KWinContentGuard(QObject):
             function checkWindow(w) {{
                 if (!w || w.specialWindow || w.skipTaskbar) return;
                 var rawCap = String(w.caption || "");
-                if (!rawCap || isExcluded(rawCap)) return;
                 var cls = String(w.resourceClass || "").toLowerCase();
+                if (!rawCap || isExcluded(rawCap, cls, w)) return;
                 if (!isBrowser(cls)) return;
 
                 var kw = matchKeyword(rawCap.toLowerCase());
@@ -1191,12 +4277,21 @@ class StrictDisableDialog(QDialog):
 class ContentGuardTab(QWidget):
     """Settings and live dashboard tab for the 2-layer Content Blocker."""
 
-    def __init__(self, data: dict, on_save, tray=None, notify_fn=None, parent=None):
+    def __init__(
+        self,
+        data: dict,
+        on_save,
+        tray=None,
+        notify_fn=None,
+        bridge_server=None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.data = data
         self.on_save = on_save
         self.tray = tray
         self.notify_fn = notify_fn
+        self.bridge_server = bridge_server
         ensure_guard_config(self.data)
         self._cfg = self.data["content_guard"]
 
@@ -1252,7 +4347,38 @@ class ContentGuardTab(QWidget):
         action = self._cfg.get("kwin_action", "close")
         return self.kwin_guard.start(self._combined_keywords(), action=action)
 
+    def refresh_urges_badge(self) -> None:
+        cfg_count = max(0, int(self._cfg.get("urges_defeated", 0) or 0))
+        legacy_guard = self.data.get("guard")
+        if isinstance(legacy_guard, dict):
+            try:
+                legacy_count = max(0, int(legacy_guard.get("urges_defeated", 0) or 0))
+            except (TypeError, ValueError):
+                legacy_count = 0
+            if legacy_count > cfg_count:
+                cfg_count = legacy_count
+                self._cfg["urges_defeated"] = cfg_count
+        if hasattr(self, "lbl_urges_badge"):
+            self.lbl_urges_badge.setText(f"🛡️ Urges Overcome: {cfg_count}")
+
+    def _refresh_urges_badge(self) -> None:
+        self.refresh_urges_badge()
+
     def _confirm_disable(self, action_label: str) -> bool:
+        if self._cfg.get("calm_gate_enabled", True):
+            levels = max(3, min(7, int(self._cfg.get("calm_gate_levels", 5))))
+            gate = CalmGateDialog(levels=levels, action_label=action_label, parent=self)
+            res = gate.exec()
+            if res == RESULT_KEPT_GUARD:
+                self._cfg["urges_defeated"] = int(self._cfg.get("urges_defeated", 0)) + 1
+                # Mirror into data["guard"]["urges_defeated"] if legacy section exists
+                self.data.setdefault("guard", {})["urges_defeated"] = self._cfg["urges_defeated"]
+                self.on_save()
+                self._refresh_urges_badge()
+                return False
+            if res != RESULT_UNLOCK:
+                return False
+
         locked, _ = is_strict_locked(self._cfg)
         mode = self._cfg.get("strict_mode", "none")
         if not locked and mode == "none":
@@ -1295,12 +4421,19 @@ class ContentGuardTab(QWidget):
 
         # 1. Live Status Strip
         hdr_row = QHBoxLayout()
-        hdr = QLabel("Content Guard — 2-Layer System Protection")
+        hdr = QLabel("Content Guard — 3-Layer System Protection")
         hdr.setStyleSheet("font-size: 16px; font-weight: 800; color: #f8fafc;")
+        self.lbl_urges_badge = QLabel("")
+        self.lbl_urges_badge.setStyleSheet(
+            "background-color: #063b2d; color: #a7f3d0; border: 1px solid #10b981; "
+            "border-radius: 11px; padding: 3px 10px; font-size: 12px; font-weight: 700;"
+        )
+        self._refresh_urges_badge()
         self.btn_refresh = QPushButton("↻ Refresh")
         self.btn_refresh.clicked.connect(self.refresh_status)
         hdr_row.addWidget(hdr)
         hdr_row.addStretch()
+        hdr_row.addWidget(self.lbl_urges_badge)
         hdr_row.addWidget(self.btn_refresh)
         lay.addLayout(hdr_row)
 
@@ -1309,9 +4442,11 @@ class ContentGuardTab(QWidget):
         c1, self.lbl_dns_val, self.lbl_dns_sub = self._make_status_card("LAYER 1 • SYSTEM DNS")
         c2, self.lbl_hosts_val, self.lbl_hosts_sub = self._make_status_card("LAYER 1 • /etc/hosts BLOCKLIST")
         c3, self.lbl_kwin_val, self.lbl_kwin_sub = self._make_status_card("LAYER 2 • KWIN ACTIVE GUARD")
+        c4, self.lbl_xguard_val, self.lbl_xguard_sub = self._make_status_card("LAYER 3 • X / TWITTER GUARD")
         strip.addWidget(c1, 1)
         strip.addWidget(c2, 1)
         strip.addWidget(c3, 1)
+        strip.addWidget(c4, 1)
         lay.addLayout(strip)
 
         # 2. DoH Bypass Warning Banner
@@ -1450,6 +4585,97 @@ class ContentGuardTab(QWidget):
         l2.addWidget(self.lst_log)
         lay.addWidget(l2_card)
 
+        # 4b. Layer 3 Controls — X (Twitter) Sensitive Media Guard Extension
+        l3_card = QFrame()
+        l3_card.setObjectName("card")
+        l3 = QVBoxLayout(l3_card)
+        l3.setContentsMargins(14, 12, 14, 12)
+        l3.setSpacing(8)
+        l3_title = QLabel("Layer 3 — X (Twitter) Sensitive Media Guard (Browser Extension)")
+        l3_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 14px;")
+        l3.addWidget(l3_title)
+
+        x_mode_row = QHBoxLayout()
+        x_mode_row.addWidget(QLabel("Blocking Mode:"))
+        self.cmb_x_mode = QComboBox()
+        self.cmb_x_mode.addItem("Hide Entire Post", "hide_post")
+        self.cmb_x_mode.addItem("Replace Media with Non-Clickable Shield", "replace_badge")
+        xm_idx = self.cmb_x_mode.findData(self._cfg.get("x_guard_mode", "hide_post"))
+        if xm_idx >= 0:
+            self.cmb_x_mode.setCurrentIndex(xm_idx)
+        self.cmb_x_mode.currentIndexChanged.connect(self._on_x_mode_changed)
+        x_mode_row.addWidget(self.cmb_x_mode, 1)
+        l3.addLayout(x_mode_row)
+
+        x_btns = QHBoxLayout()
+        self.btn_gen_x_ext = QPushButton("📦 Generate / Update Extension")
+        self.btn_gen_x_ext.setObjectName("primary")
+        self.btn_gen_x_ext.clicked.connect(self._generate_x_extension)
+        self.btn_open_x_ext = QPushButton("📂 Open Extension Folder")
+        self.btn_open_x_ext.clicked.connect(self._open_x_extension_folder)
+        x_btns.addWidget(self.btn_gen_x_ext)
+        x_btns.addWidget(self.btn_open_x_ext)
+        x_btns.addStretch()
+        l3.addLayout(x_btns)
+
+        self.lbl_x_ext_status = QLabel("")
+        self.lbl_x_ext_status.setWordWrap(True)
+        self.lbl_x_ext_status.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        l3.addWidget(self.lbl_x_ext_status)
+
+        x_hint = QLabel(
+            "Includes toolbar popup + built-in Web Audio Calm Gate cool-down. "
+            "Load unpacked: chrome://extensions or edge://extensions (Developer Mode → Load unpacked), "
+            "or about:debugging in Firefox."
+        )
+        x_hint.setWordWrap(True)
+        x_hint.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
+        l3.addWidget(x_hint)
+
+        x_rem = QLabel(
+            "Reminder: keep X's \"Display media that may contain sensitive content\" turned OFF so X flags adult media."
+        )
+        x_rem.setWordWrap(True)
+        x_rem.setStyleSheet("color: #fbbf24; font-size: 11.5px; font-weight: 600;")
+        l3.addWidget(x_rem)
+
+        # Compact Desktop Bridge & Store Packaging section
+        bridge_sep = QFrame()
+        bridge_sep.setFrameShape(QFrame.Shape.HLine)
+        bridge_sep.setStyleSheet("color: #253042; background-color: #253042; max-height: 1px;")
+        l3.addWidget(bridge_sep)
+
+        bridge_hdr = QLabel("Desktop Bridge & Store Packaging")
+        bridge_hdr.setStyleSheet("font-weight: 700; color: #94a3b8; font-size: 12px;")
+        l3.addWidget(bridge_hdr)
+
+        bridge_info_row = QHBoxLayout()
+        bridge_info_row.setSpacing(10)
+        self.lbl_bridge_status = QLabel("Offline")
+        self.lbl_bridge_status.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 700;")
+        self.lbl_bridge_token = QLabel("Token: Not set")
+        self.lbl_bridge_token.setStyleSheet("color: #cbd5e1; font-size: 12px; font-family: monospace;")
+        bridge_info_row.addWidget(self.lbl_bridge_status)
+        bridge_info_row.addWidget(QLabel("•"))
+        bridge_info_row.addWidget(self.lbl_bridge_token)
+        bridge_info_row.addStretch()
+        l3.addLayout(bridge_info_row)
+
+        bridge_btns = QHBoxLayout()
+        self.btn_copy_token = QPushButton("Copy Token")
+        self.btn_copy_token.clicked.connect(self._copy_bridge_token)
+        self.btn_rotate_token = QPushButton("Rotate")
+        self.btn_rotate_token.clicked.connect(self._rotate_bridge_token)
+        self.btn_package_zips = QPushButton("📦 Package Store Zips")
+        self.btn_package_zips.setObjectName("accent")
+        self.btn_package_zips.clicked.connect(self._package_store_zips)
+        bridge_btns.addWidget(self.btn_copy_token)
+        bridge_btns.addWidget(self.btn_rotate_token)
+        bridge_btns.addWidget(self.btn_package_zips)
+        bridge_btns.addStretch()
+        l3.addLayout(bridge_btns)
+        lay.addWidget(l3_card)
+
         # 5. Custom Blocked Domains
         dom_card = QFrame()
         dom_card.setObjectName("card")
@@ -1528,6 +4754,27 @@ class ContentGuardTab(QWidget):
         self.chk_doh_warn.setChecked(self._cfg.get("doh_warn_enabled", True))
         self.chk_doh_warn.toggled.connect(self._on_doh_warn_toggled)
         sl.addWidget(self.chk_doh_warn)
+
+        # Calm Gate controls
+        calm_row = QHBoxLayout()
+        self.chk_calm_gate = QCheckBox("Enable Calm Gate unlock challenge (Breath + Color-Tone Echo)")
+        self.chk_calm_gate.setChecked(bool(self._cfg.get("calm_gate_enabled", True)))
+        self.chk_calm_gate.toggled.connect(self._on_calm_gate_toggled)
+        calm_row.addWidget(self.chk_calm_gate, 1)
+
+        calm_row.addWidget(QLabel("Levels:"))
+        self.sp_calm_levels = QSpinBox()
+        self.sp_calm_levels.setRange(3, 7)
+        self.sp_calm_levels.setValue(int(self._cfg.get("calm_gate_levels", 5)))
+        self.sp_calm_levels.valueChanged.connect(self._on_calm_levels_changed)
+        calm_row.addWidget(self.sp_calm_levels)
+
+        self.btn_test_calm_gate = QPushButton("🧘 Test Calm Gate")
+        self.btn_test_calm_gate.setObjectName("accent")
+        self.btn_test_calm_gate.clicked.connect(self._test_calm_gate)
+        calm_row.addWidget(self.btn_test_calm_gate)
+        sl.addLayout(calm_row)
+
         lay.addWidget(strict_card)
 
         lay.addStretch()
@@ -1590,6 +4837,22 @@ class ContentGuardTab(QWidget):
             self.lbl_kwin_val.setStyleSheet("color: #94a3b8; font-size: 14px; font-weight: 800;")
             self.lbl_kwin_sub.setText("Turned off in settings")
 
+        # Layer 3 X/Twitter Guard status card
+        x_status = get_x_guard_status()
+        if x_status["installed"]:
+            m_label = "Hide Post" if x_status["mode"] == "hide_post" else "Shield Badge"
+            self.lbl_xguard_val.setText("READY")
+            self.lbl_xguard_val.setStyleSheet("color: #10b981; font-size: 14px; font-weight: 800;")
+            self.lbl_xguard_sub.setText(f"MV3 ext • {m_label}")
+            self.lbl_x_ext_status.setText(f"Extension ready ({m_label}): {x_status['path']}")
+            self.lbl_x_ext_status.setStyleSheet("color: #10b981; font-size: 12px;")
+        else:
+            self.lbl_xguard_val.setText("NOT BUILT")
+            self.lbl_xguard_val.setStyleSheet("color: #94a3b8; font-size: 14px; font-weight: 800;")
+            self.lbl_xguard_sub.setText("Click Generate below")
+            self.lbl_x_ext_status.setText(f"Target folder: {x_status['path']}")
+            self.lbl_x_ext_status.setStyleSheet("color: #94a3b8; font-size: 12px;")
+
         # DoH warning banner
         if self._cfg.get("doh_warn_enabled", True):
             warns = check_browser_doh_warnings()
@@ -1601,6 +4864,8 @@ class ContentGuardTab(QWidget):
         else:
             self.doh_banner.setVisible(False)
 
+        self._refresh_bridge_ui()
+        self.refresh_urges_badge()
         self._tick_lock_label()
 
     def _tick_lock_label(self):
@@ -2010,6 +5275,141 @@ class ContentGuardTab(QWidget):
         )
         self.lbl_domain_msg.setStyleSheet("color: #cbd5e1; font-size: 12px;")
 
+    # -- Layer 3 Handlers (X / Twitter Extension) --
+
+    def _on_x_mode_changed(self):
+        mode = str(self.cmb_x_mode.currentData() or "hide_post")
+        if mode not in X_GUARD_MODES:
+            mode = "hide_post"
+        self._cfg["x_guard_mode"] = mode
+        self.on_save()
+        if get_x_guard_status()["installed"]:
+            self.lbl_x_ext_status.setText(
+                "Mode saved — click 'Generate / Update Extension' and reload the extension in your browser."
+            )
+            self.lbl_x_ext_status.setStyleSheet("color: #38bdf8; font-size: 12px;")
+
+    def _get_bridge_settings(self) -> tuple[str, int]:
+        settings = self.data.get("settings")
+        if not isinstance(settings, dict):
+            return ("", 48731)
+        raw_tok = settings.get("bridge_token")
+        tok = str(raw_tok).strip() if isinstance(raw_tok, str) else ""
+        try:
+            port = int(settings.get("bridge_port", 48731) or 48731)
+        except (TypeError, ValueError):
+            port = 48731
+        return (tok, port)
+
+    def _mask_token(self, token: str) -> str:
+        if not token:
+            return "Not set"
+        tail = token[-4:] if len(token) >= 4 else token
+        return f"••••...{tail}"
+
+    def _refresh_bridge_ui(self) -> None:
+        tok, port = self._get_bridge_settings()
+        if hasattr(self, "lbl_bridge_status"):
+            if self.bridge_server is not None and bool(getattr(self.bridge_server, "is_running", False)):
+                bound = int(getattr(self.bridge_server, "bound_port", port) or port)
+                self.lbl_bridge_status.setText(f"127.0.0.1:{bound} • Running")
+                self.lbl_bridge_status.setStyleSheet("color: #10b981; font-size: 12px; font-weight: 700;")
+            else:
+                self.lbl_bridge_status.setText("Offline")
+                self.lbl_bridge_status.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 700;")
+        if hasattr(self, "lbl_bridge_token"):
+            self.lbl_bridge_token.setText(f"Token: {self._mask_token(tok)}")
+        if hasattr(self, "btn_copy_token"):
+            self.btn_copy_token.setEnabled(bool(tok))
+
+    def _copy_bridge_token(self) -> None:
+        tok, _port = self._get_bridge_settings()
+        if not tok:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(tok)
+        self.lbl_x_ext_status.setText("Bridge pairing token copied to clipboard.")
+        self.lbl_x_ext_status.setStyleSheet("color: #10b981; font-size: 12px;")
+
+    def _rotate_bridge_token(self) -> None:
+        new_tok = secrets.token_hex(16)
+        self.data.setdefault("settings", {})["bridge_token"] = new_tok
+        self.on_save()
+        if self.bridge_server is not None and hasattr(self.bridge_server, "set_token"):
+            self.bridge_server.set_token(new_tok)
+        self._refresh_bridge_ui()
+        self.lbl_x_ext_status.setText(
+            "Bridge token rotated — regenerate extension or re-pair in popup."
+        )
+        self.lbl_x_ext_status.setStyleSheet("color: #38bdf8; font-size: 12px;")
+
+    def _package_store_zips(self) -> None:
+        tok, _port = self._get_bridge_settings()
+        mode = str(self._cfg.get("x_guard_mode", "hide_post"))
+        try:
+            from package_extension import package_all_stores
+
+            result = package_all_stores(
+                forbidden_tokens=[tok] if tok else None,
+                mode=mode,
+            )
+        except Exception as exc:
+            self.lbl_x_ext_status.setText(f"Packaging failed: {exc}")
+            self.lbl_x_ext_status.setStyleSheet("color: #f87171; font-size: 12px;")
+            QMessageBox.warning(self, "Layer 3 — Store Packaging Failed", str(exc))
+            return
+
+        dist_dir = Path(result["dist_dir"])
+        chrom_name = Path(result["chromium"]).name
+        ff_name = Path(result["firefox"]).name
+        version = result.get("version", "")
+        self.lbl_x_ext_status.setText(
+            f"Built v{version} store archives: {chrom_name}, {ff_name} in {dist_dir}"
+        )
+        self.lbl_x_ext_status.setStyleSheet("color: #10b981; font-size: 12px;")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(dist_dir)))
+
+    def _generate_x_extension(self):
+        mode = str(self.cmb_x_mode.currentData() or "hide_post")
+        self._cfg["x_guard_mode"] = mode
+        self.on_save()
+        tok, port = self._get_bridge_settings()
+        try:
+            out_dir = install_x_guard_extension(
+                mode=mode,
+                calm_levels=int(self._cfg.get("calm_gate_levels", 5)),
+                local_bridge_token=tok or None,
+                bridge_port=port,
+            )
+        except Exception as exc:
+            self.lbl_x_ext_status.setText(f"Failed to generate extension: {exc}")
+            self.lbl_x_ext_status.setStyleSheet("color: #f87171; font-size: 12px;")
+            QMessageBox.warning(self, "Layer 3 — Generation Failed", str(exc))
+            return
+        self.refresh_status()
+        m_label = "Hide Entire Post" if mode == "hide_post" else "Non-Clickable Shield"
+        self.lbl_x_ext_status.setText(
+            f"Generated Manifest V3 extension ({m_label}) at {out_dir}. Reload it in your browser if already installed."
+        )
+        self.lbl_x_ext_status.setStyleSheet("color: #10b981; font-size: 12px;")
+
+    def _open_x_extension_folder(self):
+        if not X_GUARD_EXT_DIR.exists():
+            tok, port = self._get_bridge_settings()
+            try:
+                install_x_guard_extension(
+                    mode=str(self._cfg.get("x_guard_mode", "hide_post")),
+                    calm_levels=int(self._cfg.get("calm_gate_levels", 5)),
+                    local_bridge_token=tok or None,
+                    bridge_port=port,
+                )
+                self.refresh_status()
+            except Exception as exc:
+                QMessageBox.warning(self, "Layer 3 — Open Folder Failed", str(exc))
+                return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(X_GUARD_EXT_DIR)))
+
     # -- Strict Mode Handlers --
 
     def _on_strict_mode_changed(self):
@@ -2045,6 +5445,35 @@ class ContentGuardTab(QWidget):
         self._cfg["doh_warn_enabled"] = checked
         self.on_save()
         self.refresh_status()
+
+    def _on_calm_gate_toggled(self, checked: bool):
+        if not checked and self._cfg.get("calm_gate_enabled", True):
+            if not self._confirm_disable("disable the Calm Gate unlock challenge"):
+                self.chk_calm_gate.blockSignals(True)
+                self.chk_calm_gate.setChecked(True)
+                self.chk_calm_gate.blockSignals(False)
+                return
+        self._cfg["calm_gate_enabled"] = checked
+        self.on_save()
+
+    def _on_calm_levels_changed(self, value: int):
+        self._cfg["calm_gate_levels"] = max(3, min(7, int(value)))
+        self.on_save()
+
+    def _test_calm_gate(self):
+        levels = max(3, min(7, int(self._cfg.get("calm_gate_levels", 5))))
+        dlg = CalmGateDialog(
+            levels=levels,
+            action_label="preview the cool-down",
+            preview_mode=True,
+            parent=self,
+        )
+        res = dlg.exec()
+        if res == RESULT_KEPT_GUARD:
+            self._cfg["urges_defeated"] = int(self._cfg.get("urges_defeated", 0)) + 1
+            self.data.setdefault("guard", {})["urges_defeated"] = self._cfg["urges_defeated"]
+            self.on_save()
+            self._refresh_urges_badge()
 
     # -- Lifecycle --
 
