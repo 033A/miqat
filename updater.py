@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Safe GitHub Releases auto-updater for Amman Prayer-Anchored Schedule.
+"""Safe GitHub Releases auto-updater for Miqat.
 
 Uses only the Python standard library and PyQt6.
   - Async release check via GitHub REST API (UpdateChecker QThread)
   - Safe tarball extraction (blocks path traversal, symlinks, special files)
   - Pre-install py_compile verification of every extracted module
-  - Backup of installed modules to ~/.local/share/amman-schedule/backups/
+  - Backup of installed modules to ~/.local/share/miqat/backups/
   - Atomic replacement via os.replace preserving executable permissions
   - Rollback helper restoring the most recent backup
 """
@@ -36,20 +36,20 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.1.0"
-DEFAULT_GITHUB_REPO = "033A/amman-schedule"
+APP_VERSION = "2.0.0"
+DEFAULT_GITHUB_REPO = "033A/miqat"
 
-APP_DIR = Path.home() / ".local" / "share" / "amman-schedule"
+APP_DIR = Path.home() / ".local" / "share" / "miqat"
 BACKUPS_DIR = APP_DIR / "backups"
 BIN_DIR = Path.home() / ".local" / "bin"
 
 MANAGED_MODULES: tuple[str, ...] = (
-    "amman-schedule.py",
+    "miqat.py",
     "focus_lock.py",
     "scheduler_engine.py",
     "timeline_ui.py",
     "content_blocker.py",
-    "amman-guard-helper.py",
+    "miqat-guard-helper.py",
     "updater.py",
     "location_prayer.py",
     "i18n.py",
@@ -58,8 +58,8 @@ MANAGED_MODULES: tuple[str, ...] = (
     "package_extension.py",
 )
 EXECUTABLE_MODULES: frozenset[str] = frozenset({
-    "amman-schedule.py",
-    "amman-guard-helper.py",
+    "miqat.py",
+    "miqat-guard-helper.py",
     "package_extension.py",
 })
 AUTO_CHECK_INTERVAL_HOURS = 6
@@ -224,9 +224,9 @@ def locate_modules(
             continue
         if candidate.name in wanted and candidate.name not in found:
             found[candidate.name] = candidate
-    if not found or "amman-schedule.py" not in found:
+    if not found or "miqat.py" not in found:
         raise RuntimeError(
-            "Release archive does not contain required module 'amman-schedule.py'."
+            "Release archive does not contain required module 'miqat.py'."
         )
     return found
 
@@ -242,7 +242,7 @@ def compile_verify_modules(modules: dict[str, Path], tmp_pyc_dir: Path) -> None:
 def _atomic_write_bytes(dest: Path, data: bytes, mode: int) -> None:
     """Write bytes atomically into dest.parent with os.replace and explicit mode."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".amman_upd_", dir=str(dest.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=".miqat_upd_", dir=str(dest.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -268,13 +268,13 @@ def install_from_tarball(
 ) -> tuple[list[str], Path]:
     """Verify, back up, and atomically install managed modules from a tarball.
 
-    Never modifies ~/.local/share/amman-schedule/data.json.
+    Never modifies ~/.local/share/miqat/data.json.
     """
     def report(msg: str) -> None:
         if progress_cb is not None:
             progress_cb(msg)
 
-    with tempfile.TemporaryDirectory(prefix="amman_update_") as work_tmp:
+    with tempfile.TemporaryDirectory(prefix="miqat_update_") as work_tmp:
         work_dir = Path(work_tmp)
         extract_dir = work_dir / "extracted"
         pyc_dir = work_dir / "pyc"
@@ -369,7 +369,7 @@ def rollback_last_update(
 ) -> tuple[str, list[str]]:
     """Restore the most recent backup into bin_dir atomically.
 
-    Never modifies ~/.local/share/amman-schedule/data.json.
+    Never modifies ~/.local/share/miqat/data.json.
     """
     backups = list_backups(backups_dir)
     if not backups:
@@ -384,7 +384,7 @@ def rollback_last_update(
     if not to_restore:
         raise RuntimeError(f"Backup '{chosen.name}' contains no managed modules.")
 
-    with tempfile.TemporaryDirectory(prefix="amman_rollback_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="miqat_rollback_") as tmp:
         compile_verify_modules(to_restore, Path(tmp))
 
     restored: list[str] = []
@@ -428,7 +428,7 @@ class UpdateChecker(QThread):
                 url,
                 headers={
                     "Accept": "application/vnd.github+json",
-                    "User-Agent": f"AmmanSchedule/{self.current_version}",
+                    "User-Agent": f"Miqat/{self.current_version}",
                 },
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -480,7 +480,7 @@ class UpdateInstaller(QThread):
         tmp_tar: Path | None = None
         try:
             self.progress.emit(f"Downloading v{self.release.version}...")
-            fd, tmp_name = tempfile.mkstemp(prefix="amman_rel_", suffix=".tar.gz")
+            fd, tmp_name = tempfile.mkstemp(prefix="miqat_rel_", suffix=".tar.gz")
             os.close(fd)
             tmp_tar = Path(tmp_name)
 
@@ -488,7 +488,7 @@ class UpdateInstaller(QThread):
                 self.release.download_url,
                 headers={
                     "Accept": "application/octet-stream, application/vnd.github+json",
-                    "User-Agent": f"AmmanSchedule/{self.current_version}",
+                    "User-Agent": f"Miqat/{self.current_version}",
                 },
             )
             with urllib.request.urlopen(req, timeout=30) as resp, open(tmp_tar, "wb") as out_fh:

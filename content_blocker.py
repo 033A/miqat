@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""2-layer System-Level Adult / X Content Blocker for Amman Schedule (KDE Plasma 6 / Wayland).
+"""2-layer System-Level Adult / X Content Blocker for Miqat (KDE Plasma 6 / Wayland).
 
 Layer 1 (System / Network):
   - Filtered DNS via NetworkManager (Cloudflare Family / CleanBrowsing Adult)
@@ -52,13 +52,15 @@ from PyQt6.QtWidgets import (
 )
 from calm_gate import CalmGateDialog, RESULT_KEPT_GUARD, RESULT_UNLOCK
 
-APP_DIR = Path.home() / ".local" / "share" / "amman-schedule"
-HELPER_PATH = Path(__file__).resolve().parent / "amman-guard-helper.py"
-X_GUARD_EXT_DIR = APP_DIR / "x-guard-extension"
+APP_DIR = Path.home() / ".local" / "share" / "miqat"
+HELPER_PATH = Path(__file__).resolve().parent / "miqat-guard-helper.py"
+X_GUARD_EXT_DIR = APP_DIR / "miqat-guard-extension"
 X_GUARD_MODES: tuple[str, ...] = ("hide_post", "replace_badge")
 
-HOSTS_START_MARKER = "# AMMAN-SCHEDULE-BLOCK-START"
-HOSTS_END_MARKER = "# AMMAN-SCHEDULE-BLOCK-END"
+HOSTS_START_MARKER = "# MIQAT-BLOCK-START"
+HOSTS_END_MARKER = "# MIQAT-BLOCK-END"
+LEGACY_HOSTS_START_MARKER = "# AMMAN-SCHEDULE-BLOCK-START"
+LEGACY_HOSTS_END_MARKER = "# AMMAN-SCHEDULE-BLOCK-END"
 
 ACCOUNTABILITY_PHRASE = "I am choosing to disable my protection"
 
@@ -83,6 +85,8 @@ BROWSER_CLASS_KEYWORDS: tuple[str, ...] = (
 )
 
 EXCLUDED_WINDOW_TITLES: tuple[str, ...] = (
+    "Miqat",
+    "Miqat Focus HUD",
     "Amman Prayer-Anchored Schedule",
     "Amman Focus HUD",
     "Content Guard",
@@ -398,19 +402,35 @@ def render_hosts_block(domains: list[str]) -> str:
     return "\n".join(lines)
 
 
-def _find_marker_span(lines: list[str]) -> tuple[int, int] | None:
+def _find_marker_span(
+    lines: list[str],
+    start_marker: str = HOSTS_START_MARKER,
+    end_marker: str = HOSTS_END_MARKER,
+) -> tuple[int, int] | None:
     start_idx: int | None = None
     for idx, line in enumerate(lines):
         stripped = line.rstrip("\r\n")
-        if stripped == HOSTS_START_MARKER and start_idx is None:
+        if stripped == start_marker and start_idx is None:
             start_idx = idx
-        elif stripped == HOSTS_END_MARKER and start_idx is not None:
+        elif stripped == end_marker and start_idx is not None:
             return (start_idx, idx)
     return None
 
 
+def _find_any_marker_span(lines: list[str]) -> tuple[int, int] | None:
+    best: tuple[int, int] | None = None
+    for start_m, end_m in (
+        (HOSTS_START_MARKER, HOSTS_END_MARKER),
+        (LEGACY_HOSTS_START_MARKER, LEGACY_HOSTS_END_MARKER),
+    ):
+        span = _find_marker_span(lines, start_m, end_m)
+        if span is not None and (best is None or span[0] < best[0]):
+            best = span
+    return best
+
+
 def apply_hosts_block(existing_text: str, domains: list[str]) -> str:
-    """Idempotently replace marked block or append at end; preserve all other lines verbatim."""
+    """Idempotently replace marked block or append at end; strip any legacy block(s) first."""
     newline = "\r\n" if "\r\n" in existing_text else "\n"
     raw_block = render_hosts_block(domains)
     block_lines = [ln + newline for ln in raw_block.split("\n")]
@@ -419,7 +439,20 @@ def apply_hosts_block(existing_text: str, domains: list[str]) -> str:
         return "".join(block_lines)
 
     lines = existing_text.splitlines(keepends=True)
-    span = _find_marker_span(lines)
+    while True:
+        legacy_span = _find_marker_span(lines, LEGACY_HOSTS_START_MARKER, LEGACY_HOSTS_END_MARKER)
+        if legacy_span is None:
+            break
+        l_start, l_end = legacy_span
+        cut_start = l_start
+        if cut_start > 0 and lines[cut_start - 1] in ("\n", "\r\n"):
+            cut_start -= 1
+        lines = lines[:cut_start] + lines[l_end + 1 :]
+
+    if not lines:
+        return "".join(block_lines)
+
+    span = _find_marker_span(lines, HOSTS_START_MARKER, HOSTS_END_MARKER)
     if span is not None:
         start_idx, end_idx = span
         if not lines[end_idx].endswith(("\n", "\r\n")):
@@ -434,25 +467,32 @@ def apply_hosts_block(existing_text: str, domains: list[str]) -> str:
 
 
 def remove_hosts_block(existing_text: str) -> str:
-    """Strip only the marked block and the single blank separator line inserted before it."""
+    """Strip all Miqat and legacy Amman Schedule blocks and their single preceding blank line."""
     if not existing_text:
         return existing_text
     lines = existing_text.splitlines(keepends=True)
-    span = _find_marker_span(lines)
-    if span is None:
+    removed = False
+    while True:
+        span = _find_any_marker_span(lines)
+        if span is None:
+            break
+        removed = True
+        start_idx, end_idx = span
+        cut_start = start_idx
+        if cut_start > 0 and lines[cut_start - 1] in ("\n", "\r\n"):
+            cut_start -= 1
+        lines = lines[:cut_start] + lines[end_idx + 1 :]
+    if not removed:
         return existing_text
-
-    start_idx, end_idx = span
-    cut_start = start_idx
-    if cut_start > 0 and lines[cut_start - 1] in ("\n", "\r\n"):
-        cut_start -= 1
-    return "".join(lines[:cut_start] + lines[end_idx + 1 :])
+    return "".join(lines)
 
 
 def parse_hosts_block_status(hosts_text: str) -> tuple[bool, list[str]]:
     """Return (has_block, unique_sorted_apex_domains) from hosts file text."""
     lines = hosts_text.splitlines()
-    span = _find_marker_span(lines)
+    span = _find_marker_span(lines, HOSTS_START_MARKER, HOSTS_END_MARKER)
+    if span is None:
+        span = _find_marker_span(lines, LEGACY_HOSTS_START_MARKER, LEGACY_HOSTS_END_MARKER)
     if span is None:
         return (False, [])
 
@@ -671,7 +711,7 @@ def get_dns_status() -> dict:
 
 
 def get_hosts_status(hosts_path: Path = Path("/etc/hosts")) -> dict:
-    """Read hosts_path and return status dict for the Amman Schedule block."""
+    """Read hosts_path and return status dict for the Miqat Content Guard block."""
     try:
         text = hosts_path.read_text(encoding="utf-8")
     except OSError:
@@ -957,13 +997,13 @@ def build_x_guard_manifest() -> dict:
     }
     return {
         "manifest_version": 3,
-        "name": "Content Guard — X Sensitive Media Blocker",
-        "version": "1.2.0",
+        "name": "Miqat Guard — X Sensitive Media Blocker & Calm Gate",
+        "version": "2.0.0",
         "description": (
             "Blocks sensitive/adult media warnings and 'Show' buttons on X (Twitter), "
             "adds a toolbar popup and Web Audio Calm Gate cool-down challenge before "
             "pausing or weakening protection, and optionally syncs Focus Lock and "
-            "Strict Cooldown with the Prayer-Anchored Schedule desktop app."
+            "Strict Cooldown with the Miqat desktop app."
         ),
         "icons": dict(icons),
         "permissions": ["storage", "alarms"],
@@ -971,7 +1011,7 @@ def build_x_guard_manifest() -> dict:
         "optional_host_permissions": ["http://127.0.0.1:48731/*"],
         "action": {
             "default_popup": "popup.html",
-            "default_title": "X Content Guard",
+            "default_title": "Miqat Guard",
             "default_icon": dict(icons),
         },
         "background": {
@@ -988,7 +1028,7 @@ def build_x_guard_manifest() -> dict:
         ],
         "browser_specific_settings": {
             "gecko": {
-                "id": "x-guard@amman-schedule.local",
+                "id": "miqat-guard@033a.github.io",
                 "strict_min_version": "121.0",
                 "data_collection_permissions": {"required": ["none"]},
             }
@@ -1000,7 +1040,7 @@ def build_x_guard_background_js(default_mode: str = "hide_post", calm_levels: in
     """Generate MV3 background service worker / script with desktop sync & Focus Lock tab guard."""
     mode = default_mode if default_mode in X_GUARD_MODES else "hide_post"
     levels = max(3, min(7, int(calm_levels)))
-    return f"""// Generated by Content Guard (Amman Schedule Layer 3)
+    return f"""// Generated by Miqat Guard (Miqat Layer 3)
 "use strict";
 
 const DEFAULT_STATE = {{
@@ -1341,7 +1381,7 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
         "عرض الوسائط التي قد تحتوي على محتوى حساس",
     ]
 
-    return f"""// Generated by Content Guard (Amman Schedule Layer 3)
+    return f"""// Generated by Miqat Guard (Miqat Layer 3)
 // Mode: {mode}
 (function () {{
   "use strict";
@@ -1402,7 +1442,7 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
     const badge = document.createElement("div");
     badge.setAttribute(SHIELD_ATTR, "1");
     badge.setAttribute("data-xguard-shield", "1");
-    badge.textContent = customText || "🛡️ Adult / Sensitive Media Blocked by Content Guard";
+    badge.textContent = customText || "🛡️ Adult / Sensitive Media Blocked by Miqat Guard";
     badge.style.cssText = [
       "display: flex",
       "align-items: center",
@@ -1524,7 +1564,7 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
       if (box && box !== primaryCol && box.getAttribute(SHIELD_ATTR) !== "1") {{
         box.setAttribute(SHIELD_ATTR, "1");
         box.replaceChildren(
-          createShieldElement("🛡️ Adult / Sensitive Profile Blocked by Content Guard")
+          createShieldElement("🛡️ Adult / Sensitive Profile Blocked by Miqat Guard")
         );
       }}
     }});
@@ -1553,7 +1593,7 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
         cb.checked = false;
         cb.disabled = true;
       }});
-      row.setAttribute("title", "Locked OFF by Content Guard");
+      row.setAttribute("title", "Locked OFF by Miqat Guard");
     }});
   }}
 
@@ -1639,13 +1679,13 @@ def build_x_guard_popup_html() -> str:
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>X Content Guard</title>
+  <title>Miqat Guard</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
   <main class="panel">
     <header class="hdr">
-      <div class="brand">X Content Guard</div>
+      <div class="brand">Miqat Guard</div>
       <span id="urgesBadge" class="badge">Urges: 0</span>
     </header>
 
@@ -1707,8 +1747,8 @@ def build_x_guard_popup_html() -> str:
     <div id="notice" class="notice" hidden></div>
 
     <footer class="foot">
-      <a href="https://github.com/033A/amman-schedule" target="_blank" rel="noopener noreferrer">
-        Prayer-Anchored Schedule Desktop App
+      <a href="https://github.com/033A/miqat" target="_blank" rel="noopener noreferrer">
+        Miqat Desktop App — Free &amp; Open Source
       </a>
     </footer>
   </main>
@@ -1719,7 +1759,7 @@ def build_x_guard_popup_html() -> str:
 
 
 def build_x_guard_popup_css() -> str:
-    """Return dark-slate popup stylesheet matching Amman Schedule."""
+    """Return dark-slate popup stylesheet matching Miqat."""
     return """* {
   box-sizing: border-box;
   margin: 0;
@@ -2051,7 +2091,7 @@ body {
 
 def build_x_guard_popup_js() -> str:
     """Return popup controller implementing Calm Gate, Desktop Bridge Sync, and Strict Cooldown."""
-    return """// Generated by Content Guard (Amman Schedule Layer 3)
+    return """// Generated by Miqat Guard (Miqat Layer 3)
 (function () {
   "use strict";
 
@@ -2507,13 +2547,13 @@ def build_x_guard_calm_gate_html() -> str:
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Calm Gate — Take a Moment</title>
+  <title>Miqat Calm Gate — Take a Moment</title>
   <link rel="stylesheet" href="calm_gate.css">
 </head>
 <body>
   <main class="shell">
     <header class="topbar">
-      <div class="title">Calm Gate — Cool-Down</div>
+      <div class="title">Miqat Calm Gate — Cool-Down</div>
       <button id="muteBtn" class="mute-btn" type="button">Sound On</button>
     </header>
 
@@ -2869,7 +2909,7 @@ h1 {
 
 def build_x_guard_calm_gate_js() -> str:
     """Return Web Audio API Calm Gate controller (pauses on tab blur, MV3 CSP-safe)."""
-    return """// Generated by Content Guard (Amman Schedule Layer 3)
+    return """// Generated by Miqat Guard (Miqat Layer 3)
 (function () {
   "use strict";
 
@@ -3432,13 +3472,13 @@ def build_x_guard_focus_blocked_html() -> str:
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Return to Focus — Content Guard</title>
+  <title>Return to Focus — Miqat Guard</title>
   <link rel="stylesheet" href="focus_blocked.css">
 </head>
 <body>
   <main class="shell">
     <section class="card">
-      <div class="badge">🎯 Focus Lock Active</div>
+      <div class="badge">🎯 Miqat Focus Lock Active</div>
       <h1>Return to Focus</h1>
       <p class="subtitle">
         This tab is paused while your scheduled focus session is running.
@@ -3647,7 +3687,7 @@ h1 {
 
 def build_x_guard_focus_blocked_js() -> str:
     """Return strict MV3 CSP-compliant controller for Focus Lock interstitial."""
-    return """// Generated by Content Guard (Amman Schedule Layer 3)
+    return """// Generated by Miqat Guard (Miqat Layer 3)
 (function () {
   "use strict";
 
@@ -3849,7 +3889,7 @@ def get_x_guard_status(target_dir: Path | None = None) -> dict:
 
 
 def run_privileged_helper(args: list[str]) -> tuple[bool, str]:
-    """Run amman-guard-helper.py via pkexec. Handles cancellation/errors gracefully."""
+    """Run miqat-guard-helper.py via pkexec. Handles cancellation/errors gracefully."""
     pkexec_bin = shutil.which("pkexec") or "/usr/bin/pkexec"
     if not HELPER_PATH.is_file():
         return (False, f"Helper script not found: {HELPER_PATH}")
@@ -3977,7 +4017,7 @@ class KWinContentGuard(QObject):
 
             function isExcluded(cap, cls, w) {{
                 if (w && typeof w.pid === "number" && w.pid === SELF_PID) return true;
-                if (cls && cls.indexOf("amman-schedule") !== -1) return true;
+                if (cls && (cls.indexOf("miqat") !== -1 || cls.indexOf("amman-schedule") !== -1)) return true;
                 for (var i = 0; i < EXCLUDED.length; i++) {{
                     if (cap.indexOf(EXCLUDED[i]) !== -1) return true;
                 }}
@@ -4115,7 +4155,7 @@ class KWinContentGuard(QObject):
 
 
 # ---------------------------------------------------------------------------
-# UI Components (Dark theme matching amman-schedule.py)
+# UI Components (Dark theme matching miqat.py)
 # ---------------------------------------------------------------------------
 
 class StrictDisableDialog(QDialog):
@@ -5097,7 +5137,7 @@ class ContentGuardTab(QWidget):
 
     def _write_domains_temp(self) -> Path:
         domains = self._combined_domains()
-        fd, tmp_name = tempfile.mkstemp(prefix="amman_domains_", suffix=".txt")
+        fd, tmp_name = tempfile.mkstemp(prefix="miqat_domains_", suffix=".txt")
         tmp_file = Path(tmp_name)
         os.chmod(tmp_file, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

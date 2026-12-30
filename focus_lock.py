@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-APP_DIR = Path.home() / ".local" / "share" / "amman-schedule"
+APP_DIR = Path.home() / ".local" / "share" / "miqat"
 BRIDGE_IFACE = "org.ammanschedule.FocusBridge"
 BRIDGE_PATH = "/Bridge"
 LIST_PLUGIN = "amman_focus_list"
@@ -227,7 +227,9 @@ class KWinFocusManager(QObject):
                 var clsLower = cls.toLowerCase();
                 if (!title && !cls) continue;
                 if (typeof w.pid === "number" && w.pid === SELF_PID) continue;
-                if (clsLower.indexOf("amman-schedule") !== -1) continue;
+                if (clsLower.indexOf("miqat") !== -1 || clsLower.indexOf("amman-schedule") !== -1) continue;
+                if (title.indexOf("Miqat") !== -1) continue;
+                if (title.indexOf("Miqat Focus HUD") !== -1) continue;
                 if (title.indexOf("Amman Prayer-Anchored Schedule") !== -1) continue;
                 if (title.indexOf("Amman Focus HUD") !== -1) continue;
                 if (title.indexOf("Pre-Lock-In") !== -1) continue;
@@ -308,7 +310,10 @@ class KWinFocusManager(QObject):
                 var cap = String(w.caption || "");
                 var clsLower = String(w.resourceClass || "").toLowerCase();
                 if (typeof w.pid === "number" && w.pid === SELF_PID) return true;
-                if (clsLower.indexOf("amman-schedule") !== -1) return true;
+                if (clsLower.indexOf("miqat") !== -1 || clsLower.indexOf("amman-schedule") !== -1) return true;
+                if (cap.indexOf("Miqat Focus HUD") !== -1) return true;
+                if (cap.indexOf("Miqat") !== -1) return true;
+                if (cap.indexOf("Amman Prayer-Anchored Schedule") !== -1) return true;
                 if (cap.indexOf("Amman Focus HUD") !== -1) return true;
                 if (cap.indexOf("Unlock Focus Early") !== -1) return true;
                 if (!w.normalWindow || w.specialWindow || w.skipTaskbar) return true;
@@ -984,7 +989,7 @@ class FocusHudPill(QFrame):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.FramelessWindowHint,
         )
-        self.setWindowTitle("Amman Focus HUD")
+        self.setWindowTitle("Miqat Focus HUD")
         self._drag_pos = None
         self.setStyleSheet(
             "QFrame { background-color: #0f172a; border: 1.5px solid #38bdf8; border-radius: 14px; }"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Privileged helper for Amman Schedule System-Level Content Guard.
+"""Privileged helper for Miqat Content Guard.
 
 Runs via pkexec to manage:
   - Marked block inside /etc/hosts (atomic write, preserves all other lines)
@@ -21,8 +21,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 HOSTS_PATH = Path("/etc/hosts")
-HOSTS_START_MARKER = "# AMMAN-SCHEDULE-BLOCK-START"
-HOSTS_END_MARKER = "# AMMAN-SCHEDULE-BLOCK-END"
+HOSTS_START_MARKER = "# MIQAT-BLOCK-START"
+HOSTS_END_MARKER = "# MIQAT-BLOCK-END"
+LEGACY_HOSTS_START_MARKER = "# AMMAN-SCHEDULE-BLOCK-START"
+LEGACY_HOSTS_END_MARKER = "# AMMAN-SCHEDULE-BLOCK-END"
 
 DNS_PROVIDERS: dict[str, dict] = {
     "cloudflare_family": {
@@ -154,20 +156,37 @@ def render_hosts_block(domains: list[str], newline: str = "\n") -> str:
     return newline.join(lines)
 
 
-def _find_marker_span(lines: list[str]) -> tuple[int, int] | None:
+def _find_marker_span(
+    lines: list[str],
+    start_marker: str = HOSTS_START_MARKER,
+    end_marker: str = HOSTS_END_MARKER,
+) -> tuple[int, int] | None:
     """Return (start_idx, end_idx) inclusive for a valid marker pair, or None."""
     start_idx: int | None = None
     for idx, line in enumerate(lines):
         stripped = line.rstrip("\r\n")
-        if stripped == HOSTS_START_MARKER and start_idx is None:
+        if stripped == start_marker and start_idx is None:
             start_idx = idx
-        elif stripped == HOSTS_END_MARKER and start_idx is not None:
+        elif stripped == end_marker and start_idx is not None:
             return (start_idx, idx)
     return None
 
 
+def _find_any_marker_span(lines: list[str]) -> tuple[int, int] | None:
+    """Return (start_idx, end_idx) inclusive for the earliest new or legacy marker pair."""
+    best: tuple[int, int] | None = None
+    for start_m, end_m in (
+        (HOSTS_START_MARKER, HOSTS_END_MARKER),
+        (LEGACY_HOSTS_START_MARKER, LEGACY_HOSTS_END_MARKER),
+    ):
+        span = _find_marker_span(lines, start_m, end_m)
+        if span is not None and (best is None or span[0] < best[0]):
+            best = span
+    return best
+
+
 def apply_hosts_block(existing_text: str, domains: list[str]) -> str:
-    """Idempotently replace marked block or append at end; preserve all other lines verbatim."""
+    """Idempotently replace marked block or append at end; strip any legacy block(s) first."""
     newline = "\r\n" if "\r\n" in existing_text else "\n"
     block_text = render_hosts_block(domains, newline=newline)
     block_lines = block_text.splitlines(keepends=True)
@@ -178,7 +197,20 @@ def apply_hosts_block(existing_text: str, domains: list[str]) -> str:
         return "".join(block_lines)
 
     lines = existing_text.splitlines(keepends=True)
-    span = _find_marker_span(lines)
+    while True:
+        legacy_span = _find_marker_span(lines, LEGACY_HOSTS_START_MARKER, LEGACY_HOSTS_END_MARKER)
+        if legacy_span is None:
+            break
+        l_start, l_end = legacy_span
+        cut_start = l_start
+        if cut_start > 0 and lines[cut_start - 1] in ("\n", "\r\n"):
+            cut_start -= 1
+        lines = lines[:cut_start] + lines[l_end + 1 :]
+
+    if not lines:
+        return "".join(block_lines)
+
+    span = _find_marker_span(lines, HOSTS_START_MARKER, HOSTS_END_MARKER)
     if span is not None:
         start_idx, end_idx = span
         # Preserve original end-line newline style if present
@@ -195,25 +227,30 @@ def apply_hosts_block(existing_text: str, domains: list[str]) -> str:
 
 
 def remove_hosts_block(existing_text: str) -> str:
-    """Remove only the marked block (and the single blank separator line before it)."""
+    """Remove all Miqat and legacy Amman Schedule blocks (and their single preceding blank line)."""
     if not existing_text:
         return existing_text
     lines = existing_text.splitlines(keepends=True)
-    span = _find_marker_span(lines)
-    if span is None:
+    removed = False
+    while True:
+        span = _find_any_marker_span(lines)
+        if span is None:
+            break
+        removed = True
+        start_idx, end_idx = span
+        cut_start = start_idx
+        if cut_start > 0 and lines[cut_start - 1] in ("\n", "\r\n"):
+            cut_start -= 1
+        lines = lines[:cut_start] + lines[end_idx + 1 :]
+    if not removed:
         return existing_text
-
-    start_idx, end_idx = span
-    cut_start = start_idx
-    if cut_start > 0 and lines[cut_start - 1] in ("\n", "\r\n"):
-        cut_start -= 1
-    return "".join(lines[:cut_start] + lines[end_idx + 1 :])
+    return "".join(lines)
 
 
 def write_hosts_atomic(content: str, hosts_path: Path = HOSTS_PATH) -> None:
     """Atomically replace hosts_path using a temp file in the same directory."""
     parent = hosts_path.parent
-    fd, tmp_name = tempfile.mkstemp(prefix=".hosts.amman.", dir=str(parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=".hosts.miqat.", dir=str(parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
@@ -251,9 +288,13 @@ def cmd_apply_hosts(domains_file: str, hosts_path: Path = HOSTS_PATH) -> str:
     write_hosts_atomic(updated, hosts_path=hosts_path)
 
     verified = hosts_path.read_text(encoding="utf-8") if hosts_path.exists() else ""
-    if HOSTS_START_MARKER not in verified or HOSTS_END_MARKER not in verified:
+    if (
+        HOSTS_START_MARKER not in verified
+        or HOSTS_END_MARKER not in verified
+        or LEGACY_HOSTS_START_MARKER in verified
+    ):
         raise RuntimeError(
-            f"Verification failed: {HOSTS_START_MARKER} marker missing in {hosts_path} after write."
+            f"Verification failed: expected {HOSTS_START_MARKER}...{HOSTS_END_MARKER} without legacy markers in {hosts_path} after write."
         )
     return f"Applied & verified {len(domains)} blocked domains ({len(domains) * 2} entries) in {hosts_path}."
 
@@ -264,15 +305,15 @@ def cmd_remove_hosts(hosts_path: Path = HOSTS_PATH) -> str:
     existing = hosts_path.read_text(encoding="utf-8")
     updated = remove_hosts_block(existing)
     if updated == existing:
-        return "No Amman Schedule block found in /etc/hosts."
+        return "No Miqat Content Guard block found in /etc/hosts."
     write_hosts_atomic(updated, hosts_path=hosts_path)
 
     verified = hosts_path.read_text(encoding="utf-8") if hosts_path.exists() else ""
-    if HOSTS_START_MARKER in verified:
+    if HOSTS_START_MARKER in verified or LEGACY_HOSTS_START_MARKER in verified:
         raise RuntimeError(
-            f"Verification failed: {HOSTS_START_MARKER} marker still present in {hosts_path} after removal."
+            f"Verification failed: block marker still present in {hosts_path} after removal."
         )
-    return f"Removed & verified Amman Schedule block cleared from {hosts_path}."
+    return f"Removed & verified Miqat Content Guard block cleared from {hosts_path}."
 
 
 def _run_nmcli(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -473,14 +514,14 @@ def cmd_clear_dns(conn_raw: str) -> str:
 def _usage() -> str:
     return (
         "Usage:\n"
-        "  amman-guard-helper.py apply-hosts <domains_file>\n"
-        "  amman-guard-helper.py remove-hosts\n"
-        "  amman-guard-helper.py set-dns <provider>\n"
-        "  amman-guard-helper.py set-dns <uuid|connection_name|auto> <provider>\n"
-        "  amman-guard-helper.py clear-dns\n"
-        "  amman-guard-helper.py clear-dns <uuid|connection_name|auto>\n"
-        "  amman-guard-helper.py apply-all <domains_file> <uuid|connection_name|auto> <provider>\n"
-        "  amman-guard-helper.py remove-all <uuid|connection_name|auto>"
+        "  miqat-guard-helper.py apply-hosts <domains_file>\n"
+        "  miqat-guard-helper.py remove-hosts\n"
+        "  miqat-guard-helper.py set-dns <provider>\n"
+        "  miqat-guard-helper.py set-dns <uuid|connection_name|auto> <provider>\n"
+        "  miqat-guard-helper.py clear-dns\n"
+        "  miqat-guard-helper.py clear-dns <uuid|connection_name|auto>\n"
+        "  miqat-guard-helper.py apply-all <domains_file> <uuid|connection_name|auto> <provider>\n"
+        "  miqat-guard-helper.py remove-all <uuid|connection_name|auto>"
     )
 
 

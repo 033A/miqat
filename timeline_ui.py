@@ -1,6 +1,6 @@
 """Visual Prayer-Anchored Timeline, Season Preview, Task CRUD Dialog & Banners.
 
-PyQt6 UI components designed to plug into AmmanScheduleApp using the contract
+PyQt6 UI components designed to plug into MiqatApp using the contract
 exported by ``scheduler_engine``.
 """
 
@@ -52,7 +52,7 @@ from scheduler_engine import (
 )
 
 # ---------------------------------------------------------------------------
-# Palette & Visual Constants (matches amman-schedule.py dark theme)
+# Palette & Visual Constants (matches miqat.py dark theme)
 # ---------------------------------------------------------------------------
 
 COL_BG = "#11151c"
@@ -1394,7 +1394,7 @@ class _AdaptiveTaskCard(QFrame):
 
 
 class PrayerTimelineWidget(QWidget):
-    """Tight, adaptive card-timeline anchored to Amman prayer times."""
+    """Tight, adaptive card-timeline anchored to local prayer times (Miqat)."""
 
     task_toggled = pyqtSignal(str, bool)
     task_note_edited = pyqtSignal(str, str)

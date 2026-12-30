@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -102,7 +103,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-APP_DIR = Path.home() / ".local" / "share" / "amman-schedule"
+BRAND_NAME = "Miqat"
+BRAND_SLUG = "miqat"
+BRAND_TAGLINE = "Free Forever · Open Source · Prayer-Anchored Focus & Content Guard"
+GITHUB_REPO = "033A/miqat"
+
+APP_DIR = Path.home() / ".local" / "share" / "miqat"
+LEGACY_APP_DIR = Path.home() / ".local" / "share" / "amman-schedule"
 DATA_FILE = APP_DIR / "data.json"
 CACHE_FILE = APP_DIR / "prayer_cache.json"
 WORK_CHIME = APP_DIR / "work_chime.wav"
@@ -300,6 +307,50 @@ QCheckBox::indicator:checked {
 # Utilities: Audio, Notifications, Prayer Calculations
 # ---------------------------------------------------------------------------
 
+def migrate_legacy_data(
+    app_dir: Path | None = None,
+    legacy_dir: Path | None = None,
+) -> bool:
+    """Copy legacy amman-schedule user data into miqat without modifying the source."""
+    target_dir = Path(app_dir) if app_dir is not None else APP_DIR
+    target_data = (target_dir / "data.json") if app_dir is not None else DATA_FILE
+    src_dir = Path(legacy_dir) if legacy_dir is not None else LEGACY_APP_DIR
+    migrated = False
+
+    if not target_data.exists() and (src_dir / "data.json").is_file():
+        target_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_dir / "data.json", target_data)
+        src_sounds = src_dir / "calm_sounds"
+        dst_sounds = target_dir / "calm_sounds"
+        if src_sounds.is_dir() and not dst_sounds.exists():
+            shutil.copytree(src_sounds, dst_sounds)
+        for wav in ("work_chime.wav", "rest_chime.wav"):
+            src_wav = src_dir / wav
+            dst_wav = target_dir / wav
+            if src_wav.is_file() and not dst_wav.exists():
+                shutil.copy2(src_wav, dst_wav)
+        migrated = True
+
+    if target_data.is_file():
+        try:
+            payload = json.loads(target_data.read_text(encoding="utf-8"))
+            if (
+                isinstance(payload, dict)
+                and isinstance(payload.get("settings"), dict)
+                and payload["settings"].get("update_repo") == "033A/amman-schedule"
+            ):
+                payload["settings"]["update_repo"] = GITHUB_REPO
+                target_data.write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                migrated = True
+        except Exception:
+            pass
+
+    return migrated
+
+
 def ensure_chimes():
     APP_DIR.mkdir(parents=True, exist_ok=True)
     if not WORK_CHIME.exists():
@@ -338,7 +389,7 @@ def play_chime(kind: str = "work"):
 def send_desktop_notification(title: str, body: str, urgency: str = "normal", tray=None):
     try:
         subprocess.Popen(
-            ["notify-send", "-a", "Amman Schedule", "-u", urgency, title, body],
+            ["notify-send", "-a", "Miqat", "-u", urgency, title, body],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -376,7 +427,7 @@ class PrayerFetcher(QThread):
             "?city=Amman&country=Jordan&method=23"
         )
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "AmmanScheduleQt/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Miqat/2.0"})
             with urllib.request.urlopen(req, timeout=6) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             t = payload["data"]["timings"]
@@ -463,11 +514,11 @@ def _on_detached_thread_finished(thr: QThread) -> None:
         pass
 
 
-class AmmanScheduleApp(QMainWindow):
+class MiqatApp(QMainWindow):
     def __init__(self):
         super().__init__()
         ensure_chimes()
-        self.setWindowTitle("Amman Prayer-Anchored Schedule")
+        self.setWindowTitle("Miqat")
         self.setMinimumSize(820, 620)
         self.app_icon = create_app_icon()
         self.setWindowIcon(self.app_icon)
@@ -488,6 +539,7 @@ class AmmanScheduleApp(QMainWindow):
         self._last_tick_min: int = -1
         self._last_tray_tip: str = ""
 
+        migrate_legacy_data()
         self.data = self._load_data()
         ensure_workspace_config(self.data)
         migrated_tasks = ensure_tasks_config(self.data)
@@ -568,6 +620,8 @@ class AmmanScheduleApp(QMainWindow):
                 d.setdefault("settings", {})
                 for k, v in DEFAULT_SETTINGS.items():
                     d["settings"].setdefault(k, v if not isinstance(v, dict) else dict(v))
+                if d["settings"].get("update_repo") == "033A/amman-schedule":
+                    d["settings"]["update_repo"] = DEFAULT_GITHUB_REPO
                 return d
             except Exception:
                 pass
@@ -787,7 +841,7 @@ class AmmanScheduleApp(QMainWindow):
 
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
-        self.lbl_now = QLabel("Loading Amman schedule...")
+        self.lbl_now = QLabel("Loading Miqat schedule...")
         self.lbl_now.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #f8fafc; background: transparent; border: none;")
         self.lbl_next = QLabel("")
         self.lbl_next.setStyleSheet("font-size: 12px; color: #38bdf8; font-weight: 600; background: transparent; border: none;")
@@ -1321,6 +1375,11 @@ class AmmanScheduleApp(QMainWindow):
         bl.addWidget(btn_imp)
         lay.addWidget(bcard)
 
+        self.lbl_tagline = QLabel(BRAND_TAGLINE)
+        self.lbl_tagline.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_tagline.setStyleSheet("color: #64748b; font-size: 11px; padding: 6px 0 2px 0;")
+        lay.addWidget(self.lbl_tagline)
+
         lay.addStretch()
         return outer
 
@@ -1377,7 +1436,7 @@ class AmmanScheduleApp(QMainWindow):
                 self._tray_hint_shown = True
                 send_desktop_notification(
                     "Running in System Tray",
-                    "Amman Schedule stays active in the background for notifications & Focus Timer.",
+                    "Miqat stays active in the background for notifications & Focus Timer.",
                     tray=self.tray,
                 )
         else:
@@ -2218,7 +2277,7 @@ class AmmanScheduleApp(QMainWindow):
         res = QMessageBox.question(
             self,
             "Rollback Previous Version",
-            "Restore the most recent backed-up version of Amman Schedule? Your data.json will not be touched.",
+            "Restore the most recent backed-up version of Miqat? Your data.json will not be touched.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if res != QMessageBox.StandardButton.Yes:
@@ -2249,13 +2308,13 @@ class AmmanScheduleApp(QMainWindow):
         if self.data["settings"]["sound_enabled"]:
             play_chime("work")
         send_desktop_notification(
-            "Amman Schedule",
+            "Miqat",
             "Native KDE desktop notifications & audio chimes are working!",
             tray=self.tray,
         )
 
     def _export_json(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export Schedule Backup", str(Path.home() / "amman-schedule-backup.json"), "JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(self, "Export Schedule Backup", str(Path.home() / "miqat-backup.json"), "JSON (*.json)")
         if path:
             Path(path).write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
             QMessageBox.information(self, "Exported", f"Backup saved to {path}")
@@ -2393,12 +2452,15 @@ class AmmanScheduleApp(QMainWindow):
                         )
 
 
+AmmanScheduleApp = MiqatApp
+
+
 def main():
     app = QApplication(sys.argv)
-    app.setDesktopFileName("amman-schedule")
-    app.setApplicationName("Prayer-Anchored Schedule")
+    app.setDesktopFileName("miqat")
+    app.setApplicationName(BRAND_NAME)
     app.setStyleSheet(QSS)
-    win = AmmanScheduleApp()
+    win = MiqatApp()
     if "--minimized" not in sys.argv:
         win.show()
     sys.exit(app.exec())

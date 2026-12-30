@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Store-zip validator and packager for the X Content Guard MV3 extension.
+"""Store-zip validator and packager for the Miqat Guard MV3 extension.
 
 Builds deterministic, validated extension archives for:
 - Chromium (Chrome Web Store / Edge Add-ons)
@@ -25,7 +25,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-DIST_DIR = Path.home() / ".local" / "share" / "amman-schedule" / "dist"
+DIST_DIR = Path.home() / ".local" / "share" / "miqat" / "dist"
 MIRROR_DIST_DIR = Path.home() / "projects" / "amman-schedule" / "dist"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -134,7 +134,7 @@ def build_store_manifest(base_manifest: dict, target: str) -> dict:
         manifest["background"] = {"scripts": ["background.js"]}
         manifest["browser_specific_settings"] = {
             "gecko": {
-                "id": "x-guard@amman-schedule.local",
+                "id": "miqat-guard@033a.github.io",
                 "strict_min_version": "121.0",
                 "data_collection_permissions": {"required": ["none"]},
             }
@@ -326,7 +326,7 @@ def package_all_stores(
     """
     dist_path = Path(dist_dir)
 
-    with tempfile.TemporaryDirectory(prefix="x_guard_pkg_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="miqat_guard_pkg_") as tmp_dir:
         stage_dir = Path(tmp_dir) / "stage"
         stage_dir.mkdir(parents=True, exist_ok=True)
 
@@ -347,8 +347,8 @@ def package_all_stores(
         firefox_manifest = build_store_manifest(base_manifest, "firefox")
 
         dist_path.mkdir(parents=True, exist_ok=True)
-        chromium_zip = dist_path / f"x-guard-chromium-v{version}.zip"
-        firefox_zip = dist_path / f"x-guard-firefox-v{version}.zip"
+        chromium_zip = dist_path / f"miqat-guard-chromium-v{version}.zip"
+        firefox_zip = dist_path / f"miqat-guard-firefox-v{version}.zip"
 
         _write_deterministic_zip(stage_dir, chromium_manifest, chromium_zip)
         _write_deterministic_zip(stage_dir, firefox_manifest, firefox_zip)
@@ -369,9 +369,9 @@ def package_all_stores(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for building X Content Guard store archives."""
+    """CLI entry point for building Miqat Guard store archives."""
     parser = argparse.ArgumentParser(
-        description="Validate and package X Content Guard for Chromium and Firefox stores.",
+        description="Validate and package Miqat Guard for Chromium and Firefox stores.",
     )
     parser.add_argument(
         "--source",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Worldwide Location & Prayer Engine for AmmanScheduleQt.
+"""Worldwide Location & Prayer Engine for Miqat.
 
 Provides country-aware prayer calculation methods, DST-aware solar fallback
 with high-latitude adjustments, timezone lookup, and async QThread workers
@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-USER_AGENT = "AmmanScheduleQt/1.0"
+USER_AGENT = "Miqat/2.0"
 PRAYER_KEYS = ("Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha")
 
 # ---------------------------------------------------------------------------

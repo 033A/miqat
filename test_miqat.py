@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and offscreen UI smoke tests for Amman Prayer-Anchored Schedule."""
+"""Unit and offscreen UI smoke tests for Miqat."""
 import importlib.util
 import json
 import sys
@@ -25,15 +25,15 @@ import timeline_ui as tu
 import updater as upd
 
 
-def _load_amman_module():
-    spec = importlib.util.spec_from_file_location("amman_schedule_mod", BIN_DIR / "amman-schedule.py")
+def _load_miqat_module():
+    spec = importlib.util.spec_from_file_location("miqat_mod", BIN_DIR / "miqat.py")
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(mod)
     return mod
 
 
-AMMAN = _load_amman_module()
+MIQAT = _load_miqat_module()
 
 
 class TestSeasonalSolver(unittest.TestCase):
@@ -43,9 +43,9 @@ class TestSeasonalSolver(unittest.TestCase):
         summer_mon = date(2026, 6, 22)
         summer_sun = date(2026, 6, 21)
 
-        p_winter = AMMAN.calc_amman_solar_fallback(winter_mon)
-        p_summer_mon = AMMAN.calc_amman_solar_fallback(summer_mon)
-        p_summer_sun = AMMAN.calc_amman_solar_fallback(summer_sun)
+        p_winter = MIQAT.calc_amman_solar_fallback(winter_mon)
+        p_summer_mon = MIQAT.calc_amman_solar_fallback(summer_mon)
+        p_summer_sun = MIQAT.calc_amman_solar_fallback(summer_sun)
 
         s_winter = se.solve_day(winter_mon, p_winter, tasks)
         s_summer_mon = se.solve_day(summer_mon, p_summer_mon, tasks)
@@ -261,6 +261,8 @@ class TestHostsParser(unittest.TestCase):
             "192.168.1.50 nas.home\n"
         )
         first = cb.apply_hosts_block(original, ["example-adult.com", "https://www.test-x.org/page"])
+        self.assertEqual(cb.HOSTS_START_MARKER, "# MIQAT-BLOCK-START")
+        self.assertEqual(cb.HOSTS_END_MARKER, "# MIQAT-BLOCK-END")
         self.assertIn(cb.HOSTS_START_MARKER, first)
         self.assertIn(cb.HOSTS_END_MARKER, first)
         self.assertIn("0.0.0.0 example-adult.com", first)
@@ -286,6 +288,74 @@ class TestHostsParser(unittest.TestCase):
         active_after, domains_after = cb.parse_hosts_block_status(removed)
         self.assertFalse(active_after)
         self.assertEqual(domains_after, [])
+
+    def test_legacy_hosts_markers_replaced_and_removed(self):
+        spec = importlib.util.spec_from_file_location("guard_helper_legacy_mod", BIN_DIR / "miqat-guard-helper.py")
+        helper = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(helper)
+
+        original = (
+            "127.0.0.1 localhost\n"
+            "10.0.0.5 dev.local\n"
+        )
+        legacy_text = (
+            original
+            + "\n"
+            + "# AMMAN-SCHEDULE-BLOCK-START\n"
+            + "0.0.0.0 legacy-adult.example\n"
+            + "0.0.0.0 www.legacy-adult.example\n"
+            + "# AMMAN-SCHEDULE-BLOCK-END\n"
+        )
+
+        # content_blocker parses legacy marker too
+        has_blk, doms = cb.parse_hosts_block_status(legacy_text)
+        self.assertTrue(has_blk)
+        self.assertEqual(doms, ["legacy-adult.example"])
+
+        # content_blocker apply strips legacy and writes MIQAT markers
+        cb_applied = cb.apply_hosts_block(legacy_text, ["fresh-block.example"])
+        self.assertNotIn("AMMAN-SCHEDULE-BLOCK-START", cb_applied)
+        self.assertNotIn("AMMAN-SCHEDULE-BLOCK-END", cb_applied)
+        self.assertNotIn("legacy-adult.example", cb_applied)
+        self.assertIn("# MIQAT-BLOCK-START", cb_applied)
+        self.assertIn("# MIQAT-BLOCK-END", cb_applied)
+        self.assertIn("0.0.0.0 fresh-block.example", cb_applied)
+        self.assertIn("10.0.0.5 dev.local", cb_applied)
+
+        # content_blocker remove strips legacy block cleanly
+        self.assertEqual(cb.remove_hosts_block(legacy_text), original)
+
+        # Helper CLI cmd_apply_hosts / cmd_remove_hosts on temp hosts file
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            hosts = tmp_dir / "hosts"
+            hosts.write_text(legacy_text, encoding="utf-8")
+            domains_file = tmp_dir / "domains.txt"
+            domains_file.write_text("fresh-block.example\n", encoding="utf-8")
+
+            helper.cmd_apply_hosts(str(domains_file), hosts_path=hosts)
+            after_apply = hosts.read_text(encoding="utf-8")
+            self.assertNotIn("AMMAN-SCHEDULE-BLOCK-START", after_apply)
+            self.assertNotIn("AMMAN-SCHEDULE-BLOCK-END", after_apply)
+            self.assertIn("# MIQAT-BLOCK-START", after_apply)
+            self.assertIn("# MIQAT-BLOCK-END", after_apply)
+            self.assertIn("0.0.0.0 fresh-block.example", after_apply)
+            self.assertIn("10.0.0.5 dev.local", after_apply)
+
+            # Removing when both legacy and new markers exist clears both
+            both = (
+                after_apply
+                + "\n# AMMAN-SCHEDULE-BLOCK-START\n"
+                + "0.0.0.0 stray.example\n"
+                + "# AMMAN-SCHEDULE-BLOCK-END\n"
+            )
+            hosts.write_text(both, encoding="utf-8")
+            helper.cmd_remove_hosts(hosts_path=hosts)
+            after_rm = hosts.read_text(encoding="utf-8")
+            self.assertNotIn("MIQAT-BLOCK-START", after_rm)
+            self.assertNotIn("AMMAN-SCHEDULE-BLOCK-START", after_rm)
+            self.assertEqual(after_rm, original)
 
 
 class TestMigrationAndStrictLock(unittest.TestCase):
@@ -319,6 +389,64 @@ class TestMigrationAndStrictLock(unittest.TestCase):
         self.assertFalse(se.ensure_tasks_config(legacy))
         self.assertFalse(cb.ensure_guard_config(legacy))
 
+    def test_legacy_data_migration_and_update_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_dir = root / "amman-schedule"
+            new_dir = root / "miqat"
+            (legacy_dir / "calm_sounds").mkdir(parents=True)
+
+            legacy_payload = {
+                "days": {
+                    "2026-12-20": {
+                        "done": {"fajr": True, "isha": True},
+                        "notes": {"fajr": "Dawn prayer"},
+                        "reflection": "Steady focus",
+                        "focus_min": 50,
+                    }
+                },
+                "tasks": [{"id": "custom_task", "title": "Study Arabic", "mode": "fixed"}],
+                "settings": {
+                    "update_repo": "033A/amman-schedule",
+                    "location": {
+                        "city": "Istanbul",
+                        "country": "Turkey",
+                        "country_code": "TR",
+                        "lat": 41.0082,
+                        "lon": 28.9784,
+                        "timezone": "Europe/Istanbul",
+                        "method": 13,
+                        "school": 0,
+                        "high_lat_method": 3,
+                    },
+                },
+            }
+            legacy_data = legacy_dir / "data.json"
+            legacy_data.write_text(json.dumps(legacy_payload, indent=2), encoding="utf-8")
+            tone_file = legacy_dir / "calm_sounds" / "tone.wav"
+            tone_file.write_bytes(b"RIFFdummywavdata")
+
+            migrated = MIQAT.migrate_legacy_data(app_dir=new_dir, legacy_dir=legacy_dir)
+            self.assertTrue(migrated)
+
+            # New dir has all data intact + migrated update_repo + calm_sounds
+            new_data = json.loads((new_dir / "data.json").read_text(encoding="utf-8"))
+            self.assertEqual(new_data["days"], legacy_payload["days"])
+            self.assertEqual(new_data["tasks"], legacy_payload["tasks"])
+            self.assertEqual(new_data["settings"]["location"], legacy_payload["settings"]["location"])
+            self.assertEqual(new_data["settings"]["update_repo"], "033A/miqat")
+            self.assertEqual((new_dir / "calm_sounds" / "tone.wav").read_bytes(), b"RIFFdummywavdata")
+
+            # Legacy folder and data remain untouched
+            self.assertTrue(legacy_data.is_file())
+            self.assertEqual(
+                json.loads(legacy_data.read_text(encoding="utf-8"))["settings"]["update_repo"],
+                "033A/amman-schedule",
+            )
+
+            # Repeat call is a no-op
+            self.assertFalse(MIQAT.migrate_legacy_data(app_dir=new_dir, legacy_dir=legacy_dir))
+
     def test_strict_cooldown_lock(self):
         now = datetime.now(timezone.utc)
         cfg = {"strict_mode": "cooldown", "cooldown_until": (now + timedelta(hours=2)).isoformat()}
@@ -334,7 +462,7 @@ class TestMigrationAndStrictLock(unittest.TestCase):
 
 class TestGuardHelperAndDnsEval(unittest.TestCase):
     def test_helper_apply_hosts_verifies_markers(self):
-        spec = importlib.util.spec_from_file_location("guard_helper_mod", BIN_DIR / "amman-guard-helper.py")
+        spec = importlib.util.spec_from_file_location("guard_helper_mod", BIN_DIR / "miqat-guard-helper.py")
         helper = importlib.util.module_from_spec(spec)
         assert spec and spec.loader
         spec.loader.exec_module(helper)
@@ -349,6 +477,7 @@ class TestGuardHelperAndDnsEval(unittest.TestCase):
             msg = helper.cmd_apply_hosts(str(domains_file), hosts_path=hosts)
             self.assertIn("verified", msg.lower())
             content = hosts.read_text(encoding="utf-8")
+            self.assertEqual(helper.HOSTS_START_MARKER, "# MIQAT-BLOCK-START")
             self.assertIn(helper.HOSTS_START_MARKER, content)
             self.assertIn(helper.HOSTS_END_MARKER, content)
             self.assertIn("0.0.0.0 example-adult.com", content)
@@ -362,9 +491,8 @@ class TestGuardHelperAndDnsEval(unittest.TestCase):
 
     def test_helper_set_and_clear_dns_uses_uuid_and_con_up(self):
         import subprocess
-        from unittest import mock
 
-        spec = importlib.util.spec_from_file_location("guard_helper_mod2", BIN_DIR / "amman-guard-helper.py")
+        spec = importlib.util.spec_from_file_location("guard_helper_mod2", BIN_DIR / "miqat-guard-helper.py")
         helper = importlib.util.module_from_spec(spec)
         assert spec and spec.loader
         spec.loader.exec_module(helper)
@@ -385,13 +513,31 @@ class TestGuardHelperAndDnsEval(unittest.TestCase):
         ):
             msg_set = helper.cmd_set_dns("auto", "cloudflare_family")
             self.assertIn(uuid_val, msg_set)
-            self.assertIn(["con", "mod", uuid_val, "ipv4.dns", "1.1.1.3 1.0.0.3", "ipv4.ignore-auto-dns", "yes", "ipv6.dns", "2606:4700:4700::1113 2606:4700:4700::1003", "ipv6.ignore-auto-dns", "yes"], calls)
+            self.assertIn(
+                [
+                    "con", "mod", uuid_val,
+                    "ipv4.dns", "1.1.1.3 1.0.0.3",
+                    "ipv4.ignore-auto-dns", "yes",
+                    "ipv6.dns", "2606:4700:4700::1113 2606:4700:4700::1003",
+                    "ipv6.ignore-auto-dns", "yes",
+                ],
+                calls,
+            )
             self.assertIn(["con", "up", uuid_val], calls)
 
             calls.clear()
             msg_clr = helper.cmd_clear_dns("HomeWiFi")
             self.assertIn(uuid_val, msg_clr)
-            self.assertIn(["con", "mod", uuid_val, "ipv4.dns", "", "ipv4.ignore-auto-dns", "no", "ipv6.dns", "", "ipv6.ignore-auto-dns", "no"], calls)
+            self.assertIn(
+                [
+                    "con", "mod", uuid_val,
+                    "ipv4.dns", "",
+                    "ipv4.ignore-auto-dns", "no",
+                    "ipv6.dns", "",
+                    "ipv6.ignore-auto-dns", "no",
+                ],
+                calls,
+            )
             self.assertIn(["con", "up", uuid_val], calls)
 
     def test_parse_and_evaluate_live_dns_servers(self):
@@ -409,7 +555,7 @@ class TestGuardHelperAndDnsEval(unittest.TestCase):
 
 
 class TestUpdater(unittest.TestCase):
-    def _make_tarball(self, path: Path, files: dict[str, str], top_dir: str = "amman-schedule-v1.1.0"):
+    def _make_tarball(self, path: Path, files: dict[str, str], top_dir: str = "miqat-v2.0.1"):
         import io
         import tarfile
 
@@ -420,33 +566,42 @@ class TestUpdater(unittest.TestCase):
                 info.size = len(raw)
                 tf.addfile(info, io.BytesIO(raw))
 
+    def test_miqat_updater_constants(self):
+        self.assertEqual(upd.APP_VERSION, "2.0.0")
+        self.assertEqual(upd.DEFAULT_GITHUB_REPO, "033A/miqat")
+        self.assertIn("miqat.py", upd.MANAGED_MODULES)
+        self.assertIn("miqat-guard-helper.py", upd.MANAGED_MODULES)
+        self.assertIn("miqat.py", upd.EXECUTABLE_MODULES)
+        self.assertIn("miqat-guard-helper.py", upd.EXECUTABLE_MODULES)
+        self.assertNotIn("amman-schedule.py", upd.MANAGED_MODULES)
+        self.assertNotIn("amman-guard-helper.py", upd.MANAGED_MODULES)
+
     def test_semver_comparison(self):
-        self.assertTrue(upd.is_newer_version("v1.1.0", "1.0.0"))
-        self.assertTrue(upd.is_newer_version("v1.0.10", "v1.0.2"))
-        self.assertFalse(upd.is_newer_version("v1.0.0", "1.0.0"))
-        self.assertFalse(upd.is_newer_version("0.9.9", "1.0.0"))
-        self.assertTrue(upd.is_newer_version("v2.0.0-beta.1", "1.9.9"))
-        self.assertEqual(upd.parse_version("v1.0.10"), (1, 0, 10))
+        self.assertTrue(upd.is_newer_version("v2.1.0", "2.0.0"))
+        self.assertTrue(upd.is_newer_version("v2.0.10", "v2.0.2"))
+        self.assertFalse(upd.is_newer_version("v2.0.0", "2.0.0"))
+        self.assertFalse(upd.is_newer_version("1.9.9", "2.0.0"))
+        self.assertTrue(upd.is_newer_version("v3.0.0-beta.1", "2.9.9"))
+        self.assertEqual(upd.parse_version("v2.0.10"), (2, 0, 10))
 
     def test_github_release_payload_and_checker_mock(self):
         import urllib.error
-        from unittest import mock
 
         payload = {
-            "tag_name": "v1.2.3",
+            "tag_name": "v2.2.3",
             "body": "Bug fixes and speedups",
-            "html_url": "https://github.com/033A/amman-schedule/releases/tag/v1.2.3",
-            "tarball_url": "https://api.github.com/repos/033A/amman-schedule/tarball/v1.2.3",
+            "html_url": "https://github.com/033A/miqat/releases/tag/v2.2.3",
+            "tarball_url": "https://api.github.com/repos/033A/miqat/tarball/v2.2.3",
             "assets": [
                 {
-                    "name": "amman-schedule-1.2.3.tar.gz",
-                    "browser_download_url": "https://github.com/033A/amman-schedule/releases/download/v1.2.3/amman-schedule-1.2.3.tar.gz",
+                    "name": "miqat-2.2.3.tar.gz",
+                    "browser_download_url": "https://github.com/033A/miqat/releases/download/v2.2.3/miqat-2.2.3.tar.gz",
                 }
             ],
         }
         info = upd.parse_release_payload(payload)
-        self.assertEqual(info.version, "1.2.3")
-        self.assertTrue(info.download_url.endswith("amman-schedule-1.2.3.tar.gz"))
+        self.assertEqual(info.version, "2.2.3")
+        self.assertTrue(info.download_url.endswith("miqat-2.2.3.tar.gz"))
 
         payload_no_asset = dict(payload, assets=[])
         info2 = upd.parse_release_payload(payload_no_asset)
@@ -463,16 +618,16 @@ class TestUpdater(unittest.TestCase):
             def read(self):
                 return json.dumps(payload).encode("utf-8")
 
-        checker = upd.UpdateChecker(repo="033A/amman-schedule", current_version="1.0.0")
+        checker = upd.UpdateChecker(repo="033A/miqat", current_version="2.0.0")
         got_rel: list = []
         checker.update_available.connect(lambda r: got_rel.append(r))
         with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
             checker.run()
         self.assertEqual(len(got_rel), 1)
-        self.assertEqual(got_rel[0].version, "1.2.3")
+        self.assertEqual(got_rel[0].version, "2.2.3")
 
         # Mocked 404 fails gracefully without crashing
-        checker404 = upd.UpdateChecker(repo="033A/amman-schedule", current_version="1.0.0")
+        checker404 = upd.UpdateChecker(repo="033A/miqat", current_version="2.0.0")
         errs: list[str] = []
         checker404.check_failed.connect(lambda e: errs.append(e))
         with mock.patch(
@@ -498,45 +653,45 @@ class TestUpdater(unittest.TestCase):
             data_json = app_dir / "data.json"
             data_json.write_text('{"marker": "keep-me"}', encoding="utf-8")
 
-            (bin_dir / "amman-schedule.py").write_text("VER = '1.0.0'\n", encoding="utf-8")
-            (bin_dir / "amman-guard-helper.py").write_text("HELPER = '1.0.0'\n", encoding="utf-8")
-            (bin_dir / "scheduler_engine.py").write_text("ENGINE = '1.0.0'\n", encoding="utf-8")
-            os.chmod(bin_dir / "amman-schedule.py", 0o755)
-            os.chmod(bin_dir / "amman-guard-helper.py", 0o755)
+            (bin_dir / "miqat.py").write_text("VER = '2.0.0'\n", encoding="utf-8")
+            (bin_dir / "miqat-guard-helper.py").write_text("HELPER = '2.0.0'\n", encoding="utf-8")
+            (bin_dir / "scheduler_engine.py").write_text("ENGINE = '2.0.0'\n", encoding="utf-8")
+            os.chmod(bin_dir / "miqat.py", 0o755)
+            os.chmod(bin_dir / "miqat-guard-helper.py", 0o755)
             os.chmod(bin_dir / "scheduler_engine.py", 0o644)
 
             tar_path = root / "release.tar.gz"
             self._make_tarball(
                 tar_path,
                 {
-                    "amman-schedule.py": "VER = '1.1.0'\n",
-                    "amman-guard-helper.py": "HELPER = '1.1.0'\n",
-                    "scheduler_engine.py": "ENGINE = '1.1.0'\n",
+                    "miqat.py": "VER = '2.1.0'\n",
+                    "miqat-guard-helper.py": "HELPER = '2.1.0'\n",
+                    "scheduler_engine.py": "ENGINE = '2.1.0'\n",
                 },
             )
 
             installed, bdir = upd.install_from_tarball(
-                tar_path, bin_dir=bin_dir, backups_dir=backups_dir, current_version="1.0.0"
+                tar_path, bin_dir=bin_dir, backups_dir=backups_dir, current_version="2.0.0"
             )
-            self.assertEqual(set(installed), {"amman-schedule.py", "amman-guard-helper.py", "scheduler_engine.py"})
+            self.assertEqual(set(installed), {"miqat.py", "miqat-guard-helper.py", "scheduler_engine.py"})
             self.assertTrue(bdir.is_dir())
-            self.assertIn("1.1.0", (bin_dir / "amman-schedule.py").read_text(encoding="utf-8"))
-            self.assertIn("1.0.0", (bdir / "amman-schedule.py").read_text(encoding="utf-8"))
+            self.assertIn("2.1.0", (bin_dir / "miqat.py").read_text(encoding="utf-8"))
+            self.assertIn("2.0.0", (bdir / "miqat.py").read_text(encoding="utf-8"))
 
-            mode_main = stat.S_IMODE((bin_dir / "amman-schedule.py").stat().st_mode)
-            mode_helper = stat.S_IMODE((bin_dir / "amman-guard-helper.py").stat().st_mode)
+            mode_main = stat.S_IMODE((bin_dir / "miqat.py").stat().st_mode)
+            mode_helper = stat.S_IMODE((bin_dir / "miqat-guard-helper.py").stat().st_mode)
             mode_engine = stat.S_IMODE((bin_dir / "scheduler_engine.py").stat().st_mode)
             self.assertEqual(mode_main, 0o755)
             self.assertEqual(mode_helper, 0o755)
             self.assertEqual(mode_engine, 0o644)
             self.assertEqual(data_json.read_text(encoding="utf-8"), '{"marker": "keep-me"}')
 
-            # Rollback restores v1.0.0 cleanly and preserves executable bits
+            # Rollback restores v2.0.0 cleanly and preserves executable bits
             bname, restored = upd.rollback_last_update(bin_dir=bin_dir, backups_dir=backups_dir)
             self.assertEqual(bname, bdir.name)
-            self.assertIn("amman-schedule.py", restored)
-            self.assertIn("1.0.0", (bin_dir / "amman-schedule.py").read_text(encoding="utf-8"))
-            self.assertEqual(stat.S_IMODE((bin_dir / "amman-schedule.py").stat().st_mode), 0o755)
+            self.assertIn("miqat.py", restored)
+            self.assertIn("2.0.0", (bin_dir / "miqat.py").read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE((bin_dir / "miqat.py").stat().st_mode), 0o755)
             self.assertEqual(data_json.read_text(encoding="utf-8"), '{"marker": "keep-me"}')
 
     def test_broken_py_aborts_install_and_blocks_traversal(self):
@@ -547,20 +702,15 @@ class TestUpdater(unittest.TestCase):
             bin_dir = root / "bin"
             backups_dir = root / "backups"
             bin_dir.mkdir()
-            (bin_dir / "amman-schedule.py").write_text("VER = '1.0.0'\n", encoding="utf-8")
+            (bin_dir / "miqat.py").write_text("VER = '2.0.0'\n", encoding="utf-8")
 
             bad_tar = root / "bad.tar.gz"
-            self._make_tarball(
-                bad_tar,
-                {
-                    "amman-schedule.py": "def broken(:\n",
-                },
-            )
+            self._make_tarball(bad_tar, {"miqat.py": "def broken(:\n"})
             with self.assertRaises(py_compile.PyCompileError):
                 upd.install_from_tarball(bad_tar, bin_dir=bin_dir, backups_dir=backups_dir)
 
             # Original untouched and no backup created
-            self.assertEqual((bin_dir / "amman-schedule.py").read_text(encoding="utf-8"), "VER = '1.0.0'\n")
+            self.assertEqual((bin_dir / "miqat.py").read_text(encoding="utf-8"), "VER = '2.0.0'\n")
             self.assertFalse(upd.has_backup(backups_dir))
 
             # Path traversal entry rejected
@@ -647,6 +797,7 @@ class TestI18n(unittest.TestCase):
             lang_dict = i18n.TRANSLATIONS[code]
             missing = en_keys - set(lang_dict.keys())
             self.assertEqual(missing, set(), f"Language '{code}' missing keys: {missing}")
+            self.assertEqual(lang_dict["app_title"], "{city} — Miqat")
             for k, v in lang_dict.items():
                 self.assertTrue(isinstance(v, str) and v.strip(), f"Empty translation {code}.{k}")
 
@@ -670,7 +821,7 @@ class TestXGuardExtension(unittest.TestCase):
         import re
 
         with tempfile.TemporaryDirectory() as tmp:
-            ext_dir = Path(tmp) / "x-guard-extension"
+            ext_dir = Path(tmp) / "miqat-guard-extension"
             out = cb.install_x_guard_extension(mode="hide_post", target_dir=ext_dir, calm_levels=5)
             self.assertEqual(out, ext_dir)
 
@@ -698,6 +849,8 @@ class TestXGuardExtension(unittest.TestCase):
 
             manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["manifest_version"], 3)
+            self.assertEqual(manifest["name"], "Miqat Guard — X Sensitive Media Blocker & Calm Gate")
+            self.assertEqual(manifest["version"], "2.0.0")
             self.assertEqual(manifest["action"]["default_popup"], "popup.html")
             self.assertIn("storage", manifest["permissions"])
             self.assertIn("alarms", manifest["permissions"])
@@ -708,7 +861,7 @@ class TestXGuardExtension(unittest.TestCase):
             matches = manifest["content_scripts"][0]["matches"]
             self.assertIn("https://x.com/*", matches)
             self.assertIn("https://twitter.com/*", matches)
-            self.assertIn("gecko", manifest["browser_specific_settings"])
+            self.assertEqual(manifest["browser_specific_settings"]["gecko"]["id"], "miqat-guard@033a.github.io")
 
             # Strict MV3 CSP checks: zero inline <script> body & zero inline on*= handlers
             for html_name in ("popup.html", "calm_gate.html", "focus_blocked.html"):
@@ -748,7 +901,7 @@ class TestXGuardExtension(unittest.TestCase):
             cb.install_x_guard_extension(mode="replace_badge", target_dir=ext_dir)
             js_badge = (ext_dir / "content.js").read_text(encoding="utf-8")
             self.assertIn('const MODE = "replace_badge"', js_badge)
-            self.assertIn("Adult / Sensitive Media Blocked by Content Guard", js_badge)
+            self.assertIn("Adult / Sensitive Media Blocked by Miqat Guard", js_badge)
             status_badge = cb.get_x_guard_status(ext_dir)
             self.assertEqual(status_badge["mode"], "replace_badge")
 
@@ -933,7 +1086,7 @@ class TestBridgeServer(unittest.TestCase):
 
 
 class TestPackageExtension(unittest.TestCase):
-    def test_builds_chromium_and_firefox_zips_without_secrets(self):
+    def test_miqat_store_zips_and_gecko_id(self):
         import re
         import zipfile
 
@@ -954,6 +1107,8 @@ class TestPackageExtension(unittest.TestCase):
             )
             cr_zip = Path(result["chromium"])
             ff_zip = Path(result["firefox"])
+            self.assertEqual(cr_zip.name, "miqat-guard-chromium-v2.0.0.zip")
+            self.assertEqual(ff_zip.name, "miqat-guard-firefox-v2.0.0.zip")
             self.assertTrue(cr_zip.is_file())
             self.assertTrue(ff_zip.is_file())
 
@@ -975,12 +1130,15 @@ class TestPackageExtension(unittest.TestCase):
                                     self.assertEqual(m.group(2).strip(), "")
                     mf = json.loads(zf.read("manifest.json").decode("utf-8"))
                     self.assertEqual(mf["manifest_version"], 3)
+                    self.assertEqual(mf["name"], "Miqat Guard — X Sensitive Media Blocker & Calm Gate")
+                    self.assertEqual(mf["version"], "2.0.0")
                     if label == "chromium":
                         self.assertEqual(mf["background"], {"service_worker": "background.js"})
                         self.assertNotIn("browser_specific_settings", mf)
                     else:
                         self.assertEqual(mf["background"], {"scripts": ["background.js"]})
                         gecko = mf["browser_specific_settings"]["gecko"]
+                        self.assertEqual(gecko["id"], "miqat-guard@033a.github.io")
                         self.assertEqual(gecko["strict_min_version"], "121.0")
                         self.assertEqual(gecko["data_collection_permissions"]["required"], ["none"])
 
@@ -1017,7 +1175,7 @@ class TestOffscreenUISmoke(unittest.TestCase):
             self.assertEqual(emitted[0], date(2026, 6, 21))
 
             # Zero-rebuild update_now preserves card widget instances
-            prayers = AMMAN.calc_amman_solar_fallback(date(2026, 12, 21))
+            prayers = MIQAT.calc_amman_solar_fallback(date(2026, 12, 21))
             solved = se.solve_day(date(2026, 12, 21), prayers, se.default_tasks())
             tl = tu.PrayerTimelineWidget()
             tl.set_day(solved, {"done": {}, "notes": {}}, now_min=400)
@@ -1039,32 +1197,37 @@ class TestOffscreenUISmoke(unittest.TestCase):
     def test_full_app_smoke_with_temp_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            orig_data = AMMAN.DATA_FILE
-            orig_cache = AMMAN.CACHE_FILE
-            orig_app_dir = AMMAN.APP_DIR
-            AMMAN.APP_DIR = tmp_dir
-            AMMAN.DATA_FILE = tmp_dir / "data.json"
-            AMMAN.CACHE_FILE = tmp_dir / "prayer_cache.json"
+            orig_data = MIQAT.DATA_FILE
+            orig_cache = MIQAT.CACHE_FILE
+            orig_app_dir = MIQAT.APP_DIR
+            orig_legacy = MIQAT.LEGACY_APP_DIR
+            MIQAT.APP_DIR = tmp_dir
+            MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.DATA_FILE = tmp_dir / "data.json"
+            MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
             # Seed legacy data.json to verify migration on startup
-            AMMAN.DATA_FILE.write_text(
+            MIQAT.DATA_FILE.write_text(
                 json.dumps({
                     "days": {"2026-12-20": {"done": {"fajr": True}, "notes": {}, "reflection": "", "focus_min": 15}},
-                    "settings": {"pomo_work": 30, "bridge_port": 0},
+                    "settings": {"pomo_work": 30, "bridge_port": 0, "update_repo": "033A/amman-schedule"},
                 }),
                 encoding="utf-8",
             )
             win = None
             try:
                 with (
-                    mock.patch.object(AMMAN.GlobalPrayerFetcher, "start", lambda self: None),
-                    mock.patch.object(AMMAN.UpdateChecker, "start", lambda self: None),
-                    mock.patch.object(AMMAN.LocationAutoDetector, "start", lambda self: None),
-                    mock.patch.object(AMMAN.CitySearcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(MIQAT.LocationAutoDetector, "start", lambda self: None),
+                    mock.patch.object(MIQAT.CitySearcher, "start", lambda self: None),
                 ):
-                    win = AMMAN.AmmanScheduleApp()
+                    win = MIQAT.MiqatApp()
                     self.assertEqual(win.tabs.count(), 6)
                     self.assertIsNotNone(win.update_banner)
                     self.assertIsNotNone(win.txt_update_repo)
+                    self.assertEqual(win.txt_update_repo.text(), "033A/miqat")
+                    self.assertIn("Free Forever", win.lbl_tagline.text())
+                    self.assertIn("Open Source", win.lbl_tagline.text())
                     self.assertIsNotNone(win.chk_auto_update)
                     self.assertIsNotNone(win.btn_check_update)
                     self.assertIsNotNone(win.btn_rollback_update)
@@ -1088,7 +1251,7 @@ class TestOffscreenUISmoke(unittest.TestCase):
                         "city": "Berlin", "country": "Germany", "country_code": "DE",
                         "lat": 52.52, "lon": 13.405, "timezone": "Europe/Berlin", "method": 3,
                     })
-                    self.assertIn("Berlin", win.windowTitle())
+                    self.assertEqual(win.windowTitle(), "Berlin — Miqat")
                     i18n.set_language("ar")
                     i18n.apply_qt_layout_direction(win, "ar")
                     from PyQt6.QtCore import Qt
@@ -1117,10 +1280,11 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     dlg.close()
 
                     # Check migration persisted to temp data.json
-                    saved = json.loads(AMMAN.DATA_FILE.read_text(encoding="utf-8"))
+                    saved = json.loads(MIQAT.DATA_FILE.read_text(encoding="utf-8"))
                     self.assertIn("tasks", saved)
                     self.assertIn("content_guard", saved)
                     self.assertIn("2026-12-20", saved["days"])
+                    self.assertEqual(saved["settings"]["update_repo"], "033A/miqat")
             finally:
                 if win is not None:
                     win.stop_background_threads()
@@ -1131,9 +1295,10 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     win.close()
                     win.deleteLater()
                 self.app.processEvents()
-                AMMAN.APP_DIR = orig_app_dir
-                AMMAN.DATA_FILE = orig_data
-                AMMAN.CACHE_FILE = orig_cache
+                MIQAT.APP_DIR = orig_app_dir
+                MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.DATA_FILE = orig_data
+                MIQAT.CACHE_FILE = orig_cache
 
     def test_stop_background_threads_detaches_slow_thread_without_abort(self):
         import time as _time
@@ -1145,13 +1310,15 @@ class TestOffscreenUISmoke(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            orig_data = AMMAN.DATA_FILE
-            orig_cache = AMMAN.CACHE_FILE
-            orig_app_dir = AMMAN.APP_DIR
-            AMMAN.APP_DIR = tmp_dir
-            AMMAN.DATA_FILE = tmp_dir / "data.json"
-            AMMAN.CACHE_FILE = tmp_dir / "prayer_cache.json"
-            AMMAN.DATA_FILE.write_text(
+            orig_data = MIQAT.DATA_FILE
+            orig_cache = MIQAT.CACHE_FILE
+            orig_app_dir = MIQAT.APP_DIR
+            orig_legacy = MIQAT.LEGACY_APP_DIR
+            MIQAT.APP_DIR = tmp_dir
+            MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.DATA_FILE = tmp_dir / "data.json"
+            MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
+            MIQAT.DATA_FILE.write_text(
                 json.dumps({"days": {}, "settings": {"bridge_port": 0}}),
                 encoding="utf-8",
             )
@@ -1159,19 +1326,19 @@ class TestOffscreenUISmoke(unittest.TestCase):
             dummy = None
             try:
                 with (
-                    mock.patch.object(AMMAN.GlobalPrayerFetcher, "start", lambda self: None),
-                    mock.patch.object(AMMAN.UpdateChecker, "start", lambda self: None),
-                    mock.patch.object(AMMAN.LocationAutoDetector, "start", lambda self: None),
-                    mock.patch.object(AMMAN.CitySearcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(MIQAT.LocationAutoDetector, "start", lambda self: None),
+                    mock.patch.object(MIQAT.CitySearcher, "start", lambda self: None),
                 ):
-                    win = AMMAN.AmmanScheduleApp()
+                    win = MIQAT.MiqatApp()
                 dummy = _SlowThread(parent=win)
                 win._track_thread(dummy, "_fetch_thread")
                 dummy.start()
 
                 win.stop_background_threads(timeout_ms=30)
                 if dummy.isRunning():
-                    self.assertIn(dummy, AMMAN._DETACHED_BG_THREADS)
+                    self.assertIn(dummy, MIQAT._DETACHED_BG_THREADS)
                 win.bridge_server.stop()
                 win.guard_tab.shutdown()
                 win.tray.hide()
@@ -1183,7 +1350,7 @@ class TestOffscreenUISmoke(unittest.TestCase):
 
                 self.assertTrue(dummy.wait(1500))
                 self.app.processEvents()
-                self.assertNotIn(dummy, AMMAN._DETACHED_BG_THREADS)
+                self.assertNotIn(dummy, MIQAT._DETACHED_BG_THREADS)
             finally:
                 if dummy is not None and dummy.isRunning():
                     dummy.wait(1500)
@@ -1196,9 +1363,10 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     win.close()
                     win.deleteLater()
                 self.app.processEvents()
-                AMMAN.APP_DIR = orig_app_dir
-                AMMAN.DATA_FILE = orig_data
-                AMMAN.CACHE_FILE = orig_cache
+                MIQAT.APP_DIR = orig_app_dir
+                MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.DATA_FILE = orig_data
+                MIQAT.CACHE_FILE = orig_cache
 
 
 if __name__ == "__main__":

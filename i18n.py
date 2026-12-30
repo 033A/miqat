@@ -26,7 +26,7 @@ _ACTIVE_LANGUAGE: str = "en"
 TRANSLATIONS: dict[str, dict[str, str]] = {
     "en": {
         # App / Hero / Mini timer
-        "app_title": "{city} — Prayer-Anchored Schedule",
+        "app_title": "{city} — Miqat",
         "hero_loading": "Loading schedule...",
         "hero_now": "NOW: {title}  ({rem}m left)",
         "hero_now_free": "NOW: Free / Transition Window",
@@ -146,7 +146,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "ar": {
         # App / Hero / Mini timer
-        "app_title": "{city} — جدول مرتبط بمواقيت الصلاة",
+        "app_title": "{city} — Miqat",
         "hero_loading": "جارٍ تحميل الجدول...",
         "hero_now": "الآن: {title}  (متبقٍ {rem} د)",
         "hero_now_free": "الآن: وقت حر / استراحة انتقالية",
@@ -266,7 +266,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "de": {
         # App / Hero / Mini timer
-        "app_title": "{city} — Gebetsorientierter Zeitplan",
+        "app_title": "{city} — Miqat",
         "hero_loading": "Zeitplan wird geladen...",
         "hero_now": "JETZT: {title}  (noch {rem} Min.)",
         "hero_now_free": "JETZT: Freie Zeit / Übergang",
@@ -386,7 +386,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "tr": {
         # App / Hero / Mini timer
-        "app_title": "{city} — Namaz Odaklı Günlük Plan",
+        "app_title": "{city} — Miqat",
         "hero_loading": "Plan yükleniyor...",
         "hero_now": "ŞİMDİ: {title}  ({rem} dk kaldı)",
         "hero_now_free": "ŞİMDİ: Serbest / Geçiş Zamanı",
@@ -506,7 +506,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "fr": {
         # App / Hero / Mini timer
-        "app_title": "{city} — Planning calé sur les prières",
+        "app_title": "{city} — Miqat",
         "hero_loading": "Chargement du planning...",
         "hero_now": "MAINTENANT : {title}  ({rem} min restantes)",
         "hero_now_free": "MAINTENANT : Temps libre / Transition",
@@ -626,7 +626,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "id": {
         # App / Hero / Mini timer
-        "app_title": "{city} — Jadwal Berbasis Waktu Salat",
+        "app_title": "{city} — Miqat",
         "hero_loading": "Memuat jadwal...",
         "hero_now": "SEKARANG: {title}  (sisa {rem} mnt)",
         "hero_now_free": "SEKARANG: Waktu Luang / Transisi",
@@ -746,7 +746,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "ur": {
         # App / Hero / Mini timer
-        "app_title": "{city} — نماز سے منسلک یومیہ شیڈول",
+        "app_title": "{city} — Miqat",
         "hero_loading": "شیڈول لوڈ ہو رہا ہے...",
         "hero_now": "ابھی: {title}  ({rem} منٹ باقی)",
         "hero_now_free": "ابھی: فارغ وقت / درمیانی وقفہ",

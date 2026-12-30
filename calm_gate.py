@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Calm Gate: soothing color-and-sound cognitive cool-down dialog.
+"""Miqat Calm Gate: soothing color-and-sound cognitive cool-down dialog.
 
 Uses only Python stdlib and PyQt6.
   - Synthesizes & caches 7 warm pentatonic/wooden .wav tones
@@ -34,7 +34,7 @@ RESULT_CANCEL = 0
 RESULT_UNLOCK = 1
 RESULT_KEPT_GUARD = 2
 
-CALM_SOUNDS_DIR = Path.home() / ".local" / "share" / "amman-schedule" / "calm_sounds"
+CALM_SOUNDS_DIR = Path.home() / ".local" / "share" / "miqat" / "calm_sounds"
 
 # Low-stimulation calming pads + pentatonic bell frequencies
 CALM_PADS: tuple[dict, ...] = (

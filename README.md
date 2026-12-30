@@ -1,6 +1,10 @@
-# Prayer-Anchored Schedule (`amman-schedule`)
+# Miqat
 
-A native **PyQt6** desktop scheduler for Linux that shifts your daily routine automatically with prayer times across the seasons—while keeping fixed commitments (like university or work) pinned in place.
+**Free Forever · Open Source · Zero Tracking**
+
+*Prayer-Anchored Focus & Content Guard for Linux*
+
+Miqat is a native **PyQt6** desktop scheduler that shifts your daily routine automatically with prayer times across the seasons—while keeping fixed commitments (like university or work) pinned in place. It includes a prayer-aware Focus Timer, KWin Pre-Lock Workspaces, a 3-layer Content Guard with Calm Gate, and an optional local-only browser extension.
 
 Zero external Python dependencies beyond PyQt6.
 
@@ -16,35 +20,60 @@ Zero external Python dependencies beyond PyQt6.
 - **3-Layer Content Guard + Calm Gate**:
   - *Layer 1*: Family-safe DNS (`1.1.1.3` / CleanBrowsing via `nmcli`) + managed `/etc/hosts` blocklist via `pkexec`, with live leak and browser DoH detection.
   - *Layer 2*: Active KWin window-caption guard with strict cooldown unlock.
-  - *Layer 3*: Bundled **Manifest V3 X/Twitter Sensitive Media Guard** browser extension (hides/replaces adult media overlays and removes the "Show" button) with a secure `127.0.0.1` desktop bridge for Focus-Tab blocking, live prayer status, and Strict Cooldown sync.
+  - *Layer 3*: Bundled **Manifest V3 Miqat Guard** browser extension (v2.0.0 — hides/replaces sensitive media overlays on X/Twitter and removes the "Show" button) with an opt-in, token-authenticated `127.0.0.1:48731` desktop bridge for Focus-Tab blocking, live prayer status, and Strict Cooldown sync.
   - *Calm Gate*: Soothing 4-2-6 breathing + slow pentatonic color-tone cool-down challenge (native Qt6 + Web Audio in the browser extension) required before weakening protection, tracking **Urges Overcome**.
-- **In-App Auto-Updater**: Checks GitHub Releases, verifies new modules with `py_compile` before swapping, creates automatic backups, and supports 1-click rollback without touching `data.json`.
+- **In-App Auto-Updater with Rollback**: Checks GitHub Releases (`033A/miqat`), verifies new modules with `py_compile` before swapping, creates automatic backups, and supports 1-click rollback without touching your user data.
 
 ---
 
 ## Quick Install (Linux)
 
-~~~bash
-curl -fsSL https://raw.githubusercontent.com/033A/amman-schedule/main/install.sh | bash
-~~~
+```bash
+curl -fsSL https://raw.githubusercontent.com/033A/miqat/main/install.sh | bash
+```
 
 Supports **Fedora (`dnf`)**, **Ubuntu / Debian (`apt`)**, **Arch (`pacman`)**, and **openSUSE (`zypper`)**.
 
-### X Guard Browser Extension
+### Miqat Guard Browser Extension (v2.0.0)
 
-Pre-built Manifest V3 packages (`x-guard-chromium-*.zip` for Chrome/Edge/Brave and `x-guard-firefox-*.zip` for Firefox) are attached to every [GitHub Release](https://github.com/033A/amman-schedule/releases/latest), or can be generated directly inside **🛡️ Content Guard → Generate / Update Extension**.
+Pre-built Manifest V3 packages are attached to every [GitHub Release](https://github.com/033A/miqat/releases/latest), or can be generated directly inside **🛡️ Content Guard → Generate / Update Extension**:
+
+- **Chrome / Edge / Brave / Chromium**: `miqat-guard-chromium-v2.0.0.zip`
+- **Firefox**: `miqat-guard-firefox-v2.0.0.zip`
+
+The extension works standalone with zero tracking and never phones home. See [`PRIVACY.md`](PRIVACY.md) for the full store-ready privacy policy.
 
 ---
 
 ## Usage
 
-~~~bash
-~/.local/bin/amman-schedule.py
-~~~
+```bash
+~/.local/bin/miqat.py
+```
+
+---
+
+## Migrating from `amman-schedule`
+
+Upgrading from the legacy `amman-schedule` name is **zero-data-loss**:
+
+- Your existing schedule, history, notes, streaks, and settings are never deleted or overwritten by `install.sh`.
+- If `~/.local/share/amman-schedule/` already exists, Miqat preserves and migrates your existing data automatically.
+- `install.sh` replaces legacy desktop launchers (`amman-schedule.desktop`) with `miqat.desktop` while leaving your data directories untouched.
+
+---
+
+## Privacy
+
+Miqat and the Miqat Guard browser extension collect **zero** personal data, analytics, or telemetry. Read the full policy in [`PRIVACY.md`](PRIVACY.md).
+
+---
 
 ## Uninstall
 
-~~~bash
-rm -f ~/.local/bin/{amman-schedule.py,focus_lock.py,scheduler_engine.py,timeline_ui.py,content_blocker.py,amman-guard-helper.py,updater.py,location_prayer.py,i18n.py,calm_gate.py,bridge_server.py,package_extension.py}
-rm -f ~/.local/share/applications/amman-schedule.desktop ~/.config/autostart/amman-schedule.desktop
-~~~
+```bash
+rm -f ~/.local/bin/{miqat.py,focus_lock.py,scheduler_engine.py,timeline_ui.py,content_blocker.py,miqat-guard-helper.py,updater.py,location_prayer.py,i18n.py,calm_gate.py,bridge_server.py,package_extension.py}
+rm -f ~/.local/share/applications/miqat.desktop ~/.config/autostart/miqat.desktop
+```
+
+User data under `~/.local/share/miqat/` (and any legacy `~/.local/share/amman-schedule/`) is left intact unless you delete it manually.

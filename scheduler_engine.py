@@ -1,4 +1,4 @@
-"""Dynamic Task & Recommendation Engine for Amman Schedule.
+"""Dynamic Task & Recommendation Engine for Miqat.
 
 Stdlib-only scheduler that solves daily blocks around prayer times, detects
 collisions and unplaced window tasks, and generates actionable schedule
@@ -147,7 +147,7 @@ def _make_task(
 
 
 def default_tasks() -> list[dict[str, Any]]:
-    """Seed the default Amman schedule tasks preserving historical block IDs."""
+    """Seed the default Miqat tasks preserving historical block IDs."""
     return [
         _make_task(
             id="tahajjud",
