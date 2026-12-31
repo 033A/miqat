@@ -375,6 +375,15 @@ def _on_detached_thread_finished(thr: QThread) -> None:
         pass
 
 
+def _is_thread_running(thr: QThread | None) -> bool:
+    if thr is None:
+        return False
+    try:
+        return bool(thr.isRunning())
+    except RuntimeError:
+        return False
+
+
 class MiqatApp(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -652,7 +661,7 @@ class MiqatApp(QMainWindow):
         ckey = prayer_cache_key(d, loc)
         if ckey in self.prayer_cache:
             return
-        if self._fetch_thread is not None and self._fetch_thread.isRunning():
+        if _is_thread_running(self._fetch_thread):
             self._pending_fetch_date = d
             return
         thr = GlobalPrayerFetcher(d, loc, parent=self)
@@ -2289,7 +2298,7 @@ class MiqatApp(QMainWindow):
     def _autodetect_location(self):
         if self._shutting_down or self._force_quit:
             return
-        if self._loc_detector is not None and self._loc_detector.isRunning():
+        if _is_thread_running(self._loc_detector):
             return
         self.btn_autodetect_loc.setEnabled(False)
         self.lbl_loc_status.setStyleSheet("color: #38bdf8; font-size: 11.5px;")
@@ -2314,7 +2323,7 @@ class MiqatApp(QMainWindow):
         query = self.txt_city_search.text().strip()
         if not query:
             return
-        if self._city_searcher is not None and self._city_searcher.isRunning():
+        if _is_thread_running(self._city_searcher):
             return
         self.btn_city_search.setEnabled(False)
         self.lbl_loc_status.setStyleSheet("color: #38bdf8; font-size: 11.5px;")
@@ -2391,9 +2400,9 @@ class MiqatApp(QMainWindow):
     def _check_for_updates(self, silent: bool = False):
         if self._shutting_down or self._force_quit:
             return
-        if self._update_checker is not None and self._update_checker.isRunning():
+        if _is_thread_running(self._update_checker):
             return
-        if self._update_installer is not None and self._update_installer.isRunning():
+        if _is_thread_running(self._update_installer):
             return
 
         repo = self.data["settings"].get("update_repo") or DEFAULT_GITHUB_REPO
@@ -2415,7 +2424,7 @@ class MiqatApp(QMainWindow):
 
     def _cleanup_update_checker(self):
         self.btn_check_update.setEnabled(True)
-        if self._update_checker is not None and not self._update_checker.isRunning():
+        if self._update_checker is not None and not _is_thread_running(self._update_checker):
             self._update_checker = None
 
     def _on_update_available(self, rel: ReleaseInfo):
@@ -2445,7 +2454,7 @@ class MiqatApp(QMainWindow):
     def _start_update_install(self, rel: ReleaseInfo):
         if self._shutting_down or self._force_quit:
             return
-        if self._update_installer is not None and self._update_installer.isRunning():
+        if _is_thread_running(self._update_installer):
             return
         self.btn_check_update.setEnabled(False)
         self.btn_rollback_update.setEnabled(False)

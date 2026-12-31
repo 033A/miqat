@@ -290,7 +290,11 @@ def create_miqat_app_icon() -> QIcon:
 
 def export_app_icon_svg(target_path: Path | None = None) -> Path:
     """Write the scalable Miqat SVG app icon to hicolor icons dir (or target_path)."""
-    out = Path(target_path) if target_path is not None else DEFAULT_APP_ICON_PATH
+    out = (
+        Path(target_path)
+        if target_path is not None
+        else Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "miqat.svg"
+    )
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(MIQAT_APP_ICON_SVG, encoding="utf-8")
     return out

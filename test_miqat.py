@@ -1606,12 +1606,16 @@ class TestOffscreenUISmoke(unittest.TestCase):
                 MIQAT.CACHE_FILE = orig_cache
 
     def test_stop_background_threads_detaches_slow_thread_without_abort(self):
-        import time as _time
-        from PyQt6.QtCore import QThread
+        import threading
+        from PyQt6.QtCore import QEvent, QThread
+
+        started_evt = threading.Event()
+        release_evt = threading.Event()
 
         class _SlowThread(QThread):
             def run(self):
-                _time.sleep(0.15)
+                started_evt.set()
+                release_evt.wait(timeout=3.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -1642,10 +1646,11 @@ class TestOffscreenUISmoke(unittest.TestCase):
                 dummy = _SlowThread(parent=win)
                 win._track_thread(dummy, "_fetch_thread")
                 dummy.start()
+                self.assertTrue(started_evt.wait(timeout=2.0))
 
                 win.stop_background_threads(timeout_ms=30)
-                if dummy.isRunning():
-                    self.assertIn(dummy, MIQAT._DETACHED_BG_THREADS)
+                self.assertIn(dummy, MIQAT._DETACHED_BG_THREADS)
+                win.game_guard.shutdown()
                 win.bridge_server.stop()
                 win.guard_tab.shutdown()
                 win.tray.hide()
@@ -1655,12 +1660,21 @@ class TestOffscreenUISmoke(unittest.TestCase):
                 win = None
                 self.app.processEvents()
 
+                self.assertIn(dummy, MIQAT._DETACHED_BG_THREADS)
+                release_evt.set()
                 self.assertTrue(dummy.wait(1500))
+                self.app.processEvents()
+                self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
                 self.app.processEvents()
                 self.assertNotIn(dummy, MIQAT._DETACHED_BG_THREADS)
             finally:
-                if dummy is not None and dummy.isRunning():
-                    dummy.wait(1500)
+                release_evt.set()
+                if dummy is not None:
+                    try:
+                        if dummy.isRunning():
+                            dummy.wait(1500)
+                    except RuntimeError:
+                        pass
                 if win is not None:
                     win.stop_background_threads()
                     win.game_guard.shutdown()
