@@ -57,6 +57,7 @@ MANAGED_MODULES: tuple[str, ...] = (
     "bridge_server.py",
     "package_extension.py",
     "game_guard.py",
+    "ui_theme.py",
 )
 EXECUTABLE_MODULES: frozenset[str] = frozenset({
     "miqat.py",
@@ -533,15 +534,15 @@ class UpdateBanner(QFrame):
         self.setStyleSheet(
             """
             QFrame#updateBanner {
-                background-color: #112438;
-                border: 1px solid #0ea5e9;
-                border-left: 4px solid #38bdf8;
-                border-radius: 8px;
+                background-color: #124E35;
+                border: 1px solid rgba(0, 229, 153, 0.45);
+                border-left: 4px solid #E6C252;
+                border-radius: 12px;
             }
             QLabel {
                 background: transparent;
                 border: none;
-                color: #e0f2fe;
+                color: #F8FAFC;
                 font-size: 12.5px;
                 font-weight: 700;
             }

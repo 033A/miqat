@@ -1034,19 +1034,19 @@ class GameGuardController(QObject):
 
 _BADGE_STYLES: dict[str, str] = {
     "muted": (
-        "background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; "
+        "background-color: #212A3C; color: #94A3B8; border: 1px solid rgba(255, 255, 255, 0.10); "
         "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
     ),
     "ok": (
-        "background-color: #063b2d; color: #a7f3d0; border: 1px solid #10b981; "
+        "background-color: #124E35; color: #00E599; border: 1px solid rgba(0, 229, 153, 0.55); "
         "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
     ),
     "warn": (
-        "background-color: #3a2308; color: #fde68a; border: 1px solid #f59e0b; "
+        "background-color: rgba(245, 158, 11, 0.12); color: #FCD34D; border: 1px solid #F59E0B; "
         "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
     ),
     "danger": (
-        "background-color: #3b1116; color: #fecaca; border: 1px solid #ef4444; "
+        "background-color: rgba(239, 68, 68, 0.14); color: #FCA5A5; border: 1px solid #EF4444; "
         "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
     ),
 }
@@ -1082,7 +1082,7 @@ class GameGuardCard(QFrame):
         header = QHBoxLayout()
         header.setSpacing(8)
         title = QLabel("🎮 Game Guard — Steam & Epic Games Blocker / Regulator")
-        title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 14px;")
+        title.setStyleSheet("font-weight: 800; color: #E6C252; font-size: 14px;")
         header.addWidget(title, 1)
 
         self.lbl_status_badge = QLabel("Off")
@@ -1206,8 +1206,8 @@ class GameGuardCard(QFrame):
         self.dry_run_banner = QFrame()
         self.dry_run_banner.setObjectName("gameGuardDryRunBanner")
         self.dry_run_banner.setStyleSheet(
-            "QFrame#gameGuardDryRunBanner { background-color: #141c28; "
-            "border: 1px solid #263246; border-radius: 8px; }"
+            "QFrame#gameGuardDryRunBanner { background-color: #212A3C; "
+            "border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; }"
         )
         dr_lay = QVBoxLayout(self.dry_run_banner)
         dr_lay.setContentsMargins(10, 7, 10, 7)

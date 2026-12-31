@@ -228,25 +228,25 @@ class _BreathCanvas(QWidget):
         max_r = min(w, h) * 0.44
         radius = max_r * self._scale
 
-        # Outer soft aura
+        # Outer soft Aurora Mint -> Gold aura
         grad_outer = QRadialGradient(center, radius * 1.38)
-        grad_outer.setColorAt(0.0, QColor(56, 178, 172, 95))
-        grad_outer.setColorAt(0.55, QColor(59, 76, 139, 55))
-        grad_outer.setColorAt(1.0, QColor(14, 19, 27, 0))
+        grad_outer.setColorAt(0.0, QColor(0, 229, 153, 95))
+        grad_outer.setColorAt(0.55, QColor(230, 194, 82, 42))
+        grad_outer.setColorAt(1.0, QColor(17, 22, 34, 0))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(grad_outer)
         painter.drawEllipse(center, radius * 1.38, radius * 1.38)
 
-        # Core glowing orb
+        # Core glowing orb (Deep Jade -> Nocturnal Emerald)
         grad_core = QRadialGradient(center, radius)
-        grad_core.setColorAt(0.0, QColor("#2a7b88"))
-        grad_core.setColorAt(0.65, QColor("#1f5670"))
-        grad_core.setColorAt(1.0, QColor("#283661"))
+        grad_core.setColorAt(0.0, QColor("#166343"))
+        grad_core.setColorAt(0.65, QColor("#124E35"))
+        grad_core.setColorAt(1.0, QColor("#093624"))
         painter.setBrush(grad_core)
         painter.drawEllipse(center, radius, radius)
 
-        # Subtle ring
-        painter.setPen(QColor(110, 210, 205, 135))
+        # Crisp Aurora Mint ring
+        painter.setPen(QColor(0, 229, 153, 175))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(center, radius, radius)
 
@@ -314,12 +314,12 @@ class CalmGateDialog(QDialog):
         self.setMinimumSize(540, 480)
         self.setStyleSheet(
             """
-            QDialog { background-color: #0e131b; color: #e5e9f0; }
-            QLabel { background: transparent; border: none; color: #e5e9f0; }
+            QDialog { background-color: #111622; color: #F8FAFC; }
+            QLabel { background: transparent; border: none; color: #F8FAFC; }
             QFrame#calmCard {
-                background-color: #141c28;
-                border: 1px solid #243247;
-                border-radius: 12px;
+                background-color: #1A2130;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 14px;
             }
             """
         )

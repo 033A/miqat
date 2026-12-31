@@ -72,11 +72,32 @@ from scheduler_engine import (
     solve_day,
 )
 from timeline_ui import (
+    CalmGateBentoCard,
+    CelestialPrayerArcWidget,
     CollisionBanner,
+    GameGuardBentoCard,
     PrayerTimelineWidget,
     RecommendationBanner,
     SeasonPreviewBar,
+    ShortsRegulatorBentoCard,
     TaskEditorDialog,
+)
+from ui_theme import (
+    COL_CARD_BG,
+    COL_GOLD,
+    COL_MINT,
+    COL_SIDEBAR,
+    COL_TEXT,
+    COL_TEXT_MUTED,
+    COL_TEXT_SEC,
+    COL_TILE_BG,
+    MIQAT_APP_ICON_SVG,
+    build_app_qss,
+    create_miqat_app_icon,
+    export_app_icon_svg,
+    get_icon,
+    get_pixmap,
+    render_svg_pixmap,
 )
 from updater import (
     APP_VERSION,
@@ -93,6 +114,7 @@ from updater import (
 from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -109,6 +131,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QSystemTrayIcon,
     QTabWidget,
     QTextEdit,
@@ -150,170 +173,7 @@ DEFAULT_SETTINGS = {
     "location": dict(DEFAULT_LOCATION),
 }
 
-QSS = """
-QMainWindow, QWidget {
-    background-color: #0e131b;
-    color: #e5e9f0;
-    font-family: "Noto Sans", "Inter", sans-serif;
-    font-size: 13px;
-}
-QTabWidget::pane {
-    border: 1px solid #263246;
-    border-radius: 10px;
-    background: #121824;
-    padding: 6px;
-}
-QTabBar::tab {
-    background: #151c28;
-    color: #94a3b8;
-    padding: 7px 14px;
-    margin-right: 4px;
-    border: 1px solid transparent;
-    border-bottom: none;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
-    font-weight: 600;
-    font-size: 12.5px;
-}
-QTabBar::tab:hover {
-    background: #1b2434;
-    color: #e2e8f0;
-}
-QTabBar::tab:selected {
-    background: #1e2a3d;
-    color: #38bdf8;
-    border-color: #263246;
-    border-bottom: 2px solid #38bdf8;
-}
-QFrame#card {
-    background-color: #151c28;
-    border: 1px solid #263246;
-    border-radius: 10px;
-}
-QFrame#activeCard {
-    background-color: #1a283d;
-    border: 1.5px solid #38bdf8;
-    border-radius: 10px;
-}
-QFrame#heroCard {
-    background-color: #131d2c;
-    border: 1px solid #263850;
-    border-radius: 10px;
-}
-QPushButton {
-    background-color: #1b2434;
-    color: #e2e8f0;
-    border: 1px solid #2d3c54;
-    border-radius: 7px;
-    padding: 5px 11px;
-    font-weight: 600;
-    font-size: 12.5px;
-}
-QPushButton:hover {
-    background-color: #243147;
-    border-color: #415575;
-}
-QPushButton:pressed {
-    background-color: #162030;
-}
-QPushButton:disabled {
-    background-color: #141a24;
-    color: #64748b;
-    border-color: #222c3c;
-}
-QPushButton#primary {
-    background-color: #0284c7;
-    border-color: #0ea5e9;
-    color: #ffffff;
-}
-QPushButton#primary:hover {
-    background-color: #0369a1;
-}
-QPushButton#primary:disabled {
-    background-color: #13394f;
-    border-color: #1d4e6b;
-    color: #94a3b8;
-}
-QPushButton#accent {
-    background-color: #059669;
-    border-color: #10b981;
-    color: #ffffff;
-}
-QPushButton#accent:hover {
-    background-color: #047857;
-}
-QPushButton#warn {
-    background-color: #b45309;
-    border-color: #f59e0b;
-    color: #ffffff;
-}
-QPushButton#warn:hover {
-    background-color: #92400e;
-}
-QLineEdit, QTextEdit, QSpinBox, QComboBox {
-    background-color: #0e131b;
-    color: #e2e8f0;
-    border: 1px solid #263246;
-    border-radius: 6px;
-    padding: 4px 8px;
-}
-QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QComboBox:focus {
-    border-color: #38bdf8;
-}
-QComboBox::drop-down {
-    border: none;
-    width: 18px;
-}
-QProgressBar {
-    background-color: #1b2434;
-    border: none;
-    border-radius: 2px;
-    max-height: 4px;
-    min-height: 4px;
-    text-align: center;
-}
-QProgressBar::chunk {
-    background-color: #38bdf8;
-    border-radius: 2px;
-}
-QScrollArea {
-    border: none;
-    background: transparent;
-}
-QScrollBar:vertical {
-    background: transparent;
-    width: 8px;
-    margin: 2px 0;
-}
-QScrollBar::handle:vertical {
-    background: #2b384e;
-    border-radius: 4px;
-    min-height: 28px;
-}
-QScrollBar::handle:vertical:hover {
-    background: #3d506e;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-}
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-    background: transparent;
-}
-QCheckBox {
-    spacing: 7px;
-}
-QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
-    border-radius: 4px;
-    border: 1.5px solid #475569;
-    background: #0e131b;
-}
-QCheckBox::indicator:checked {
-    background: #10b981;
-    border-color: #10b981;
-}
-"""
+QSS = build_app_qss()
 
 
 # ---------------------------------------------------------------------------
@@ -474,20 +334,7 @@ def build_schedule(d: date, prayers: dict[str, int], day_mode: str = "auto") -> 
 # ---------------------------------------------------------------------------
 
 def create_app_icon() -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setBrush(QColor("#0f172a"))
-    p.setPen(QColor("#38bdf8"))
-    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#38bdf8"))
-    p.drawEllipse(16, 14, 34, 34)
-    p.setBrush(QColor("#0f172a"))
-    p.drawEllipse(25, 11, 30, 30)
-    p.end()
-    return QIcon(pm)
+    return create_miqat_app_icon()
 
 
 # ---------------------------------------------------------------------------
@@ -740,6 +587,8 @@ class MiqatApp(QMainWindow):
             self._startup_update_timer.stop()
         if hasattr(self, "season_bar") and hasattr(self.season_bar, "_debounce_timer"):
             self.season_bar._debounce_timer.stop()
+        if hasattr(self, "bento_calm_gate"):
+            self.bento_calm_gate.stop_animation()
 
         threads: list[QThread] = []
         seen: set[int] = set()
@@ -847,9 +696,89 @@ class MiqatApp(QMainWindow):
     def _build_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
-        main = QVBoxLayout(root)
-        main.setContentsMargins(10, 8, 10, 8)
-        main.setSpacing(6)
+        shell = QHBoxLayout(root)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+
+        # ---- Left Navigation Sidebar (210px, Nocturnal Emerald #093624) ----
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(210)
+        sl = QVBoxLayout(sidebar)
+        sl.setContentsMargins(14, 16, 14, 14)
+        sl.setSpacing(6)
+
+        # Brand emblem + wordmark
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        emblem = QLabel()
+        emblem.setPixmap(render_svg_pixmap(MIQAT_APP_ICON_SVG, 36))
+        emblem.setFixedSize(36, 36)
+        brand_row.addWidget(emblem)
+
+        brand_col = QVBoxLayout()
+        brand_col.setSpacing(0)
+        lbl_brand = QLabel("MIQAT")
+        lbl_brand.setStyleSheet(
+            f"color: {COL_GOLD}; font-size: 19px; font-weight: 900; letter-spacing: 2px;"
+        )
+        lbl_ver = QLabel(f"v{APP_VERSION}")
+        lbl_ver.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 10px; font-weight: 600;")
+        brand_col.addWidget(lbl_brand)
+        brand_col.addWidget(lbl_ver)
+        brand_row.addLayout(brand_col)
+        brand_row.addStretch()
+        sl.addLayout(brand_row)
+        sl.addSpacing(12)
+
+        # 6 navigation items with duotone SVG icons & active gold dot
+        nav_specs = (
+            ("Timeline", "timeline"),
+            ("Focus Lock", "focus_lock"),
+            ("Content Guard", "content_guard"),
+            ("Game Guard", "game_guard"),
+            ("Shorts Regulator", "shorts_regulator"),
+            ("Settings", "settings"),
+        )
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+        self._nav_buttons: list[QPushButton] = []
+        for idx, (label, icon_name) in enumerate(nav_specs):
+            btn = QPushButton(f"  {label}")
+            btn.setObjectName("navBtn")
+            btn.setCheckable(True)
+            btn.setIcon(get_icon(icon_name, size=19))
+            btn.setIconSize(btn.iconSize().expandedTo(emblem.size() * 0.54))
+            btn.setFixedHeight(38)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._nav_group.addButton(btn, idx)
+            self._nav_buttons.append(btn)
+            sl.addWidget(btn)
+
+        sl.addStretch()
+
+        # Sidebar footer: live bridge status & urges counter
+        footer = QFrame()
+        footer.setObjectName("sidebarFooter")
+        fl = QVBoxLayout(footer)
+        fl.setContentsMargins(10, 8, 10, 8)
+        fl.setSpacing(3)
+
+        self.lbl_sidebar_bridge = QLabel("● Bridge Active")
+        self.lbl_sidebar_bridge.setStyleSheet(f"color: {COL_MINT}; font-size: 10.5px; font-weight: 700;")
+        self.lbl_sidebar_urges = QLabel("Urges Overcome: 0")
+        self.lbl_sidebar_urges.setStyleSheet(f"color: {COL_GOLD}; font-size: 10.5px; font-weight: 700;")
+        fl.addWidget(self.lbl_sidebar_bridge)
+        fl.addWidget(self.lbl_sidebar_urges)
+        sl.addWidget(footer)
+        shell.addWidget(sidebar)
+
+        # ---- Right Main Content Stage (#111622) ----
+        stage = QWidget()
+        main = QVBoxLayout(stage)
+        main.setContentsMargins(14, 12, 14, 12)
+        main.setSpacing(10)
+        shell.addWidget(stage, 1)
 
         # Update Available Banner (hidden until a newer GitHub release is found)
         self.update_banner = UpdateBanner()
@@ -858,102 +787,183 @@ class MiqatApp(QMainWindow):
         self.update_banner.dismissed.connect(self.update_banner.hide)
         main.addWidget(self.update_banner)
 
-        # Slim single-row Now & Next Hero Banner
-        hero = QFrame()
-        hero.setObjectName("heroCard")
-        hero.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        hl = QVBoxLayout(hero)
-        hl.setContentsMargins(10, 6, 10, 6)
-        hl.setSpacing(4)
-
-        top_row = QHBoxLayout()
-        top_row.setSpacing(10)
-        self.lbl_now = QLabel("Loading Miqat schedule...")
-        self.lbl_now.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #f8fafc; background: transparent; border: none;")
-        self.lbl_next = QLabel("")
-        self.lbl_next.setStyleSheet("font-size: 12px; color: #38bdf8; font-weight: 600; background: transparent; border: none;")
-        top_row.addWidget(self.lbl_now)
-        top_row.addStretch()
-        top_row.addWidget(self.lbl_next)
-        hl.addLayout(top_row)
-
-        self.now_bar = QProgressBar()
-        self.now_bar.setRange(0, 100)
-        self.now_bar.setTextVisible(False)
-        self.now_bar.setFixedHeight(4)
-        hl.addWidget(self.now_bar)
-
-        # Mini focus bar (visible when timer running on another tab)
+        # Mini focus bar (visible when timer running on another page)
         self.mini_bar = QFrame()
-        self.mini_bar.setStyleSheet("background: #1b2434; border-radius: 6px;")
+        self.mini_bar.setObjectName("innerTile")
         ml = QHBoxLayout(self.mini_bar)
-        ml.setContentsMargins(8, 2, 8, 2)
+        ml.setContentsMargins(12, 5, 10, 5)
         self.lbl_mini = QLabel("")
-        self.lbl_mini.setStyleSheet("color: #34d399; font-weight: 700; font-size: 12px; background: transparent; border: none;")
+        self.lbl_mini.setStyleSheet(f"color: {COL_MINT}; font-weight: 700; font-size: 12px;")
         btn_mini_open = QPushButton("Open Timer")
-        btn_mini_open.setFixedHeight(22)
-        btn_mini_open.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        btn_mini_open.setFixedHeight(24)
+        btn_mini_open.setObjectName("primary")
+        btn_mini_open.clicked.connect(lambda: self._switch_page(1))
         ml.addWidget(self.lbl_mini)
         ml.addStretch()
         ml.addWidget(btn_mini_open)
         self.mini_bar.hide()
-        hl.addWidget(self.mini_bar)
+        main.addWidget(self.mini_bar)
 
-        main.addWidget(hero)
-
-        # Tabs
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_schedule_tab(), tr("tab_schedule"))
-        self.tabs.addTab(self._build_focus_tab(), tr("tab_focus"))
-        self.tabs.addTab(self._build_streaks_tab(), tr("tab_streaks"))
-        self.tabs.addTab(self._build_settings_tab(), tr("tab_settings"))
+        # Build core guard / prelock / game guard widgets before assembling pages
         self.prelock_tab = PreLockInTab(self.data, self.focus_lock, self._save_data, self)
-        self.tabs.addTab(self.prelock_tab, tr("tab_prelock"))
         self.guard_tab = ContentGuardTab(
             self.data,
             self._save_data,
             tray=self.tray,
             notify_fn=send_desktop_notification,
             bridge_server=self.bridge_server,
+            embed_layer3=False,
             parent=self,
         )
         self.game_guard_card = GameGuardCard(
             self.game_guard,
             confirm_weaken_fn=self.guard_tab.confirm_weaken,
-            parent=self.guard_tab,
+            parent=self,
         )
-        self.guard_tab.set_game_guard_widget(self.game_guard_card)
-        self.tabs.addTab(self.guard_tab, tr("tab_guard"))
+
+        # Stacked pages (kept as self.tabs with count == 6 for backward compatibility)
+        self.tabs = QStackedWidget()
+        self.tabs.addWidget(self._build_schedule_tab())      # 0: Timeline Dashboard
+        self.tabs.addWidget(self._build_focus_page())        # 1: Focus Lock (+ Pre-Lock + Streaks)
+        self.tabs.addWidget(self.guard_tab)                  # 2: Content Guard
+        self.tabs.addWidget(self._build_game_guard_page())   # 3: Game Guard
+        self.tabs.addWidget(self._build_shorts_page())       # 4: Shorts Regulator
+        self.tabs.addWidget(self._build_settings_tab())      # 5: Settings
         self.tabs.currentChanged.connect(self._on_tab_changed)
         main.addWidget(self.tabs, 1)
 
+        # Connect sidebar nav group & default to Timeline
+        self._nav_group.idClicked.connect(self._switch_page)
+        self._nav_buttons[0].setChecked(True)
+        self._refresh_sidebar_footer()
+
+        # Keep bento cards synchronized with live Game Guard controller
+        self.game_guard.status_changed.connect(self._on_game_guard_status_for_bento)
+
+    def _switch_page(self, idx: int) -> None:
+        idx = max(0, min(self.tabs.count() - 1, int(idx)))
+        if self.tabs.currentIndex() != idx:
+            self.tabs.setCurrentIndex(idx)
+        for i, btn in enumerate(self._nav_buttons):
+            btn.blockSignals(True)
+            btn.setChecked(i == idx)
+            btn.blockSignals(False)
+
+    def _refresh_sidebar_footer(self) -> None:
+        if hasattr(self, "lbl_sidebar_bridge"):
+            port = int(self.data.get("settings", {}).get("bridge_port", DEFAULT_BRIDGE_PORT) or DEFAULT_BRIDGE_PORT)
+            if self.bridge_server.is_running:
+                bound = int(self.bridge_server.bound_port or port)
+                self.lbl_sidebar_bridge.setText(f"● Bridge Active · 127.0.0.1:{bound}")
+                self.lbl_sidebar_bridge.setStyleSheet(f"color: {COL_MINT}; font-size: 10px; font-weight: 700;")
+            else:
+                self.lbl_sidebar_bridge.setText(f"● Bridge Offline · {port}")
+                self.lbl_sidebar_bridge.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 10px; font-weight: 600;")
+        cfg = self.data.get("content_guard", {})
+        urges = max(0, int(cfg.get("urges_defeated", 0) or 0))
+        if hasattr(self, "lbl_sidebar_urges"):
+            self.lbl_sidebar_urges.setText(f"Urges Overcome: {urges}")
+        if hasattr(self, "bento_calm_gate"):
+            locked, rem = is_strict_locked(cfg)
+            rem_txt = f"{rem // 3600}h {(rem % 3600) // 60}m" if locked else ""
+            self.bento_calm_gate.update_state(urges, locked, rem_txt)
+        if hasattr(self, "bento_shorts"):
+            port = int(self.data.get("settings", {}).get("bridge_port", DEFAULT_BRIDGE_PORT) or DEFAULT_BRIDGE_PORT)
+            bound = int(self.bridge_server.bound_port or port) if self.bridge_server.is_running else port
+            self.bento_shorts.update_state(
+                cfg.get("shorts_usage_today", {}),
+                bridge_running=bool(self.bridge_server.is_running),
+                bridge_port=bound,
+            )
+
+    def _on_game_guard_status_for_bento(self, status: dict) -> None:
+        if hasattr(self, "bento_game_guard"):
+            self.bento_game_guard.update_state(self.game_guard.cfg, status)
+
+    def _build_focus_page(self) -> QWidget:
+        """Page 1: Inner sub-tabs combining Focus Timer, Pre-Lock Workspaces, and Streaks."""
+        self.focus_subtabs = QTabWidget()
+        self.focus_subtabs.addTab(self._build_focus_tab(), "Focus Timer")
+        self.focus_subtabs.addTab(self.prelock_tab, tr("tab_prelock"))
+        self.focus_subtabs.addTab(self._build_streaks_tab(), tr("tab_streaks"))
+        self.focus_subtabs.currentChanged.connect(
+            lambda idx: self._render_streaks() if idx == 2 else None
+        )
+        return self.focus_subtabs
+
+    def _build_game_guard_page(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        wrap = QWidget()
+        lay = QVBoxLayout(wrap)
+        lay.setContentsMargins(4, 4, 4, 8)
+        lay.setSpacing(12)
+        lay.addWidget(self.game_guard_card)
+        lay.addStretch()
+        scroll.setWidget(wrap)
+        return scroll
+
+    def _build_shorts_page(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        wrap = QWidget()
+        lay = QVBoxLayout(wrap)
+        lay.setContentsMargins(4, 4, 4, 8)
+        lay.setSpacing(12)
+        hdr = QLabel("Shorts Regulator & Browser Extension (Miqat Guard v" + X_GUARD_EXT_VERSION + ")")
+        hdr.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COL_TEXT}; padding-left: 2px;")
+        lay.addWidget(hdr)
+        lay.addWidget(self.guard_tab.layer3_card)
+        lay.addStretch()
+        scroll.setWidget(wrap)
+        return scroll
+
     def _build_schedule_tab(self) -> QWidget:
         w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(4, 4, 4, 2)
-        lay.setSpacing(6)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(12)
 
-        # Date, Add Task & Mode controls
+        # Top Celestial Prayer Arc Hero Widget
+        self.prayer_arc = CelestialPrayerArcWidget()
+        outer.addWidget(self.prayer_arc)
+
+        # Two-Column Bento Workspace (~60% Left Schedule / ~40% Right Bento Stack)
+        cols = QHBoxLayout()
+        cols.setSpacing(12)
+
+        # Left Bento Card: Today's Prayer-Anchored Schedule
+        left_card = QFrame()
+        left_card.setObjectName("bentoCard")
+        lay = QVBoxLayout(left_card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
         ctrl = QHBoxLayout()
         ctrl.setSpacing(6)
+        sched_title = QLabel("Today's Prayer-Anchored Schedule")
+        sched_title.setStyleSheet(f"color: {COL_TEXT}; font-size: 14px; font-weight: 800;")
+        ctrl.addWidget(sched_title)
+        ctrl.addSpacing(4)
+
         btn_prev = QPushButton("◀")
-        btn_prev.setFixedWidth(32)
+        btn_prev.setFixedWidth(28)
         btn_today = QPushButton("Today")
         btn_today.setObjectName("primary")
         btn_next = QPushButton("▶")
-        btn_next.setFixedWidth(32)
+        btn_next.setFixedWidth(28)
         self.lbl_date = QLabel("")
-        self.lbl_date.setStyleSheet("font-size: 14px; font-weight: 700; padding: 0 6px;")
+        self.lbl_date.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {COL_GOLD}; padding: 0 4px;")
 
         btn_prev.clicked.connect(lambda: self._load_date(self.selected_date - timedelta(days=1)))
         btn_today.clicked.connect(lambda: self._load_date(date.today()))
         btn_next.clicked.connect(lambda: self._load_date(self.selected_date + timedelta(days=1)))
 
+        ctrl.addStretch()
         ctrl.addWidget(btn_prev)
         ctrl.addWidget(btn_today)
         ctrl.addWidget(btn_next)
         ctrl.addWidget(self.lbl_date)
-        ctrl.addStretch()
 
         btn_add_task = QPushButton(tr("btn_add_task"))
         btn_add_task.setObjectName("accent")
@@ -966,23 +976,30 @@ class MiqatApp(QMainWindow):
         ctrl.addWidget(self.cmb_mode)
         lay.addLayout(ctrl)
 
-        # Season Preview slider & quick toggles (120ms debounced)
-        self.season_bar = SeasonPreviewBar(date.today())
-        self.season_bar.date_selected.connect(self._load_date)
-        lay.addWidget(self.season_bar)
+        # Slim Now & Next status strip + progress bar (updated on 1s tick)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(10)
+        self.lbl_now = QLabel("Loading Miqat schedule...")
+        self.lbl_now.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {COL_TEXT};")
+        self.lbl_next = QLabel("")
+        self.lbl_next.setStyleSheet(f"font-size: 11.5px; color: {COL_GOLD}; font-weight: 600;")
+        status_row.addWidget(self.lbl_now)
+        status_row.addStretch()
+        status_row.addWidget(self.lbl_next)
+        lay.addLayout(status_row)
 
-        # Compact prayer strip + badges
+        self.now_bar = QProgressBar()
+        self.now_bar.setRange(0, 100)
+        self.now_bar.setTextVisible(False)
+        self.now_bar.setFixedHeight(4)
+        lay.addWidget(self.now_bar)
+
+        # Hidden-safe prayer summary / badges labels (preserved for state updates)
         self.lbl_prayers = QLabel("")
-        self.lbl_prayers.setWordWrap(True)
-        self.lbl_prayers.setStyleSheet(
-            "background: #151c28; border: 1px solid #263246; border-radius: 7px; "
-            "padding: 5px 10px; color: #cbd5e1; font-size: 12px; font-weight: 600;"
-        )
-        lay.addWidget(self.lbl_prayers)
-
+        self.lbl_prayers.setVisible(False)
         self.lbl_badges = QLabel("")
         self.lbl_badges.setWordWrap(True)
-        self.lbl_badges.setStyleSheet("color: #38bdf8; font-size: 11.5px; font-weight: 600; padding-left: 4px;")
+        self.lbl_badges.setStyleSheet(f"color: {COL_MINT}; font-size: 11px; font-weight: 600;")
         lay.addWidget(self.lbl_badges)
 
         # Collision & Smart Recommendation banners
@@ -1004,11 +1021,11 @@ class MiqatApp(QMainWindow):
         self.timeline.task_delete_requested.connect(self._delete_task)
         lay.addWidget(self.timeline, 1)
 
-        # Daily reflection
+        # Slim reflection row
         ref_row = QHBoxLayout()
         ref_row.setSpacing(8)
         ref_lbl = QLabel("Reflection:")
-        ref_lbl.setStyleSheet("font-weight: 600; font-size: 12px; color: #94a3b8;")
+        ref_lbl.setStyleSheet(f"font-weight: 600; font-size: 11.5px; color: {COL_TEXT_SEC};")
         self.txt_reflection = QLineEdit()
         self.txt_reflection.setPlaceholderText("What went well today? What to fix tomorrow?")
         self.txt_reflection.textEdited.connect(self._on_reflection_edited)
@@ -1016,6 +1033,37 @@ class MiqatApp(QMainWindow):
         ref_row.addWidget(self.txt_reflection, 1)
         lay.addLayout(ref_row)
 
+        # Season Preview slider anchored at the bottom of the Schedule card
+        self.season_bar = SeasonPreviewBar(date.today())
+        self.season_bar.date_selected.connect(self._load_date)
+        lay.addWidget(self.season_bar)
+
+        cols.addWidget(left_card, 6)
+
+        # Right Bento Column (~40%): Calm Gate, Game Guard, Shorts Regulator
+        right_col = QVBoxLayout()
+        right_col.setSpacing(12)
+
+        self.bento_calm_gate = CalmGateBentoCard()
+        self.bento_calm_gate.test_requested.connect(
+            lambda: (self.guard_tab._test_calm_gate(), self._refresh_sidebar_footer())
+        )
+        right_col.addWidget(self.bento_calm_gate)
+
+        self.bento_game_guard = GameGuardBentoCard()
+        self.bento_game_guard.reset_requested.connect(self.game_guard_card._on_reset_clicked)
+        self.bento_game_guard.extend_requested.connect(self.game_guard_card._on_extend_clicked)
+        self.bento_game_guard.open_requested.connect(lambda: self._switch_page(3))
+        self.bento_game_guard.update_state(self.game_guard.cfg, self.game_guard.last_status)
+        right_col.addWidget(self.bento_game_guard)
+
+        self.bento_shorts = ShortsRegulatorBentoCard()
+        self.bento_shorts.open_requested.connect(lambda: self._switch_page(4))
+        right_col.addWidget(self.bento_shorts)
+        right_col.addStretch(1)
+
+        cols.addLayout(right_col, 4)
+        outer.addLayout(cols, 1)
         return w
 
     def _build_focus_tab(self) -> QWidget:
@@ -1529,8 +1577,12 @@ class MiqatApp(QMainWindow):
         self.rec_banner.set_recommendations(recs)
 
         rec = self._day_record(iso)
-        now_m = datetime.now().hour * 60 + datetime.now().minute if d == date.today() else -1
+        is_today = d == date.today()
+        now_m = datetime.now().hour * 60 + datetime.now().minute if is_today else -1
+        if hasattr(self, "prayer_arc"):
+            self.prayer_arc.set_state(prayers, now_m, location=loc, live=live, is_today=is_today)
         self.timeline.set_day(solved, rec, now_m)
+        self._refresh_sidebar_footer()
 
         self.txt_reflection.blockSignals(True)
         self.txt_reflection.setText(rec.get("reflection", ""))
@@ -1819,6 +1871,7 @@ class MiqatApp(QMainWindow):
         self._save_data()
         if hasattr(self, "guard_tab"):
             self.guard_tab.update_shorts_usage(usage)
+        self._refresh_sidebar_footer()
 
     def _increment_urge_from_bridge(self) -> int:
         """Increment urges_defeated thread-safely when reported by the browser extension."""
@@ -1834,6 +1887,7 @@ class MiqatApp(QMainWindow):
         self._save_data()
         if hasattr(self, "guard_tab"):
             self.guard_tab.refresh_urges_badge()
+        self._refresh_sidebar_footer()
 
     def _request_early_unlock(self):
         if confirm_early_unlock(self.focus_hud, self.focus_strict_unlock):
@@ -2032,9 +2086,15 @@ class MiqatApp(QMainWindow):
     # ---------------- Streaks & Log ----------------
 
     def _on_tab_changed(self, idx: int):
-        if idx == 2:
+        if hasattr(self, "_nav_buttons"):
+            for i, btn in enumerate(self._nav_buttons):
+                btn.blockSignals(True)
+                btn.setChecked(i == idx)
+                btn.blockSignals(False)
+        if idx == 1 and hasattr(self, "focus_subtabs") and self.focus_subtabs.currentIndex() == 2:
             self._render_streaks()
         self._update_pomo_display()
+        self._refresh_sidebar_footer()
 
     def _day_completion_pct(self, iso: str) -> float:
         rec = self.data["days"].get(iso)
@@ -2541,6 +2601,8 @@ class MiqatApp(QMainWindow):
         if self.selected_date == today and now_m != self._last_tick_min:
             self._last_tick_min = now_m
             self.timeline.update_now(now_m)
+            if hasattr(self, "prayer_arc"):
+                self.prayer_arc.update_now(now_m)
 
         # Pomodoro tick
         if self.pomo_running:
@@ -2604,6 +2666,10 @@ AmmanScheduleApp = MiqatApp
 
 
 def main():
+    try:
+        export_app_icon_svg()
+    except OSError:
+        pass
     app = QApplication(sys.argv)
     app.setDesktopFileName("miqat")
     app.setApplicationName(BRAND_NAME)

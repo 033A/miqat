@@ -24,6 +24,7 @@ import location_prayer as lp
 import package_extension as pkg
 import scheduler_engine as se
 import timeline_ui as tu
+import ui_theme as ut
 import updater as upd
 
 
@@ -571,10 +572,11 @@ class TestUpdater(unittest.TestCase):
     def test_miqat_updater_constants(self):
         self.assertEqual(upd.APP_VERSION, "2.1.0")
         self.assertEqual(upd.DEFAULT_GITHUB_REPO, "033A/miqat")
-        self.assertEqual(len(upd.MANAGED_MODULES), 13)
+        self.assertEqual(len(upd.MANAGED_MODULES), 14)
         self.assertIn("miqat.py", upd.MANAGED_MODULES)
         self.assertIn("miqat-guard-helper.py", upd.MANAGED_MODULES)
         self.assertIn("game_guard.py", upd.MANAGED_MODULES)
+        self.assertIn("ui_theme.py", upd.MANAGED_MODULES)
         self.assertIn("miqat.py", upd.EXECUTABLE_MODULES)
         self.assertIn("miqat-guard-helper.py", upd.EXECUTABLE_MODULES)
         self.assertNotIn("amman-schedule.py", upd.MANAGED_MODULES)
@@ -1005,6 +1007,7 @@ class TestXGuardExtension(unittest.TestCase):
                 "tiktok",
                 "facebook_reels",
                 "bonusMin",
+                "blockedToday",
                 "dailyBudgetMin",
             )
             for key in shared_keys:
@@ -1012,7 +1015,7 @@ class TestXGuardExtension(unittest.TestCase):
                 self.assertIn(key, popup_js, f"Missing key {key} in popup.js")
                 self.assertIn(key, bg_js, f"Missing key {key} in background.js")
 
-            # Facebook Reels broadened detection + 5s / pagehide / visibilitychange flush
+            # Facebook Reels broadened detection + 5s / pagehide / visibilitychange flush + MV3 redirect safety
             for token in (
                 "isFacebookReelViewerActive",
                 "/share/r",
@@ -1020,21 +1023,89 @@ class TestXGuardExtension(unittest.TestCase):
                 "[aria-label*='Reel' i]",
                 "[role='dialog']",
                 "flushUsageToStorage",
-                "unsavedTicks >= 5",
+                "unsavedTicks >= 2",
                 "pagehide",
                 "visibilitychange",
                 "setInterval(handleUrlChange, 1000)",
                 "miqat_shorts_usage_sync",
+                "currententrychange",
+                "SPA_URL_CHANGED",
+                "short videos",
+                "create story",
+                "what's on your mind",
+                "SHORTS_REDIRECT",
+                "window.location.replace",
+                "mountBlockVeil",
+                "pauseAndMuteAllVideos",
+                "if (!document.body)",
+                "DOMContentLoaded",
+                'console.debug.apply(console, args)',
+                '"[Miqat Shorts]"',
             ):
                 self.assertIn(token, shorts_js, f"Missing {token!r} in shorts_regulator.js")
 
+            # web_accessible_resources exposes shorts_blocked assets for all 4 wildcard origins
+            manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+            war = manifest.get("web_accessible_resources")
+            self.assertIsInstance(war, list)
+            self.assertGreaterEqual(len(war), 1)
+            war_entry = war[0]
+            for res in ("shorts_blocked.html", "shorts_blocked.css", "shorts_blocked.js"):
+                self.assertIn(res, war_entry["resources"])
+            for pat in (
+                "https://*.youtube.com/*",
+                "https://*.instagram.com/*",
+                "https://*.tiktok.com/*",
+                "https://*.facebook.com/*",
+            ):
+                self.assertIn(pat, war_entry["matches"])
+
+            # background.js handles SHORTS_REDIRECT and top-level SPA tab interception
+            self.assertIn("SHORTS_REDIRECT", bg_js)
+            self.assertIn("chrome.tabs.update(sender.tab.id", bg_js)
+            self.assertIn("chrome.tabs.onUpdated.addListener", bg_js)
+            self.assertIn("handleShortsSpaNavigation", bg_js)
+            self.assertIn("SPA_URL_CHANGED", bg_js)
+            self.assertIn("chrome.tabs.update(tabId,", bg_js)
+
+            # popup.js unambiguous status pill for Hide vs Budget modes
+            self.assertIn("Hide Active • ", popup_js)
+            self.assertIn("blockedToday", popup_js)
+            self.assertIn(" used • ", popup_js)
+
+            # Default shortsConfig values match identically across all 3 scripts
+            for snippet in (
+                'youtube_shorts: "hide"',
+                'instagram_reels: "hide"',
+                'tiktok: "hide"',
+                'facebook_reels: "hide"',
+                "dailyBudgetMin: 15",
+            ):
+                self.assertIn(snippet, shorts_js)
+                self.assertIn(snippet, popup_js)
+                self.assertIn(snippet, bg_js)
+
             node_bin = shutil.which("node")
             if node_bin:
-                # Directly evaluate Facebook route regexes in Node
+                # Directly evaluate Facebook host + route matching including exact failing URL
                 probe = r"""
 const directRe = /^\/reels?(\/|$)/;
 const shareRe = /^\/share\/r(\/|$)/;
+const classifyHost = (h) => {
+  if (h === "youtube.com" || h.endsWith(".youtube.com")) return "youtube_shorts";
+  if (h === "instagram.com" || h.endsWith(".instagram.com")) return "instagram_reels";
+  if (h === "tiktok.com" || h.endsWith(".tiktok.com")) return "tiktok";
+  if (h === "facebook.com" || h.endsWith(".facebook.com")) return "facebook_reels";
+  return "";
+};
 const isFbDirect = (p) => directRe.test(p) || shareRe.test(p);
+const failingUrl = new URL("https://web.facebook.com/reel/1728616698614999");
+if (classifyHost(failingUrl.hostname.toLowerCase()) !== "facebook_reels") {
+  throw new Error("Expected facebook_reels for " + failingUrl.href);
+}
+if (!isFbDirect(failingUrl.pathname.toLowerCase())) {
+  throw new Error("Expected short-form match for " + failingUrl.pathname);
+}
 const mustMatch = ["/reel", "/reel/", "/reel/12345", "/reels", "/reels/", "/reels/abc", "/share/r/xyz123"];
 const mustNotMatch = ["/", "/messages/t/123", "/marketplace", "/groups/12345", "/watch", "/videos/999"];
 for (const p of mustMatch) {
@@ -1394,6 +1465,13 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     self.assertIsNotNone(win.guard_tab.lbl_shorts_usage)
                     self.assertIsNotNone(win.game_guard)
                     self.assertIsNotNone(win.game_guard_card)
+                    self.assertIsNotNone(win.prayer_arc)
+                    self.assertIsNotNone(win.bento_calm_gate)
+                    self.assertIsNotNone(win.bento_game_guard)
+                    self.assertIsNotNone(win.bento_shorts)
+                    self.assertIsNotNone(win.lbl_sidebar_bridge)
+                    self.assertIsNotNone(win.lbl_sidebar_urges)
+                    self.assertIsNotNone(win.guard_tab.layer3_card)
                     status_snap = win._build_bridge_status()
                     self.assertIn("prayer_curfew_active", status_snap)
                     self.assertIn("shorts_policy", status_snap)
@@ -1859,6 +1937,106 @@ class TestBridgeShortsUsage(unittest.TestCase):
             self.assertEqual(status["extension_version"], "2.1.0")
         finally:
             srv.stop()
+
+
+class TestMiqatDesignSystem(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PyQt6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_exact_design_tokens_in_theme_qss_and_extension_css(self):
+        expected = [
+            "#093624",
+            "#111622",
+            "#1A2130",
+            "#212A3C",
+            "#E6C252",
+            "#00E599",
+            "#124E35",
+            "#EF4444",
+            "#F59E0B",
+        ]
+        qss = ut.build_app_qss().upper()
+        for hex_col in expected:
+            self.assertIn(hex_col, qss, f"Missing {hex_col} in build_app_qss()")
+
+        popup_css = cb.build_x_guard_popup_css().upper()
+        calm_css = cb.build_x_guard_calm_gate_css().upper()
+        shorts_css = cb.build_x_guard_shorts_blocked_css().upper()
+        focus_css = cb.build_x_guard_focus_blocked_css().upper()
+        for css_name, css_text in [
+            ("popup.css", popup_css),
+            ("calm_gate.css", calm_css),
+            ("shorts_blocked.css", shorts_css),
+            ("focus_blocked.css", focus_css),
+        ]:
+            for core_col in ("#093624", "#111622", "#1A2130", "#E6C252", "#00E599"):
+                self.assertIn(core_col, css_text, f"Missing {core_col} in {css_name}")
+
+    def test_svg_icons_and_export(self):
+        app_icon = ut.create_miqat_app_icon()
+        self.assertFalse(app_icon.isNull())
+        for name in (
+            "timeline",
+            "focus_lock",
+            "content_guard",
+            "game_guard",
+            "shorts_regulator",
+            "settings",
+            "Fajr",
+            "Dhuhr",
+            "Asr",
+            "Maghrib",
+            "Isha",
+        ):
+            pm = ut.get_pixmap(name, 20)
+            self.assertFalse(pm.isNull(), f"Null pixmap for {name}")
+            ic = ut.get_icon(name, 20)
+            self.assertFalse(ic.isNull(), f"Null icon for {name}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "icons" / "miqat.svg"
+            res = ut.export_app_icon_svg(out)
+            self.assertEqual(res, out)
+            self.assertTrue(out.is_file())
+            txt = out.read_text(encoding="utf-8")
+            self.assertIn("<svg", txt)
+            self.assertIn("#E6C252", txt)
+
+    def test_bento_widgets_and_arc_zero_rebuild_update(self):
+        prayers = {"Fajr": 322, "Sunrise": 400, "Dhuhr": 711, "Asr": 878, "Maghrib": 1013, "Isha": 1098}
+        arc = tu.CelestialPrayerArcWidget()
+        arc.resize(800, 150)
+        arc.set_state(prayers, 950, {"city": "Amman", "country": "Jordan", "lat": 31.95}, live=True, is_today=True)
+        arc.update_now(955)
+        self.assertEqual(arc._now_min, 955)
+
+        calm = tu.CalmGateBentoCard()
+        calm.update_state(urges_count=3, strict_locked=True, strict_rem_text="23h left")
+        self.assertIn("3", calm.lbl_urges.text())
+        self.assertIn("Active", calm.lbl_strict.text())
+        calm.stop_animation()
+
+        gg_card = tu.GameGuardBentoCard()
+        gg_card.update_state(
+            cfg={"mode": "schedule_and_budget", "daily_budget_min": 60, "block_steam": True, "block_epic": True},
+            status={"used_seconds": 42 * 60, "budget_sec": 60 * 60, "remaining_sec": 18 * 60, "should_block": True, "reason": "focus_lock"},
+        )
+        self.assertIn("42m / 60m", gg_card.lbl_summary.text())
+
+        shorts_card = tu.ShortsRegulatorBentoCard()
+        shorts_card.update_state(
+            usage={"youtube_shorts": 312, "instagram_reels": 195, "tiktok": 0, "facebook_reels": 164},
+            bridge_running=True,
+            bridge_port=48731,
+            daily_budget_min=15,
+        )
+        self.assertIn("Connected", shorts_card.lbl_bridge_pill.text())
+
+        for w in (arc, calm, gg_card, shorts_card):
+            w.deleteLater()
+        self.app.processEvents()
 
 
 if __name__ == "__main__":

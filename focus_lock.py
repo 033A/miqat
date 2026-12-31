@@ -812,7 +812,7 @@ class PreLockInTab(QWidget):
 
         # Bottom: Block Auto-Assignments
         assign_lbl = QLabel("Pre-Assign Working Places to Schedule Blocks (check 1 or more per block):")
-        assign_lbl.setStyleSheet("font-weight: 700; color: #38bdf8;")
+        assign_lbl.setStyleSheet("font-weight: 700; color: #E6C252;")
         lay.addWidget(assign_lbl)
 
         scroll = QScrollArea()

@@ -897,7 +897,7 @@ def format_duration(seconds: int) -> str:
 # ---------------------------------------------------------------------------
 
 def generate_shield_png(size: int) -> bytes:
-    """Generate a valid RGBA PNG shield icon with dark-slate fill and teal border/check glyph."""
+    """Generate a valid RGBA PNG Miqat emblem (emerald squircle, gold crescent/arc, mint shield)."""
     sz = int(size)
     if sz <= 0:
         raise ValueError(f"Icon size must be positive, got {size!r}.")
@@ -905,22 +905,6 @@ def generate_shield_png(size: int) -> bytes:
     def _chunk(tag: bytes, payload: bytes) -> bytes:
         crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
         return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
-
-    def _shield_half_width(ny: float) -> float:
-        """Normalized half-width [0..0.44] for vertical coord ny in [0..1]."""
-        if ny < 0.08 or ny > 0.94:
-            return -1.0
-        if ny <= 0.19:
-            # Flat/slightly domed top shoulder
-            t = (ny - 0.08) / 0.11
-            return 0.34 + 0.08 * math.sin(t * math.pi * 0.5)
-        if ny <= 0.52:
-            # Slightly tapering side walls
-            t = (ny - 0.19) / 0.33
-            return 0.42 - 0.03 * t
-        # Smoothly converging lower shield curve to bottom tip
-        t = (ny - 0.52) / 0.42
-        return 0.39 * ((1.0 - t) ** 0.72) * (1.0 - 0.08 * t)
 
     def _dist_to_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
         vx, vy = bx - ax, by - ay
@@ -931,67 +915,78 @@ def generate_shield_png(size: int) -> bytes:
         t = max(0.0, min(1.0, (wx * vx + wy * vy) / denom))
         return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
 
-    # 2x2 supersampling for crisp edges at 16, 48, and 128 px
+    def _in_round_rect(nx: float, ny: float, pad: float, rad: float) -> float:
+        cx = max(pad + rad, min(1.0 - pad - rad, nx))
+        cy = max(pad + rad, min(1.0 - pad - rad, ny))
+        return math.hypot(nx - cx, ny - cy) - rad
+
+    def _in_shield(nx: float, ny: float) -> bool:
+        sx = (nx - 0.72) / 0.21
+        sy = (ny - 0.50) / 0.43
+        if sy < 0.0 or sy > 1.0:
+            return False
+        if sy <= 0.48:
+            return abs(sx) <= 0.92
+        t = (sy - 0.48) / 0.52
+        return abs(sx) <= 0.92 * ((1.0 - t) ** 0.78)
+
     ss = 2
-    border_w = max(0.075, 1.35 / sz)
-    check_half_w = max(0.048, 0.9 / sz)
+    stroke_w = max(0.028, 1.0 / sz)
     raw = bytearray()
 
     for y in range(sz):
-        raw.append(0)  # PNG filter type 0 (None)
+        raw.append(0)
         for x in range(sz):
-            acc_r = 0.0
-            acc_g = 0.0
-            acc_b = 0.0
-            acc_a = 0.0
+            acc_r = acc_g = acc_b = acc_a = 0.0
             for sy in range(ss):
                 for sx in range(ss):
                     nx = (x + (sx + 0.5) / ss) / sz
                     ny = (y + (sy + 0.5) / ss) / sz
-                    dx = abs(nx - 0.5)
-                    hw = _shield_half_width(ny)
-
-                    if hw < 0.0 or dx > hw:
+                    sdf = _in_round_rect(nx, ny, 0.05, 0.22)
+                    if sdf > 0.0:
                         continue
 
-                    # Distance inside the shield edge (approximate signed distance)
-                    edge_x = hw - dx
-                    edge_y_top = ny - 0.08
-                    edge_y_bot = 0.94 - ny
-                    edge_dist = min(edge_x, edge_y_top * 1.15, edge_y_bot * 0.9)
+                    # Background gradient: Nocturnal Emerald (#093624) -> Dark Obsidian (#111622)
+                    g_t = max(0.0, min(1.0, (nx * 0.45 + ny * 0.55)))
+                    r = 13.0 * (1.0 - g_t) + 17.0 * g_t
+                    g = 66.0 * (1.0 - g_t) + 22.0 * g_t
+                    b = 44.0 * (1.0 - g_t) + 34.0 * g_t
+                    a = 255.0
 
-                    if edge_dist < border_w:
-                        # Teal shield border (#2dd4bf top highlight -> #0d9488 lower rim)
-                        grad = max(0.0, min(1.0, (ny - 0.08) / 0.86))
-                        r = 45.0 * (1.0 - grad) + 13.0 * grad
-                        g = 212.0 * (1.0 - grad) + 148.0 * grad
-                        b = 191.0 * (1.0 - grad) + 136.0 * grad
-                        a = 255.0
-                    else:
-                        # Dark-slate interior gradient (#1e293b top -> #0f172a bottom)
-                        grad = max(0.0, min(1.0, (ny - 0.14) / 0.72))
-                        r = 30.0 * (1.0 - grad) + 15.0 * grad
-                        g = 41.0 * (1.0 - grad) + 23.0 * grad
-                        b = 59.0 * (1.0 - grad) + 42.0 * grad
-                        a = 255.0
+                    # Subtle Aurora Mint / Gold rim
+                    if sdf > -0.032:
+                        rim_t = max(0.0, min(1.0, nx * 0.6 + ny * 0.4))
+                        r = 0.0 * (1.0 - rim_t) + 230.0 * rim_t
+                        g = 229.0 * (1.0 - rim_t) + 194.0 * rim_t
+                        b = 153.0 * (1.0 - rim_t) + 82.0 * rim_t
 
-                        # Subtle teal inner bevel line right inside the border
-                        if edge_dist < border_w + 0.025:
-                            r = r * 0.7 + 45.0 * 0.3
-                            g = g * 0.7 + 212.0 * 0.3
-                            b = b * 0.7 + 191.0 * 0.3
+                    # Crescent (gold -> mint gradient)
+                    d_outer = math.hypot(nx - 0.46, ny - 0.47)
+                    d_inner = math.hypot(nx - 0.54, ny - 0.42)
+                    if d_outer <= 0.30 and d_inner >= 0.235:
+                        ct = max(0.0, min(1.0, (ny - 0.17) / 0.60))
+                        r = 230.0 * (1.0 - ct) + 0.0 * ct
+                        g = 194.0 * (1.0 - ct) + 229.0 * ct
+                        b = 82.0 * (1.0 - ct) + 153.0 * ct
 
-                        # Centered teal check glyph
-                        d1 = _dist_to_segment(nx, ny, 0.31, 0.50, 0.44, 0.63)
-                        d2 = _dist_to_segment(nx, ny, 0.44, 0.63, 0.70, 0.37)
-                        d_check = min(d1, d2)
-                        if d_check <= check_half_w:
-                            r, g, b = 45.0, 212.0, 191.0
-                        elif d_check <= check_half_w + 0.03:
-                            # Soft teal halo
-                            r = r * 0.72 + 20.0 * 0.28
-                            g = g * 0.72 + 184.0 * 0.28
-                            b = b * 0.72 + 166.0 * 0.28
+                    # Clock hands
+                    dh1 = _dist_to_segment(nx, ny, 0.46, 0.47, 0.46, 0.30)
+                    dh2 = _dist_to_segment(nx, ny, 0.46, 0.47, 0.58, 0.42)
+                    if dh1 <= stroke_w:
+                        r, g, b = 248.0, 250.0, 252.0
+                    elif dh2 <= stroke_w * 0.9:
+                        r, g, b = 230.0, 194.0, 82.0
+
+                    # Bottom-right guard shield (emerald fill, gold border, mint check)
+                    if _in_shield(nx, ny):
+                        r, g, b = 18.0, 78.0, 53.0
+                        # Checkmark inside shield
+                        dc1 = _dist_to_segment(nx, ny, 0.64, 0.72, 0.70, 0.78)
+                        dc2 = _dist_to_segment(nx, ny, 0.70, 0.78, 0.81, 0.65)
+                        if min(dc1, dc2) <= max(0.025, 0.85 / sz):
+                            r, g, b = 0.0, 229.0, 153.0
+                        elif not _in_shield(0.72 + (nx - 0.72) * 1.16, 0.50 + (ny - 0.50) * 1.10 - 0.03):
+                            r, g, b = 230.0, 194.0, 82.0
 
                     acc_r += r
                     acc_g += g
@@ -1090,6 +1085,21 @@ def build_x_guard_manifest() -> dict:
                 "all_frames": False,
             },
         ],
+        "web_accessible_resources": [
+            {
+                "resources": [
+                    "shorts_blocked.html",
+                    "shorts_blocked.css",
+                    "shorts_blocked.js",
+                ],
+                "matches": [
+                    "https://*.youtube.com/*",
+                    "https://*.instagram.com/*",
+                    "https://*.tiktok.com/*",
+                    "https://*.facebook.com/*",
+                ],
+            }
+        ],
         "browser_specific_settings": {
             "gecko": {
                 "id": "miqat-guard@033a.github.io",
@@ -1133,6 +1143,7 @@ const DEFAULT_STATE = {{
     tiktok: 0,
     facebook_reels: 0,
     bonusMin: 0,
+    blockedToday: 0,
   }},
 }};
 
@@ -1143,6 +1154,156 @@ let tabListenersAttached = false;
 let currentDesktopStatus = null;
 let lastShortsSyncTs = 0;
 let shortsSyncInFlight = false;
+const lastBlockedTabTs = {{}};
+
+function localTodayKey() {{
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return y + "-" + m + "-" + day;
+}}
+
+function normalizeShortsConfig(raw) {{
+  const src = raw && typeof raw === "object" ? raw : {{}};
+  const out = Object.assign({{}}, DEFAULT_STATE.shortsConfig);
+  ["youtube_shorts", "instagram_reels", "tiktok", "facebook_reels"].forEach((k) => {{
+    if (src[k] === "hide" || src[k] === "budget" || src[k] === "off") out[k] = src[k];
+  }});
+  const b = Number(src.dailyBudgetMin);
+  out.dailyBudgetMin = Number.isFinite(b) && b >= 5 && b <= 60 ? Math.round(b) : 15;
+  return out;
+}}
+
+function normalizeShortsUsage(raw) {{
+  const today = localTodayKey();
+  const src = raw && typeof raw === "object" ? raw : {{}};
+  if (src.date !== today) {{
+    return Object.assign({{}}, DEFAULT_STATE.shortsUsage, {{ date: today }});
+  }}
+  return {{
+    date: today,
+    youtube_shorts: Math.max(0, Math.floor(Number(src.youtube_shorts || 0) || 0)),
+    instagram_reels: Math.max(0, Math.floor(Number(src.instagram_reels || 0) || 0)),
+    tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
+    facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
+    bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
+    blockedToday: Math.max(0, Math.floor(Number(src.blockedToday || 0) || 0)),
+  }};
+}}
+
+function classifyShortFormUrl(rawUrl) {{
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  let parsed;
+  try {{
+    parsed = new URL(rawUrl);
+  }} catch (_err) {{
+    return "";
+  }}
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  const host = String(parsed.hostname || "").toLowerCase();
+  const path = String(parsed.pathname || "").toLowerCase();
+  if (host === "youtube.com" || host.endsWith(".youtube.com")) {{
+    return /^\\/shorts(\\/|$)/.test(path) ? "youtube_shorts" : "";
+  }}
+  if (host === "instagram.com" || host.endsWith(".instagram.com")) {{
+    return /^\\/reels?(\\/|$)/.test(path) ? "instagram_reels" : "";
+  }}
+  if (host === "tiktok.com" || host.endsWith(".tiktok.com")) {{
+    return "tiktok";
+  }}
+  if (host === "facebook.com" || host.endsWith(".facebook.com")) {{
+    return /^\\/reels?(\\/|$)/.test(path) || /^\\/share\\/r(\\/|$)/.test(path) ? "facebook_reels" : "";
+  }}
+  return "";
+}}
+
+function getDesktopCurfewReason(ds) {{
+  if (!ds || typeof ds !== "object") return "";
+  const policy = ds.shorts_policy || {{}};
+  const focusActive = ds.focus_lock && ds.focus_lock.active === true;
+  if (focusActive && policy.block_during_focus !== false) {{
+    return "focus";
+  }}
+  if (ds.prayer_curfew_active === true && policy.block_before_prayer !== false) {{
+    return "prayer";
+  }}
+  return "";
+}}
+
+function recordBlockedIncrement(tabId, done) {{
+  const key = String(tabId === undefined || tabId === null ? "global" : tabId);
+  const now = Date.now();
+  if (lastBlockedTabTs[key] && now - lastBlockedTabTs[key] < 1500) {{
+    if (typeof done === "function") done();
+    return;
+  }}
+  lastBlockedTabTs[key] = now;
+  chrome.storage.local.get(["shortsUsage"], (items) => {{
+    const usage = normalizeShortsUsage(items && items.shortsUsage);
+    usage.blockedToday = Math.max(0, Number(usage.blockedToday || 0)) + 1;
+    chrome.storage.local.set({{ shortsUsage: usage }}, () => {{
+      if (typeof done === "function") done();
+    }});
+  }});
+}}
+
+function handleShortsSpaNavigation(tabId, rawUrl) {{
+  const platform = classifyShortFormUrl(rawUrl);
+  if (!platform) return;
+  if (typeof rawUrl === "string" && rawUrl.indexOf("shorts_blocked.html") !== -1) return;
+
+  chrome.storage.local.get(["shortsConfig", "shortsUsage", "desktopStatus"], (items) => {{
+    const cfg = normalizeShortsConfig(items && items.shortsConfig);
+    const usage = normalizeShortsUsage(items && items.shortsUsage);
+    const ds = (items && items.desktopStatus) || null;
+    const curfewReason = getDesktopCurfewReason(ds);
+    const mode = cfg[platform] || "hide";
+    const usedSec =
+      usage.youtube_shorts + usage.instagram_reels + usage.tiktok + usage.facebook_reels;
+    const totalBudgetSec = (cfg.dailyBudgetMin + usage.bonusMin) * 60;
+
+    let blockReason = "";
+    if (curfewReason) {{
+      blockReason = curfewReason;
+    }} else if (mode === "hide") {{
+      blockReason = "hard_block";
+    }} else if (mode === "budget" && usedSec >= totalBudgetSec) {{
+      blockReason = "budget";
+    }}
+
+    if (blockReason) {{
+      const blockedUrl =
+        chrome.runtime.getURL("shorts_blocked.html") +
+        "?platform=" +
+        encodeURIComponent(platform) +
+        "&reason=" +
+        encodeURIComponent(blockReason);
+      recordBlockedIncrement(tabId, () => {{
+        try {{
+          chrome.tabs.update(tabId, {{ url: blockedUrl }});
+        }} catch (_err) {{
+          // Tab may already be closed
+        }}
+      }});
+      return;
+    }}
+
+    if (mode === "budget" && chrome.tabs && typeof chrome.tabs.sendMessage === "function") {{
+      try {{
+        const maybePromise = chrome.tabs.sendMessage(tabId, {{
+          type: "SPA_URL_CHANGED",
+          url: rawUrl,
+        }});
+        if (maybePromise && typeof maybePromise.catch === "function") {{
+          maybePromise.catch(() => {{}});
+        }}
+      }} catch (_err) {{
+        // Content script may still be initializing
+      }}
+    }}
+  }});
+}}
 
 function ensureDefaultsAndResume() {{
   chrome.storage.local.get(Object.keys(DEFAULT_STATE), (items) => {{
@@ -1167,11 +1328,27 @@ function ensureDefaultsAndResume() {{
     const finalize = () => {{
       if (Object.keys(updates).length > 0) {{
         chrome.storage.local.set(updates, () => {{
-          ensureTabListeners();
+          if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
+    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
+      handleShortsSpaNavigation(tabId, changeInfo.url);
+    }}
+  }});
+}}
+
+ensureTabListeners();
           scheduleBridgePoll(250);
         }});
       }} else {{
-        ensureTabListeners();
+        if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
+    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
+      handleShortsSpaNavigation(tabId, changeInfo.url);
+    }}
+  }});
+}}
+
+ensureTabListeners();
         scheduleBridgePoll(250);
       }}
     }};
@@ -1371,7 +1548,15 @@ function enforceFocusLockOnActiveTab() {{
   if (!chrome.permissions || !chrome.tabs) return;
   chrome.permissions.contains({{ permissions: ["tabs"] }}, (granted) => {{
     if (!granted) return;
-    ensureTabListeners();
+    if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
+    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
+      handleShortsSpaNavigation(tabId, changeInfo.url);
+    }}
+  }});
+}}
+
+ensureTabListeners();
     try {{
       chrome.tabs.query({{ active: true, currentWindow: true }}, (tabs) => {{
         if (Array.isArray(tabs) && tabs[0]) {{
@@ -1514,7 +1699,7 @@ function syncShortsUsageToDesktopBridge(usage) {{
 }}
 
 if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {{
-  chrome.runtime.onMessage.addListener((msg) => {{
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {{
     if (!msg) return;
     if (msg.type === "miqat_calm_gate_closed") {{
       setTimeout(() => maybeApplyPendingUpdate(true), 150);
@@ -1522,15 +1707,53 @@ if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {{
       syncShortsUsageToDesktopBridge(msg.usage);
     }} else if (msg.type === "BRIDGE_POLL_NOW") {{
       ensureBridgeAlarm();
-      ensureTabListeners();
+      if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
+    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
+      handleShortsSpaNavigation(tabId, changeInfo.url);
+    }}
+  }});
+}}
+
+ensureTabListeners();
       pollDesktopBridge();
+    }} else if (msg.type === "SHORTS_REDIRECT" && typeof msg.url === "string") {{
+      const allowedPrefix = chrome.runtime.getURL("shorts_blocked.html");
+      const canRedirect =
+        msg.url.startsWith(allowedPrefix) &&
+        sender &&
+        sender.tab &&
+        sender.tab.id !== undefined &&
+        chrome.tabs &&
+        typeof chrome.tabs.update === "function";
+      if (canRedirect) {{
+        recordBlockedIncrement(sender.tab.id, () => {{
+          try {{
+            chrome.tabs.update(sender.tab.id, {{ url: msg.url }});
+            sendResponse({{ ok: true }});
+          }} catch (_err) {{
+            sendResponse({{ ok: false }});
+          }}
+        }});
+        return true;
+      }} else {{
+        sendResponse({{ ok: false }});
+      }}
     }}
   }});
 }}
 
 if (chrome.permissions && chrome.permissions.onAdded && chrome.permissions.onAdded.addListener) {{
   chrome.permissions.onAdded.addListener(() => {{
-    ensureTabListeners();
+    if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
+    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
+      handleShortsSpaNavigation(tabId, changeInfo.url);
+    }}
+  }});
+}}
+
+ensureTabListeners();
     enforceFocusLockOnActiveTab();
     pollDesktopBridge();
   }});
@@ -1542,7 +1765,15 @@ chrome.storage.onChanged.addListener((changes, areaName) => {{
     currentDesktopStatus = changes.desktopStatus.newValue || null;
   }}
   if (changes.bridgeConnected || changes.bridgeToken || changes.bridgePort) {{
-    ensureTabListeners();
+    if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
+    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
+      handleShortsSpaNavigation(tabId, changeInfo.url);
+    }}
+  }});
+}}
+
+ensureTabListeners();
     scheduleBridgePoll(250);
   }}
 }});
@@ -1566,6 +1797,14 @@ chrome.alarms.onAlarm.addListener((alarm) => {{
     pollDesktopBridge();
   }}
 }});
+
+if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
+    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
+      handleShortsSpaNavigation(tabId, changeInfo.url);
+    }}
+  }});
+}}
 
 ensureTabListeners();
 ensureBridgeAlarm();
@@ -1967,7 +2206,7 @@ def build_x_guard_popup_html() -> str:
     <section class="card shorts-card">
       <div class="shorts-hdr">
         <span class="shorts-title">Short-Form Regulator</span>
-        <span id="shortsUsageBadge" class="shorts-badge">00:00 / 15:00</span>
+        <span id="shortsUsageBadge" class="shorts-badge">Hide Active • 0 blocked</span>
       </div>
       <div class="shorts-row shorts-row-budget">
         <label class="shorts-lbl" for="shortsBudgetSelect">Daily Budget</label>
@@ -2046,8 +2285,8 @@ def build_x_guard_popup_css() -> str:
 
 body {
   width: 320px;
-  background: #0e131b;
-  color: #e5e9f0;
+  background: #111622;
+  color: #F8FAFC;
   font-family: "Noto Sans", "Inter", system-ui, -apple-system, sans-serif;
   font-size: 13px;
 }
@@ -2064,22 +2303,28 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  background: #093624;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  padding: 8px 10px;
 }
 
 .brand {
   font-size: 15px;
   font-weight: 800;
-  color: #f8fafc;
+  color: #E6C252;
+  letter-spacing: 0.02em;
 }
 
 .badge {
-  background: #063b2d;
-  color: #a7f3d0;
-  border: 1px solid #10b981;
+  background: rgba(230, 194, 82, 0.16);
+  color: #E6C252;
+  border: 1px solid rgba(230, 194, 82, 0.45);
   border-radius: 10px;
   padding: 2px 8px;
   font-size: 11px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .update-pill {
@@ -2087,9 +2332,9 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  background: #0c2c38;
-  border: 1px solid #14b8a6;
-  border-radius: 9px;
+  background: #124E35;
+  border: 1px solid #00E599;
+  border-radius: 11px;
   padding: 6px 9px;
 }
 
@@ -2100,14 +2345,14 @@ body {
 .update-text {
   font-size: 11px;
   font-weight: 700;
-  color: #99f6e4;
+  color: #F8FAFC;
 }
 
 .btn-update {
-  background: #14b8a6;
-  color: #062229;
+  background: #00E599;
+  color: #093624;
   border: none;
-  border-radius: 6px;
+  border-radius: 7px;
   padding: 4px 8px;
   font-size: 11px;
   font-weight: 800;
@@ -2116,24 +2361,24 @@ body {
 }
 
 .btn-update:hover {
-  background: #2dd4bf;
+  filter: brightness(1.08);
 }
 
 .card {
-  background: #141c28;
-  border: 1px solid #263246;
-  border-radius: 10px;
+  background: #1A2130;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
   padding: 10px 12px;
 }
 
 .status-active {
-  border-color: #10b981;
-  background: #0c261f;
+  border-color: rgba(0, 229, 153, 0.45);
+  background: #124E35;
 }
 
 .status-paused {
-  border-color: #f59e0b;
-  background: #2e1f08;
+  border-color: #F59E0B;
+  background: rgba(245, 158, 11, 0.12);
 }
 
 .status-title {
@@ -2184,123 +2429,71 @@ body {
 }
 
 .sync-connected {
-  background: #063b2d;
-  color: #a7f3d0;
-  border: 1px solid #10b981;
+  background: rgba(0, 229, 153, 0.14);
+  color: #00E599;
+  border: 1px solid rgba(0, 229, 153, 0.45);
 }
 
 .sync-standalone {
-  background: #1a2333;
-  color: #cbd5e1;
-  border: 1px solid #334155;
+  background: #212A3C;
+  color: #94A3B8;
+  border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .sync-live {
   margin-top: 7px;
   padding-top: 7px;
-  border-top: 1px solid #223047;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
 
-.sync-live[hidden] {
-  display: none;
-}
-
 .sync-line {
   font-size: 11.5px;
-  color: #e2e8f0;
+  color: #F8FAFC;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .sync-muted {
-  color: #94a3b8;
+  color: #94A3B8;
   font-weight: 500;
 }
 
 .sync-focus {
   margin-top: 2px;
-  background: #102a36;
-  border: 1px solid #14b8a6;
-  color: #99f6e4;
-  border-radius: 6px;
+  background: #124E35;
+  border: 1px solid #00E599;
+  color: #00E599;
+  border-radius: 7px;
   padding: 3px 7px;
   font-size: 11px;
   font-weight: 700;
 }
 
-.sync-focus[hidden] {
-  display: none;
-}
-
-.pair-details {
-  margin-top: 7px;
-}
-
 .pair-summary {
   cursor: pointer;
-  color: #38bdf8;
+  color: #E6C252;
   font-size: 11.5px;
   font-weight: 700;
   user-select: none;
   list-style: none;
 }
 
-.pair-summary::-webkit-details-marker {
-  display: none;
-}
-
-.pair-summary::before {
-  content: "▸ ";
-}
-
-.pair-details[open] > .pair-summary::before {
-  content: "▾ ";
-}
-
-.pair-body {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.pair-btns {
-  display: flex;
-  gap: 6px;
-  margin-top: 6px;
-}
-
-.field-lbl {
-  display: block;
-  font-size: 11.5px;
-  font-weight: 700;
-  color: #94a3b8;
-  margin-bottom: 4px;
-}
-
-.field-gap {
-  margin-top: 9px;
-}
-
-.field-gap-sm {
-  margin-top: 5px;
-}
-
 .control {
   width: 100%;
-  background: #0e131b;
-  color: #e5e9f0;
-  border: 1px solid #2b3a52;
-  border-radius: 7px;
+  background: #212A3C;
+  color: #F8FAFC;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 8px;
   padding: 6px 8px;
   font-size: 12.5px;
 }
 
 .control:focus {
   outline: none;
-  border-color: #38bdf8;
+  border-color: #00E599;
 }
 
 .control-sm {
@@ -2531,6 +2724,7 @@ def build_x_guard_popup_js() -> str:
     tiktok: 0,
     facebook_reels: 0,
     bonusMin: 0,
+    blockedToday: 0,
   };
 
   const STORAGE_KEYS = [
@@ -2598,6 +2792,7 @@ def build_x_guard_popup_js() -> str:
       tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
       facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
       bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
+      blockedToday: Math.max(0, Math.floor(Number(src.blockedToday || 0) || 0)),
     };
   }
 
@@ -2612,14 +2807,29 @@ def build_x_guard_popup_js() -> str:
     if (!shortsBudgetSelect || !shortsUsageBadge) return;
     const sc = normalizeShortsConfig(state.shortsConfig);
     const su = normalizeShortsUsage(state.shortsUsage);
+    const modes = [sc.youtube_shorts, sc.instagram_reels, sc.tiktok, sc.facebook_reels];
+    const allHide = modes.every((m) => m === "hide");
+    const anyBudget = modes.some((m) => m === "budget");
+    const anyHide = modes.some((m) => m === "hide");
     const usedSec = su.youtube_shorts + su.instagram_reels + su.tiktok + su.facebook_reels;
     const totalBudgetSec = (sc.dailyBudgetMin + su.bonusMin) * 60;
     const leftSec = Math.max(0, totalBudgetSec - usedSec);
 
-    shortsUsageBadge.textContent = formatMMSS(usedSec) + " used • " + formatMMSS(leftSec) + " left";
-    if (totalBudgetSec > 0 && usedSec / totalBudgetSec >= 0.8) {
-      shortsUsageBadge.className = "shorts-badge warn";
+    if (allHide) {
+      shortsUsageBadge.textContent = "Hide Active • " + su.blockedToday + " blocked";
+      shortsUsageBadge.className = "shorts-badge";
+    } else if (anyBudget) {
+      shortsUsageBadge.textContent = formatMMSS(usedSec) + " used • " + formatMMSS(leftSec) + " left";
+      if (totalBudgetSec > 0 && usedSec / totalBudgetSec >= 0.8) {
+        shortsUsageBadge.className = "shorts-badge warn";
+      } else {
+        shortsUsageBadge.className = "shorts-badge";
+      }
+    } else if (anyHide) {
+      shortsUsageBadge.textContent = "Hide Active • " + su.blockedToday + " blocked";
+      shortsUsageBadge.className = "shorts-badge";
     } else {
+      shortsUsageBadge.textContent = "Regulator Off";
       shortsUsageBadge.className = "shorts-badge";
     }
 
@@ -3312,8 +3522,8 @@ def build_x_guard_calm_gate_css() -> str:
 
 body {
   min-height: 100vh;
-  background: radial-gradient(circle at top, #13202e 0%, #0e131b 65%);
-  color: #e5e9f0;
+  background: radial-gradient(circle at top, #093624 0%, #111622 65%);
+  color: #F8FAFC;
   font-family: "Noto Sans", "Inter", system-ui, -apple-system, sans-serif;
   display: flex;
   align-items: center;
@@ -3338,13 +3548,13 @@ body {
 .title {
   font-size: 18px;
   font-weight: 800;
-  color: #d8f3f0;
+  color: #E6C252;
 }
 
 .mute-btn {
-  background: #182334;
-  border: 1px solid #2b3e58;
-  color: #cbd5e1;
+  background: #212A3C;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  color: #F8FAFC;
   border-radius: 8px;
   padding: 5px 12px;
   font-size: 12px;
@@ -3353,13 +3563,13 @@ body {
 }
 
 .mute-btn:hover {
-  background: #223047;
+  background: #2A364C;
 }
 
 .strict-banner {
-  background: #332109;
-  border: 1px solid #f59e0b;
-  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid #F59E0B;
+  color: #FCD34D;
   border-radius: 10px;
   padding: 10px 14px;
   font-size: 13px;
@@ -3372,11 +3582,11 @@ body {
 }
 
 .card {
-  background: #141c28;
-  border: 1px solid #243247;
-  border-radius: 16px;
+  background: #1A2130;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
   padding: 28px 24px;
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.38);
 }
 
 .stage {
@@ -3523,26 +3733,26 @@ h1 {
 }
 
 .btn-primary {
-  background: #1f6f78;
-  color: #f8fafc;
-  border: 1px solid #38b2ac;
+  background: #124E35;
+  color: #F8FAFC;
+  border: 1px solid #00E599;
 }
 
 .btn-primary:hover {
-  background: #28858f;
+  background: #166343;
 }
 
 .btn-keep {
   width: 100%;
-  background: #059669;
-  color: #ffffff;
-  border: 1.5px solid #10b981;
+  background: #124E35;
+  color: #00E599;
+  border: 1.5px solid #00E599;
   font-size: 15.5px;
   padding: 14px 20px;
 }
 
 .btn-keep:hover {
-  background: #047857;
+  background: #166343;
 }
 
 .secondary-actions {
@@ -4355,8 +4565,8 @@ def build_x_guard_focus_blocked_css() -> str:
 
 body {
   min-height: 100vh;
-  background: radial-gradient(circle at top, #122634 0%, #0e131b 65%);
-  color: #e5e9f0;
+  background: radial-gradient(circle at top, #093624 0%, #111622 65%);
+  color: #F8FAFC;
   font-family: "Noto Sans", "Inter", system-ui, -apple-system, sans-serif;
   display: flex;
   align-items: center;
@@ -4370,9 +4580,9 @@ body {
 }
 
 .card {
-  background: #141c28;
-  border: 1px solid #1e3a4c;
-  border-radius: 16px;
+  background: #1A2130;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
   padding: 32px 26px;
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.38);
   text-align: center;
@@ -4383,9 +4593,9 @@ body {
 
 .badge {
   align-self: center;
-  background: #0d2f3a;
-  color: #5eead4;
-  border: 1px solid #14b8a6;
+  background: rgba(230, 194, 82, 0.16);
+  color: #E6C252;
+  border: 1px solid rgba(230, 194, 82, 0.45);
   border-radius: 999px;
   padding: 4px 12px;
   font-size: 12px;
@@ -4395,18 +4605,18 @@ body {
 h1 {
   font-size: 26px;
   font-weight: 800;
-  color: #f8fafc;
+  color: #F8FAFC;
 }
 
 .subtitle {
-  color: #94a3b8;
+  color: #94A3B8;
   font-size: 14px;
   line-height: 1.55;
 }
 
 .countdown-box {
-  background: #0e1622;
-  border: 1px solid #26384e;
+  background: #212A3C;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 16px;
 }
@@ -4416,13 +4626,13 @@ h1 {
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: #64748b;
+  color: #64748B;
 }
 
 .countdown-val {
   font-size: 40px;
   font-weight: 800;
-  color: #2dd4bf;
+  color: #E6C252;
   margin-top: 4px;
   font-variant-numeric: tabular-nums;
 }
@@ -4469,7 +4679,7 @@ h1 {
 
 .status-msg {
   font-size: 12.5px;
-  color: #99f6e4;
+  color: #00E599;
   min-height: 18px;
 }
 
@@ -4482,32 +4692,32 @@ h1 {
 
 .btn {
   display: inline-block;
-  border-radius: 9px;
+  border-radius: 10px;
   padding: 10px 18px;
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
   text-decoration: none;
-  border: 1px solid #334155;
+  border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 .btn-secondary {
-  background: #1b2434;
-  color: #cbd5e1;
+  background: #212A3C;
+  color: #F8FAFC;
 }
 
 .btn-secondary:hover {
-  background: #243146;
+  background: #2B364D;
 }
 
 .btn-primary {
-  background: #0d9488;
-  border-color: #2dd4bf;
-  color: #042f2e;
+  background: #124E35;
+  border-color: #00E599;
+  color: #F8FAFC;
 }
 
 .btn-primary:hover {
-  filter: brightness(1.08);
+  filter: brightness(1.1);
 }
 
 .btn[hidden] {
@@ -4684,10 +4894,12 @@ def build_x_guard_shorts_regulator_js() -> str:
     tiktok: 0,
     facebook_reels: 0,
     bonusMin: 0,
+    blockedToday: 0,
   };
   const HIDDEN_ATTR = "data-miqat-shorts-hidden";
   const PREV_DISPLAY_ATTR = "data-miqat-prev-display";
   const PILL_ID = "miqat-shorts-pill";
+  const VEIL_ID = "miqat-shorts-veil";
 
   let shortsConfig = Object.assign({}, DEFAULT_SHORTS_CONFIG);
   let shortsUsage = Object.assign({}, DEFAULT_SHORTS_USAGE);
@@ -4701,6 +4913,21 @@ def build_x_guard_shorts_regulator_js() -> str:
   let unsavedTicks = 0;
   let tickTimer = null;
   let scanScheduled = false;
+  let pendingPillState = null;
+  let pillDomListenerAdded = false;
+  let lastLoggedKey = "";
+
+  function debugLog() {
+    try {
+      const args = Array.prototype.slice.call(arguments);
+      args.unshift("[Miqat Shorts]");
+      console.debug.apply(console, args);
+    } catch (_err) {
+      // Ignore console errors
+    }
+  }
+
+  debugLog("boot", HOST, PLATFORM, window.location.href);
 
   function todayKey() {
     const d = new Date();
@@ -4734,6 +4961,7 @@ def build_x_guard_shorts_regulator_js() -> str:
       tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
       facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
       bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
+      blockedToday: Math.max(0, Math.floor(Number(src.blockedToday || 0) || 0)),
     };
   }
 
@@ -4845,19 +5073,88 @@ def build_x_guard_shorts_regulator_js() -> str:
     return mm + ":" + ss;
   }
 
+  function pauseAndMuteAllVideos() {
+    const videos = safeQueryAll("video");
+    for (let i = 0; i < videos.length; i += 1) {
+      const v = videos[i];
+      if (!v) continue;
+      try {
+        v.muted = true;
+        v.volume = 0;
+        if (typeof v.pause === "function") v.pause();
+      } catch (_err) {
+        // Ignore restricted media elements
+      }
+    }
+  }
+
+  function mountBlockVeil() {
+    const root = document.documentElement;
+    if (!root || document.getElementById(VEIL_ID)) return;
+    const veil = document.createElement("div");
+    veil.id = VEIL_ID;
+    veil.style.cssText = [
+      "position: fixed",
+      "inset: 0",
+      "width: 100vw",
+      "height: 100vh",
+      "background: #0e131b",
+      "z-index: 2147483647",
+      "pointer-events: all",
+    ].join("; ");
+    root.appendChild(veil);
+  }
+
+  function removeBlockVeil() {
+    const existing = document.getElementById(VEIL_ID);
+    if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+  }
+
   function redirectToBlocked(reason) {
     if (redirecting || isBlockedPage()) return;
     redirecting = true;
+    pauseAndMuteAllVideos();
+    mountBlockVeil();
+
+    let blockedUrl = "";
     try {
-      const url = chrome.runtime.getURL(
+      blockedUrl = chrome.runtime.getURL(
         "shorts_blocked.html?platform=" +
           encodeURIComponent(PLATFORM) +
           "&reason=" +
           encodeURIComponent(reason)
       );
-      window.location.replace(url);
     } catch (_err) {
       redirecting = false;
+      return;
+    }
+
+    debugLog("redirect", PLATFORM, reason, blockedUrl);
+    const fallbackReplace = () => {
+      try {
+        window.location.replace(blockedUrl);
+      } catch (_err) {
+        redirecting = false;
+      }
+    };
+
+    try {
+      if (chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+        chrome.runtime.sendMessage(
+          { type: "SHORTS_REDIRECT", url: blockedUrl },
+          (resp) => {
+            if (chrome.runtime.lastError || !resp || !resp.ok) {
+              fallbackReplace();
+            }
+          }
+        );
+      } else {
+        fallbackReplace();
+      }
+    } catch (_err) {
+      fallbackReplace();
     }
   }
 
@@ -4874,6 +5171,7 @@ def build_x_guard_shorts_regulator_js() -> str:
   }
 
   function removePill() {
+    pendingPillState = null;
     const existing = document.getElementById(PILL_ID);
     if (existing && existing.parentNode) {
       existing.parentNode.removeChild(existing);
@@ -4881,8 +5179,26 @@ def build_x_guard_shorts_regulator_js() -> str:
   }
 
   function updatePill(leftSec, usedRatio) {
-    const root = document.body || document.documentElement;
-    if (!root) return;
+    if (!document.body) {
+      pendingPillState = { leftSec, usedRatio };
+      if (!pillDomListenerAdded) {
+        pillDomListenerAdded = true;
+        document.addEventListener(
+          "DOMContentLoaded",
+          () => {
+            pillDomListenerAdded = false;
+            if (pendingPillState) {
+              const s = pendingPillState;
+              pendingPillState = null;
+              updatePill(s.leftSec, s.usedRatio);
+            }
+          },
+          { once: true }
+        );
+      }
+      return;
+    }
+    pendingPillState = null;
     let pill = document.getElementById(PILL_ID);
     if (!pill) {
       pill = document.createElement("div");
@@ -4902,7 +5218,7 @@ def build_x_guard_shorts_regulator_js() -> str:
         "user-select: none",
         "box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35)",
       ].join("; ");
-      root.appendChild(pill);
+      document.body.appendChild(pill);
     }
     if (usedRatio >= 0.8) {
       pill.style.background = "rgba(51, 33, 9, 0.94)";
@@ -4999,6 +5315,71 @@ def build_x_guard_shorts_regulator_js() -> str:
       ).forEach((a) => {
         hideElement(a);
       });
+
+      const isProtectedContainer = (el) => {
+        if (!el || el.nodeType !== 1) return true;
+        const tag = String(el.tagName || "").toUpperCase();
+        const role = String(el.getAttribute("role") || "").toLowerCase();
+        if (tag === "MAIN" || tag === "BODY" || tag === "HTML" || tag === "ARTICLE") return true;
+        if (role === "main" || role === "feed") return true;
+        const txt = String(el.textContent || "").toLowerCase();
+        if (
+          txt.indexOf("create story") !== -1 ||
+          txt.indexOf("what's on your mind") !== -1 ||
+          txt.indexOf("stories") !== -1
+        ) {
+          return true;
+        }
+        if (el.querySelector && el.querySelector("textarea, [contenteditable='true']")) {
+          return true;
+        }
+        return false;
+      };
+
+      // Home Reels / Short videos tile (next to Stories)
+      safeQueryAll("a, [role='link'], [role='button'], [role='tab']").forEach((el) => {
+        if (!el || el.getAttribute(HIDDEN_ATTR) === "1") return;
+        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        const href = String(el.getAttribute("href") || "").toLowerCase();
+        const isReelsTile =
+          (txt.indexOf("reels") !== -1 && txt.indexOf("short videos") !== -1) ||
+          (txt === "reels" && (href.indexOf("/reel") !== -1 || href.indexOf("/reels") !== -1));
+        if (!isReelsTile) return;
+
+        let target = el;
+        let cur = el.parentElement;
+        for (let i = 0; i < 4 && cur; i += 1) {
+          const curTxt = String(cur.textContent || "").replace(/\s+/g, " ").trim();
+          if (curTxt.length >= 220 || isProtectedContainer(cur)) break;
+          target = cur;
+          cur = cur.parentElement;
+        }
+        if (!isProtectedContainer(target)) {
+          hideElement(target);
+        }
+      });
+
+      // In-feed Reels shelves containing a Reels heading and /reel/ links
+      safeQueryAll("h2, h3, h4, span").forEach((el) => {
+        if (!el || el.children.length > 1) return;
+        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (txt !== "reels" && txt !== "reels and short videos") return;
+        let cur = el.parentElement;
+        for (let i = 0; i < 6 && cur; i += 1) {
+          if (cur.tagName === "MAIN" || cur.getAttribute("role") === "main" || cur.getAttribute("role") === "feed") {
+            break;
+          }
+          const curTxt = String(cur.textContent || "").toLowerCase();
+          if (curTxt.indexOf("create story") !== -1 || curTxt.indexOf("what's on your mind") !== -1) {
+            break;
+          }
+          if (cur.querySelector && cur.querySelector("a[href*='/reel/'], a[href*='/reels/']")) {
+            hideElement(cur);
+            break;
+          }
+          cur = cur.parentElement;
+        }
+      });
     }
   }
 
@@ -5041,6 +5422,17 @@ def build_x_guard_shorts_regulator_js() -> str:
     const curfewReason = getActiveCurfewReason();
     const mode = shortsConfig[PLATFORM] || "hide";
     const onShortRoute = isShortFormRoute();
+    const stateKey = PLATFORM + "|" + mode + "|" + curfewReason + "|" + onShortRoute + "|" + window.location.pathname;
+    if (stateKey !== lastLoggedKey) {
+      lastLoggedKey = stateKey;
+      debugLog("eval", {
+        platform: PLATFORM,
+        mode,
+        curfewReason,
+        onShortRoute,
+        path: window.location.pathname,
+      });
+    }
 
     if (curfewReason) {
       removePill();
@@ -5048,6 +5440,8 @@ def build_x_guard_shorts_regulator_js() -> str:
       hideShortFormDom();
       if (onShortRoute) {
         redirectToBlocked(curfewReason);
+      } else {
+        removeBlockVeil();
       }
       return;
     }
@@ -5058,6 +5452,8 @@ def build_x_guard_shorts_regulator_js() -> str:
       hideShortFormDom();
       if (onShortRoute) {
         redirectToBlocked("hard_block");
+      } else {
+        removeBlockVeil();
       }
       return;
     }
@@ -5066,6 +5462,7 @@ def build_x_guard_shorts_regulator_js() -> str:
     restoreHiddenElements();
 
     if (mode === "off") {
+      removeBlockVeil();
       removePill();
       setGrayscale(false);
       return;
@@ -5078,6 +5475,7 @@ def build_x_guard_shorts_regulator_js() -> str:
     const usedRatio = budgetSec > 0 ? usedSec / budgetSec : 1;
 
     if (!onShortRoute) {
+      removeBlockVeil();
       removePill();
       setGrayscale(false);
       return;
@@ -5090,6 +5488,7 @@ def build_x_guard_shorts_regulator_js() -> str:
       return;
     }
 
+    removeBlockVeil();
     updatePill(leftSec, usedRatio);
     setGrayscale(usedRatio >= 0.8);
   }
@@ -5135,7 +5534,7 @@ def build_x_guard_shorts_regulator_js() -> str:
 
     updatePill(leftSec, usedRatio);
     setGrayscale(usedRatio >= 0.8);
-    if (lastFlushTs === 0 || unsavedTicks >= 5 || Date.now() - lastFlushTs >= 5000) {
+    if (lastFlushTs === 0 || unsavedTicks >= 2 || Date.now() - lastFlushTs >= 2000) {
       flushUsageToStorage(false);
     }
   }
@@ -5149,8 +5548,8 @@ def build_x_guard_shorts_regulator_js() -> str:
     });
   }
 
-  function handleUrlChange() {
-    if (window.location.href !== lastUrl) {
+  function handleUrlChange(force) {
+    if (force || window.location.href !== lastUrl) {
       lastUrl = window.location.href;
       redirecting = false;
       enforceState();
@@ -5185,6 +5584,7 @@ def build_x_guard_shorts_regulator_js() -> str:
               tiktok: Math.max(shortsUsage.tiktok, incoming.tiktok),
               facebook_reels: Math.max(shortsUsage.facebook_reels, incoming.facebook_reels),
               bonusMin: incoming.bonusMin,
+              blockedToday: Math.max(shortsUsage.blockedToday, incoming.blockedToday),
             };
           } else {
             shortsUsage = incoming;
@@ -5214,9 +5614,8 @@ def build_x_guard_shorts_regulator_js() -> str:
   });
 
   function startObserver() {
-    const target = document.documentElement || document.body;
-    if (target) {
-      observer.observe(target, { childList: true, subtree: true });
+    if (document.documentElement) {
+      observer.observe(document.documentElement, { childList: true, subtree: true });
     }
   }
 
@@ -5227,7 +5626,17 @@ def build_x_guard_shorts_regulator_js() -> str:
     document.addEventListener("DOMContentLoaded", startObserver, { once: true });
   }
 
-  window.addEventListener("popstate", handleUrlChange);
+  window.addEventListener("popstate", () => handleUrlChange(false));
+  if (window.navigation && typeof window.navigation.addEventListener === "function") {
+    window.navigation.addEventListener("currententrychange", () => handleUrlChange(true));
+  }
+  if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (msg && msg.type === "SPA_URL_CHANGED") {
+        handleUrlChange(true);
+      }
+    });
+  }
   window.addEventListener("yt-navigate-finish", () => {
     redirecting = false;
     lastUrl = window.location.href;
@@ -5307,8 +5716,8 @@ def build_x_guard_shorts_blocked_css() -> str:
 
 body {
   min-height: 100vh;
-  background: radial-gradient(circle at top, #122634 0%, #0e131b 65%);
-  color: #e5e9f0;
+  background: radial-gradient(circle at top, #093624 0%, #111622 65%);
+  color: #F8FAFC;
   font-family: "Noto Sans", "Inter", system-ui, -apple-system, sans-serif;
   display: flex;
   align-items: center;
@@ -5322,9 +5731,9 @@ body {
 }
 
 .card {
-  background: #141c28;
-  border: 1px solid #1e3a4c;
-  border-radius: 16px;
+  background: #1A2130;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
   padding: 32px 26px;
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.38);
   text-align: center;
@@ -5335,9 +5744,9 @@ body {
 
 .badge {
   align-self: center;
-  background: #0d2f3a;
-  color: #5eead4;
-  border: 1px solid #14b8a6;
+  background: rgba(0, 229, 153, 0.14);
+  color: #00E599;
+  border: 1px solid rgba(0, 229, 153, 0.45);
   border-radius: 999px;
   padding: 4px 12px;
   font-size: 12px;
@@ -5345,19 +5754,19 @@ body {
 }
 
 .badge.warn {
-  background: #332109;
-  color: #fde68a;
-  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+  color: #FCD34D;
+  border-color: #F59E0B;
 }
 
 h1 {
   font-size: 24px;
   font-weight: 800;
-  color: #f8fafc;
+  color: #F8FAFC;
 }
 
 .subtitle {
-  color: #94a3b8;
+  color: #94A3B8;
   font-size: 14px;
   line-height: 1.55;
 }
@@ -5369,8 +5778,8 @@ h1 {
 
 .stat-box {
   flex: 1;
-  background: #0e1622;
-  border: 1px solid #26384e;
+  background: #212A3C;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 14px 12px;
 }
@@ -5380,13 +5789,13 @@ h1 {
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: #64748b;
+  color: #64748B;
 }
 
 .stat-val {
   font-size: 28px;
   font-weight: 800;
-  color: #2dd4bf;
+  color: #E6C252;
   margin-top: 4px;
   font-variant-numeric: tabular-nums;
 }
@@ -6161,6 +6570,7 @@ class ContentGuardTab(QWidget):
         tray=None,
         notify_fn=None,
         bridge_server=None,
+        embed_layer3: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -6169,6 +6579,7 @@ class ContentGuardTab(QWidget):
         self.tray = tray
         self.notify_fn = notify_fn
         self.bridge_server = bridge_server
+        self._embed_layer3 = bool(embed_layer3)
         ensure_guard_config(self.data)
         self._cfg = self.data["content_guard"]
 
@@ -6369,8 +6780,9 @@ class ContentGuardTab(QWidget):
         hdr.setStyleSheet("font-size: 16px; font-weight: 800; color: #f8fafc;")
         self.lbl_urges_badge = QLabel("")
         self.lbl_urges_badge.setStyleSheet(
-            "background-color: #063b2d; color: #a7f3d0; border: 1px solid #10b981; "
-            "border-radius: 11px; padding: 3px 10px; font-size: 12px; font-weight: 700;"
+            "background-color: rgba(230, 194, 82, 0.16); color: #E6C252; "
+            "border: 1px solid rgba(230, 194, 82, 0.45); "
+            "border-radius: 11px; padding: 3px 10px; font-size: 12px; font-weight: 800;"
         )
         self._refresh_urges_badge()
         self.btn_refresh = QPushButton("↻ Refresh")
@@ -6418,7 +6830,7 @@ class ContentGuardTab(QWidget):
         l1.setContentsMargins(14, 12, 14, 12)
         l1.setSpacing(8)
         l1_title = QLabel("Layer 1 — System DNS & /etc/hosts Blocklist")
-        l1_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 14px;")
+        l1_title.setStyleSheet("font-weight: 800; color: #E6C252; font-size: 14px;")
         l1.addWidget(l1_title)
 
         dns_row = QHBoxLayout()
@@ -6478,7 +6890,7 @@ class ContentGuardTab(QWidget):
         l2.setContentsMargins(14, 12, 14, 12)
         l2.setSpacing(8)
         l2_title = QLabel("Layer 2 — KWin Active Browser Guard (Wayland)")
-        l2_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 14px;")
+        l2_title.setStyleSheet("font-weight: 800; color: #E6C252; font-size: 14px;")
         l2.addWidget(l2_title)
 
         l2_top = QHBoxLayout()
@@ -6532,11 +6944,12 @@ class ContentGuardTab(QWidget):
         # 4b. Layer 3 Controls — X (Twitter) Sensitive Media Guard Extension
         l3_card = QFrame()
         l3_card.setObjectName("card")
+        self.layer3_card = l3_card
         l3 = QVBoxLayout(l3_card)
         l3.setContentsMargins(14, 12, 14, 12)
         l3.setSpacing(8)
-        l3_title = QLabel("Layer 3 — X (Twitter) Sensitive Media Guard (Browser Extension)")
-        l3_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 14px;")
+        l3_title = QLabel("Layer 3 — X (Twitter) & Short-Form Regulator (Browser Extension)")
+        l3_title.setStyleSheet("font-weight: 800; color: #E6C252; font-size: 14px;")
         l3.addWidget(l3_title)
 
         x_mode_row = QHBoxLayout()
@@ -6646,7 +7059,8 @@ class ContentGuardTab(QWidget):
         l3.addLayout(shorts_row)
         self.update_shorts_usage(self._cfg.get("shorts_usage_today", {}))
 
-        lay.addWidget(l3_card)
+        if self._embed_layer3:
+            lay.addWidget(l3_card)
 
         # Slot for Game Guard card mounted by main app
         self._game_guard_slot = QVBoxLayout()
@@ -6659,7 +7073,7 @@ class ContentGuardTab(QWidget):
         dl.setContentsMargins(14, 12, 14, 12)
         dl.setSpacing(8)
         dom_title = QLabel("Custom Blocked Domains")
-        dom_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 14px;")
+        dom_title.setStyleSheet("font-weight: 800; color: #E6C252; font-size: 14px;")
         dl.addWidget(dom_title)
 
         add_row = QHBoxLayout()
@@ -6697,7 +7111,7 @@ class ContentGuardTab(QWidget):
         sl.setContentsMargins(14, 12, 14, 12)
         sl.setSpacing(8)
         strict_title = QLabel("Anti-Bypass & Strict Lock")
-        strict_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 14px;")
+        strict_title.setStyleSheet("font-weight: 800; color: #E6C252; font-size: 14px;")
         sl.addWidget(strict_title)
 
         mode_row = QHBoxLayout()

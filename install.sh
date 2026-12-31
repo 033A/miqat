@@ -19,6 +19,7 @@ MODULES=(
   "bridge_server.py"
   "package_extension.py"
   "game_guard.py"
+  "ui_theme.py"
 )
 EXECUTABLES=("miqat.py" "miqat-guard-helper.py" "package_extension.py")
 
@@ -66,13 +67,15 @@ for mod in "${MODULES[@]}"; do
 done
 
 info "Installing ${#MODULES[@]} modules to ${BIN_DIR}..."
-mkdir -p "$BIN_DIR" "$APP_DIR" "$AUTOSTART_DIR"
+ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
+mkdir -p "$BIN_DIR" "$APP_DIR" "$AUTOSTART_DIR" "$ICON_DIR"
 for mod in "${MODULES[@]}"; do
   install -m 0644 "$SRC_DIR/$mod" "$BIN_DIR/$mod"
 done
 for exe in "${EXECUTABLES[@]}"; do
   chmod 0755 "$BIN_DIR/$exe"
 done
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import ui_theme; ui_theme.export_app_icon_svg()' "$BIN_DIR" || true
 
 cat << DESKTOP > "$APP_DIR/miqat.desktop"
 [Desktop Entry]
@@ -80,7 +83,7 @@ Name=Miqat
 Comment=Free Forever · Open Source · Prayer-Anchored Focus & Content Guard
 Exec=/usr/bin/python3 ${BIN_DIR}/miqat.py
 StartupWMClass=miqat
-Icon=clock
+Icon=miqat
 Terminal=false
 Type=Application
 Categories=Utility;Office;
