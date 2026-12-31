@@ -382,6 +382,7 @@ def _write_chime(path: Path, notes: list[tuple[float, float]]):
             env = min(1.0, i / 400.0) * max(0.0, 1.0 - (i / n) ** 1.6)
             val = int(14000 * env * math.sin(2.0 * math.pi * freq * t))
             frames += struct.pack("<h", val)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
