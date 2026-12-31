@@ -7,6 +7,10 @@ recommendations (prayer splits, late-night drift, dead gaps).
 
 from __future__ import annotations
 
+import copy
+import json
+import re
+import uuid
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -46,6 +50,24 @@ CATEGORIES: tuple[str, ...] = (
     "custom",
 )
 DAY_NAMES: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+DAY_TYPES: tuple[str, ...] = ("work_day", "friday", "day_off")
+DAY_TYPE_LABELS: dict[str, str] = {
+    "work_day": "Work Day",
+    "friday": "Friday (Jumu'ah)",
+    "day_off": "Day Off",
+}
+WORK_WEEK_PRESETS: dict[str, list[int]] = {
+    "sun_thu": [6, 0, 1, 2, 3],
+    "mon_fri": [0, 1, 2, 3, 4],
+}
+PRESET_FORMAT = "miqat-schedule-preset"
+PRESET_SCHEMA_VERSION = 1
+DEFAULT_SCHEDULE_CONFIG: dict[str, Any] = {
+    "work_days": [6, 0, 1, 2, 3],
+    "work_week_preset": "sun_thu",
+    "active_preset_id": "balanced",
+    "today_override": {"date": None, "day_type": None},
+}
 
 _WINDOW_LABELS: dict[str, str] = dict(PRAYER_WINDOWS)
 _ALL_DAYS: list[int] = [0, 1, 2, 3, 4, 5, 6]
@@ -146,198 +168,332 @@ def _make_task(
     }
 
 
-def default_tasks() -> list[dict[str, Any]]:
-    """Seed the default Miqat tasks preserving historical block IDs."""
-    return [
-        _make_task(
-            id="tahajjud",
-            title="Wake Up & Tahajjud",
-            desc="Wudu, quiet prayer, and du'a.",
-            category="prayer",
-            duration_min=40,
-            days_of_week=_ALL_DAYS,
-            habit_key="tahajjud",
-            mode="prayer_relative",
-            anchor_prayer="Fajr",
-            offset_min=-40,
-            priority=1,
-            flexible=False,
-        ),
-        _make_task(
+def _build_starter_presets() -> dict[str, dict[str, Any]]:
+    """Build the 5 global, city-agnostic starter presets."""
+    def _fajr(dur: int = 30, title: str = "Fajr Prayer & Adhkar", desc: str = "Dawn prayer and morning remembrance.") -> dict[str, Any]:
+        return _make_task(
             id="fajr",
-            title="Fajr in Mosque",
-            desc="Congregation + morning adhkar.",
+            title=title,
+            desc=desc,
             category="prayer",
-            duration_min=30,
-            days_of_week=_ALL_DAYS,
+            duration_min=dur,
             habit_key="fajr",
             mode="prayer_relative",
             anchor_prayer="Fajr",
             offset_min=0,
-            priority=1,
-            flexible=False,
-        ),
-        _make_task(
-            id="shower",
-            title="Shower & Breakfast",
-            desc="Clean transition before your morning block.",
-            category="routine",
-            duration_min=30,
-            days_of_week=_ALL_DAYS,
-            mode="prayer_relative",
-            anchor_prayer="Fajr",
-            offset_min=30,
-            priority=1,
-            flexible=True,
-        ),
-        _make_task(
-            id="uni",
-            title="University (Fixed)",
-            desc="Lectures & labs + Dhuhr on campus.",
-            category="uni",
-            duration_min=390,
-            days_of_week=[0, 2],
-            mode="fixed",
-            fixed_start="06:30",
-            fixed_end="13:00",
-            priority=1,
-            flexible=False,
-        ),
-        _make_task(
-            id="sprech_am",
-            title="SprechCard (Dev / Video)",
-            desc="Peak deep-work block. Alternate coding & video days.",
-            category="work",
-            duration_min=150,
-            days_of_week=[1, 3, 4, 5, 6],
-            focusable=True,
-            habit_key="sprechcard",
-            mode="prayer_window",
-            window="fajr_to_dhuhr",
-            priority=1,
-            flexible=True,
-        ),
-        _make_task(
-            id="uni_study",
-            title="Uni Studying",
-            desc="Focused coursework and lecture review.",
-            category="uni",
-            duration_min=120,
-            days_of_week=[1, 3, 4, 5, 6],
-            focusable=True,
-            habit_key="uni_study",
-            mode="prayer_window",
-            window="fajr_to_dhuhr",
-            priority=2,
-            flexible=True,
-        ),
-        _make_task(
-            id="dhuhr_rest",
-            title="Dhuhr, Lunch & Qailulah",
-            desc="Prayer, lunch, and midday rest / nap.",
-            category="rest",
-            duration_min=90,
-            days_of_week=_ALL_DAYS,
-            mode="prayer_window",
-            window="dhuhr_to_asr",
-            priority=1,
-            flexible=False,
-        ),
-        _make_task(
-            id="afternoon",
-            title="Asr + Uni / SprechCard",
-            desc="Wrap up study goals or lighter SprechCard tasks.",
-            category="work",
-            duration_min=90,
-            days_of_week=_ALL_DAYS,
-            focusable=True,
-            habit_key="uni_study",
-            mode="prayer_window",
-            window="asr_to_maghrib",
-            priority=1,
-            flexible=True,
-        ),
-        _make_task(
-            id="family",
-            title="Maghrib & Family Time",
-            desc="Prayer, evening adhkar, dinner/tea with family.",
-            category="family",
-            duration_min=60,
-            days_of_week=_ALL_DAYS,
-            mode="prayer_window",
-            window="maghrib_to_isha",
-            priority=1,
-            flexible=False,
-        ),
-        _make_task(
+        )
+
+    def _isha() -> dict[str, Any]:
+        return _make_task(
             id="isha",
             title="Isha Prayer",
-            desc="Pray Isha and reset for the evening block.",
+            desc="Night prayer and wind-down transition.",
             category="prayer",
             duration_min=20,
-            days_of_week=_ALL_DAYS,
             mode="prayer_relative",
             anchor_prayer="Isha",
             offset_min=0,
-            priority=1,
-            flexible=False,
-        ),
-        _make_task(
-            id="sprech_pm",
-            title="SprechCard Dev / Video",
-            desc="Evening coding, planning, or video edits.",
-            category="work",
-            duration_min=60,
-            days_of_week=_ALL_DAYS,
-            focusable=True,
-            habit_key="sprechcard",
-            mode="prayer_window",
-            window="after_isha",
-            priority=1,
-            flexible=True,
-        ),
-        _make_task(
-            id="rl",
-            title="Rocket League (1h Cap)",
-            desc="Training + ranked — hard cap protects bedtime.",
-            category="game",
-            duration_min=60,
-            days_of_week=_ALL_DAYS,
-            mode="prayer_window",
-            window="after_isha",
-            priority=2,
-            flexible=True,
-        ),
-        _make_task(
+        )
+
+    def _reading() -> dict[str, Any]:
+        return _make_task(
             id="reading",
-            title="Reading a Book",
+            title="Reading & Reflection",
             desc="Screens off before sleep.",
             category="reading",
             duration_min=30,
-            days_of_week=_ALL_DAYS,
             focusable=True,
             habit_key="reading",
             mode="prayer_relative",
             anchor_prayer="Bedtime",
             offset_min=-30,
-            priority=1,
-            flexible=False,
-        ),
-        _make_task(
+        )
+
+    def _sleep() -> dict[str, Any]:
+        return _make_task(
             id="sleep",
             title="Sleep",
-            desc="Protect sleep for Tahajjud & Fajr.",
+            desc="Protect rest for Fajr and tomorrow's energy.",
             category="rest",
             duration_min=420,
-            days_of_week=_ALL_DAYS,
-            habit_key="sleep_rl",
+            habit_key="sleep",
             mode="prayer_relative",
             anchor_prayer="Bedtime",
             offset_min=0,
+        )
+
+    def _maghrib_family(title: str = "Maghrib & Family Time", desc: str = "Prayer, evening adhkar, and dinner with family.") -> dict[str, Any]:
+        return _make_task(
+            id="maghrib_family",
+            title=title,
+            desc=desc,
+            category="family",
+            duration_min=60,
+            mode="prayer_window",
+            window="maghrib_to_isha",
             priority=1,
             flexible=False,
-        ),
-    ]
+        )
+
+    def _jumuah_prep() -> dict[str, Any]:
+        return _make_task(
+            id="jumuah_prep",
+            title="Ghusl & Jumu'ah Prep",
+            desc="Prepare early and head calmly to the mosque.",
+            category="routine",
+            duration_min=45,
+            mode="prayer_relative",
+            anchor_prayer="Dhuhr",
+            offset_min=-55,
+        )
+
+    def _jumuah() -> dict[str, Any]:
+        return _make_task(
+            id="jumuah",
+            title="Jumu'ah Prayer & Sermon",
+            desc="Friday congregational prayer and khutbah.",
+            category="prayer",
+            duration_min=65,
+            habit_key="jumuah",
+            mode="prayer_relative",
+            anchor_prayer="Dhuhr",
+            offset_min=-10,
+        )
+
+    return {
+        "balanced": {
+            "id": "balanced",
+            "name": "Balanced Routine",
+            "description": "Steady deep work, family time, and rest anchored around all five daily prayers.",
+            "builtin": True,
+            "day_profiles": {
+                "work_day": [
+                    _fajr(),
+                    _make_task(id="morning_prep", title="Morning Prep & Breakfast", desc="Reset, hydrate, and plan your top priorities.", category="routine", duration_min=40, mode="prayer_relative", anchor_prayer="Fajr", offset_min=30, flexible=True),
+                    _make_task(id="deep_work_am", title="Deep Focus Block", desc="High-priority work during peak morning energy.", category="work", duration_min=150, focusable=True, habit_key="deep_work", mode="prayer_window", window="sunrise_to_dhuhr", priority=1, flexible=True),
+                    _make_task(id="dhuhr_lunch", title="Dhuhr, Lunch & Rest", desc="Midday prayer, meal, and brief recharge.", category="rest", duration_min=75, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="work_pm", title="Afternoon Execution", desc="Steady progress on tasks and follow-ups.", category="work", duration_min=90, focusable=True, habit_key="deep_work", mode="prayer_window", window="dhuhr_to_asr", priority=2, flexible=True),
+                    _make_task(id="asr_sprint", title="Asr Wrap-Up Sprint", desc="Close out open loops before evening.", category="work", duration_min=75, focusable=True, mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="evening_personal", title="Personal Growth & Hobbies", desc="Unwind with intentional learning or creative work.", category="custom", duration_min=60, focusable=True, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+                "friday": [
+                    _fajr(dur=45, title="Fajr & Surah Al-Kahf", desc="Dawn prayer, morning adhkar, and Surah Al-Kahf."),
+                    _make_task(id="morning_prep", title="Breakfast & Morning Calm", desc="Unhurried morning routine.", category="routine", duration_min=45, mode="prayer_relative", anchor_prayer="Fajr", offset_min=45),
+                    _make_task(id="friday_light", title="Light Planning & Catch-Up", desc="Tie up loose ends gently before Jumu'ah prep.", category="work", duration_min=90, focusable=True, mode="prayer_window", window="sunrise_to_dhuhr", priority=1, flexible=True),
+                    _jumuah_prep(),
+                    _jumuah(),
+                    _make_task(id="friday_family", title="Friday Family Lunch", desc="Shared meal and quality time after Jumu'ah.", category="family", duration_min=90, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="asr_dua", title="Asr Du'a & Outdoor Walk", desc="Protect the blessed hour before Maghrib.", category="rest", duration_min=60, mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="evening_relax", title="Evening Relaxation", desc="Rest, friends, or quiet hobbies.", category="rest", duration_min=90, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+                "day_off": [
+                    _fajr(),
+                    _make_task(id="morning_rest", title="Slow Morning & Breakfast", desc="Calm start with no rush.", category="routine", duration_min=60, mode="prayer_relative", anchor_prayer="Fajr", offset_min=30, flexible=True),
+                    _make_task(id="personal_project", title="Personal Project / Errands", desc="House upkeep, hobbies, or passion project.", category="custom", duration_min=90, focusable=True, mode="prayer_window", window="sunrise_to_dhuhr", priority=1, flexible=True),
+                    _make_task(id="dhuhr_family", title="Dhuhr & Family Lunch", desc="Midday prayer, lunch, and rest.", category="family", duration_min=90, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="outdoor_walk", title="Exercise & Outdoor Walk", desc="Move your body and recharge outdoors.", category="rest", duration_min=75, habit_key="exercise", mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="weekly_review", title="Weekly Review & Prep", desc="Reflect and set intentions for the week ahead.", category="custom", duration_min=45, focusable=True, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+            },
+        },
+        "student": {
+            "id": "student",
+            "name": "University Student",
+            "description": "Fixed lecture hours with prayer-anchored study sessions and Friday balance.",
+            "builtin": True,
+            "day_profiles": {
+                "work_day": [
+                    _fajr(),
+                    _make_task(id="morning_prep", title="Breakfast & Commute Prep", desc="Get ready for classes on time.", category="routine", duration_min=45, mode="prayer_relative", anchor_prayer="Fajr", offset_min=30, flexible=True),
+                    _make_task(id="lectures", title="Lectures & Labs", desc="Fixed class schedule on campus or online.", category="uni", duration_min=240, focusable=True, mode="fixed", fixed_start="08:30", fixed_end="12:30", flexible=False),
+                    _make_task(id="dhuhr_break", title="Dhuhr, Lunch & Break", desc="Prayer, meal, and mental reset.", category="rest", duration_min=75, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="study_pm", title="Focused Study Block", desc="Review notes and work through problem sets.", category="uni", duration_min=90, focusable=True, habit_key="study", mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="assignments", title="Assignments & Exam Prep", desc="Evening coursework before wind-down.", category="uni", duration_min=75, focusable=True, habit_key="study", mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+                "friday": [
+                    _fajr(dur=45, title="Fajr & Surah Al-Kahf", desc="Dawn prayer and Surah Al-Kahf."),
+                    _make_task(id="friday_review", title="Light Course Review", desc="Skim summaries and organize next week.", category="uni", duration_min=75, focusable=True, mode="prayer_window", window="sunrise_to_dhuhr", priority=1, flexible=True),
+                    _jumuah_prep(),
+                    _jumuah(),
+                    _make_task(id="friday_family", title="Family Lunch", desc="Relaxed meal after Jumu'ah.", category="family", duration_min=90, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="asr_dua", title="Asr Du'a & Rest", desc="Recharge and catch up with family.", category="rest", duration_min=60, mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="evening_relax", title="Evening Relaxation", desc="Friends, games, or hobbies within cap.", category="rest", duration_min=90, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+                "day_off": [
+                    _fajr(),
+                    _make_task(id="slow_morning", title="Slow Morning & Breakfast", desc="Rested start to your day off.", category="routine", duration_min=60, mode="prayer_relative", anchor_prayer="Fajr", offset_min=30, flexible=True),
+                    _make_task(id="catchup_study", title="Catch-Up Study / Weekly Prep", desc="Flexible review without class pressure.", category="uni", duration_min=90, focusable=True, habit_key="study", mode="prayer_window", window="sunrise_to_dhuhr", priority=1, flexible=True),
+                    _make_task(id="dhuhr_family", title="Dhuhr & Family Lunch", desc="Prayer, meal, and midday rest.", category="family", duration_min=90, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="asr_exercise", title="Asr & Exercise", desc="Outdoor walk, gym, or sport.", category="rest", duration_min=75, habit_key="exercise", mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="study_plan", title="Weekly Study Plan", desc="Map deadlines and priorities for next week.", category="uni", duration_min=45, focusable=True, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+            },
+        },
+        "developer": {
+            "id": "developer",
+            "name": "Developer / Remote Worker",
+            "description": "Long deep-coding blocks, PR reviews, async wrap-ups, and an unplugged Friday.",
+            "builtin": True,
+            "day_profiles": {
+                "work_day": [
+                    _fajr(),
+                    _make_task(id="morning_standup_prep", title="Breakfast & Plan Sprint", desc="Review board, coffee, and pick one core deliverable.", category="routine", duration_min=40, mode="prayer_relative", anchor_prayer="Fajr", offset_min=30, flexible=True),
+                    _make_task(id="code_am", title="Deep Coding Block", desc="Uninterrupted engineering and architecture work.", category="work", duration_min=180, focusable=True, habit_key="deep_work", mode="prayer_window", window="sunrise_to_dhuhr", priority=1, flexible=True),
+                    _make_task(id="dhuhr_qailulah", title="Dhuhr, Lunch & Qailulah", desc="Step away from screens and recharge.", category="rest", duration_min=75, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="code_pm", title="PR Reviews & Implementation", desc="Code reviews, bug fixes, and collaboration.", category="work", duration_min=90, focusable=True, habit_key="deep_work", mode="prayer_window", window="dhuhr_to_asr", priority=2, flexible=True),
+                    _make_task(id="asr_shipping", title="Asr & Async Wrap-Up", desc="Commit changes, write notes, and close tasks.", category="work", duration_min=75, focusable=True, mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="side_project", title="Learning / Side Project", desc="Explore new tools or build personal projects.", category="work", duration_min=60, focusable=True, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+                "friday": [
+                    _fajr(dur=45, title="Fajr & Surah Al-Kahf", desc="Dawn prayer and Surah Al-Kahf."),
+                    _make_task(id="weekly_notes", title="Weekly Notes / Inbox Zero", desc="Clear notifications and write weekly changelog.", category="work", duration_min=75, focusable=True, mode="prayer_window", window="sunrise_to_dhuhr", priority=1, flexible=True),
+                    _jumuah_prep(),
+                    _jumuah(),
+                    _make_task(id="friday_family", title="Family Lunch", desc="Relaxed meal away from the desk.", category="family", duration_min=90, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="asr_walk_dua", title="Asr Walk & Du'a", desc="Quiet afternoon walk before sunset.", category="rest", duration_min=60, mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="unplugged_evening", title="Unplugged Evening", desc="Rest away from work laptops and IDEs.", category="rest", duration_min=90, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+                "day_off": [
+                    _fajr(),
+                    _make_task(id="slow_morning", title="Slow Morning", desc="Coffee, breakfast, and unhurried start.", category="routine", duration_min=60, mode="prayer_relative", anchor_prayer="Fajr", offset_min=30, flexible=True),
+                    _make_task(id="creative_tinkering", title="Creative Tinkering", desc="Fun experiments or offline hobbies.", category="custom", duration_min=90, focusable=True, mode="prayer_window", window="sunrise_to_dhuhr", priority=1, flexible=True),
+                    _make_task(id="dhuhr_lunch", title="Dhuhr & Lunch", desc="Prayer, meal, and rest.", category="family", duration_min=90, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="asr_exercise", title="Asr & Exercise", desc="Get moving outdoors or at the gym.", category="rest", duration_min=75, habit_key="exercise", mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="backlog_reset", title="Weekly Backlog Reset", desc="Set clean goals for Monday/Sunday.", category="work", duration_min=45, focusable=True, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+            },
+        },
+        "nine_to_five": {
+            "id": "nine_to_five",
+            "name": "9-to-5 Worker",
+            "description": "Pinned 09:00–17:00 workday with Friday Jumu'ah break and calm evenings.",
+            "builtin": True,
+            "day_profiles": {
+                "work_day": [
+                    _fajr(),
+                    _make_task(id="commute_prep", title="Breakfast & Commute Prep", desc="Calm morning routine before work.", category="routine", duration_min=45, mode="prayer_relative", anchor_prayer="Fajr", offset_min=30, flexible=True),
+                    _make_task(id="core_work", title="Core Work Hours", desc="Office or scheduled remote shift.", category="work", duration_min=480, focusable=True, mode="fixed", fixed_start="09:00", fixed_end="17:00", flexible=False),
+                    _maghrib_family(title="Maghrib & Dinner", desc="Prayer, evening adhkar, and dinner."),
+                    _isha(),
+                    _make_task(id="evening_goal", title="Evening Personal Goal", desc="Exercise, study, or personal project.", category="custom", duration_min=60, focusable=True, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+                "friday": [
+                    _fajr(dur=45, title="Fajr & Surah Al-Kahf", desc="Dawn prayer and Surah Al-Kahf."),
+                    _make_task(id="work_fri_am", title="Morning Work", desc="Focused morning shift before Jumu'ah break.", category="work", duration_min=165, focusable=True, mode="fixed", fixed_start="09:00", fixed_end="11:45", flexible=False),
+                    _jumuah(),
+                    _make_task(id="work_fri_pm", title="Afternoon Wrap-Up", desc="Complete week-end tasks and handoffs.", category="work", duration_min=180, focusable=True, mode="fixed", fixed_start="14:00", fixed_end="17:00", flexible=False),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="evening_relax", title="Evening Relaxation", desc="Rest and unwind for the weekend.", category="rest", duration_min=90, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+                "day_off": [
+                    _fajr(),
+                    _make_task(id="morning_errands", title="Slow Morning & Errands", desc="Groceries, home tasks, or family breakfast.", category="routine", duration_min=90, mode="prayer_window", window="sunrise_to_dhuhr", priority=1, flexible=True),
+                    _make_task(id="dhuhr_family", title="Dhuhr & Family Lunch", desc="Midday prayer and shared meal.", category="family", duration_min=90, mode="prayer_window", window="dhuhr_to_asr", priority=1),
+                    _make_task(id="asr_fitness", title="Asr & Fitness", desc="Walk, sport, or workout.", category="rest", duration_min=75, habit_key="exercise", mode="prayer_window", window="asr_to_maghrib", priority=1, flexible=True),
+                    _maghrib_family(),
+                    _isha(),
+                    _make_task(id="recharge_prep", title="Recharge & Meal Prep", desc="Prepare calmly for the week ahead.", category="custom", duration_min=60, mode="prayer_window", window="after_isha", priority=1, flexible=True),
+                    _reading(),
+                    _sleep(),
+                ],
+            },
+        },
+        "blank": {
+            "id": "blank",
+            "name": "Blank (Prayer Anchors Only)",
+            "description": "Minimal prayer-time skeleton ready for you to build your own routine from scratch.",
+            "builtin": True,
+            "day_profiles": {
+                "work_day": [
+                    _fajr(dur=25),
+                    _make_task(id="dhuhr", title="Dhuhr Prayer", desc="Midday prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Dhuhr", offset_min=0),
+                    _make_task(id="asr", title="Asr Prayer", desc="Afternoon prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Asr", offset_min=0),
+                    _make_task(id="maghrib", title="Maghrib Prayer", desc="Sunset prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Maghrib", offset_min=0),
+                    _make_task(id="isha", title="Isha Prayer", desc="Night prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Isha", offset_min=0),
+                    _sleep(),
+                ],
+                "friday": [
+                    _fajr(dur=25),
+                    _jumuah(),
+                    _make_task(id="asr", title="Asr Prayer", desc="Afternoon prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Asr", offset_min=0),
+                    _make_task(id="maghrib", title="Maghrib Prayer", desc="Sunset prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Maghrib", offset_min=0),
+                    _make_task(id="isha", title="Isha Prayer", desc="Night prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Isha", offset_min=0),
+                    _sleep(),
+                ],
+                "day_off": [
+                    _fajr(dur=25),
+                    _make_task(id="dhuhr", title="Dhuhr Prayer", desc="Midday prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Dhuhr", offset_min=0),
+                    _make_task(id="asr", title="Asr Prayer", desc="Afternoon prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Asr", offset_min=0),
+                    _make_task(id="maghrib", title="Maghrib Prayer", desc="Sunset prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Maghrib", offset_min=0),
+                    _make_task(id="isha", title="Isha Prayer", desc="Night prayer.", category="prayer", duration_min=25, mode="prayer_relative", anchor_prayer="Isha", offset_min=0),
+                    _sleep(),
+                ],
+            },
+        },
+    }
+
+
+_STARTER_PRESETS: dict[str, dict[str, Any]] = _build_starter_presets()
+_STARTER_PRESET_ORDER: tuple[str, ...] = ("balanced", "student", "developer", "nine_to_five", "blank")
+
+
+def get_starter_presets() -> list[dict[str, Any]]:
+    """Return deep copies of all built-in starter presets in display order."""
+    return [copy.deepcopy(_STARTER_PRESETS[pid]) for pid in _STARTER_PRESET_ORDER]
+
+
+def get_starter_preset(preset_id: str) -> dict[str, Any] | None:
+    """Return a deep copy of a built-in starter preset by ID, or ``None``."""
+    preset = _STARTER_PRESETS.get(str(preset_id))
+    return copy.deepcopy(preset) if preset is not None else None
+
+
+def default_tasks() -> list[dict[str, Any]]:
+    """Return a deep copy of the balanced starter preset's Work Day tasks."""
+    balanced = get_starter_preset("balanced")
+    assert balanced is not None
+    return balanced["day_profiles"]["work_day"]
 
 
 _TASK_SCHEMA_DEFAULTS: dict[str, Any] = {
@@ -361,28 +517,366 @@ _TASK_SCHEMA_DEFAULTS: dict[str, Any] = {
 }
 
 
-def ensure_tasks_config(data: dict[str, Any]) -> bool:
-    """Seed missing ``tasks`` / ``day_overrides`` and normalize task keys.
-
-    Returns ``True`` if ``data`` was modified, ``False`` otherwise.
-    """
+def _normalize_task(task: dict[str, Any]) -> bool:
+    """Fill missing schema defaults on a single task dict in place."""
     modified = False
+    for key, default_val in _TASK_SCHEMA_DEFAULTS.items():
+        if key not in task:
+            task[key] = list(default_val) if isinstance(default_val, list) else default_val
+            modified = True
+    return modified
 
-    if not isinstance(data.get("tasks"), list) or len(data["tasks"]) == 0:
-        data["tasks"] = default_tasks()
-        modified = True
+
+def detect_work_week_preset(work_days: list[int]) -> str:
+    """Return ``'sun_thu'``, ``'mon_fri'``, or ``'custom'`` for ``work_days``."""
+    cleaned = {int(d) for d in (work_days or []) if isinstance(d, int) or (isinstance(d, str) and d.isdigit())}
+    cleaned = {d for d in cleaned if 0 <= d <= 6}
+    if cleaned == set(WORK_WEEK_PRESETS["sun_thu"]):
+        return "sun_thu"
+    if cleaned == set(WORK_WEEK_PRESETS["mon_fri"]):
+        return "mon_fri"
+    return "custom"
+
+
+def resolve_day_type(
+    target_date: date,
+    schedule_config: dict[str, Any] | None = None,
+) -> tuple[str, bool]:
+    """Resolve ``(day_type, is_overridden)`` for ``target_date``.
+
+    Friday (weekday == 4) always maps to ``"friday"`` unless explicitly
+    overridden via ``today_override`` matching ``target_date``.
+    """
+    cfg = schedule_config if isinstance(schedule_config, dict) else {}
+    ov = cfg.get("today_override")
+    if isinstance(ov, dict):
+        ov_date = ov.get("date")
+        ov_type = ov.get("day_type")
+        if ov_date == target_date.isoformat() and ov_type in DAY_TYPES:
+            return str(ov_type), True
+
+    if target_date.weekday() == 4:
+        return "friday", False
+
+    work_days_raw = cfg.get("work_days")
+    if isinstance(work_days_raw, list):
+        work_days = {int(d) for d in work_days_raw if isinstance(d, int) and 0 <= d <= 6}
     else:
+        work_days = set(WORK_WEEK_PRESETS["sun_thu"])
+    return ("work_day" if target_date.weekday() in work_days else "day_off"), False
+
+
+def set_today_override(
+    data: dict[str, Any],
+    day_type: str | None,
+    target_date: date | None = None,
+) -> None:
+    """Set or clear the single-day ``today_override`` inside ``schedule_config``."""
+    ensure_tasks_config(data)
+    sc = data["schedule_config"]
+    if day_type in DAY_TYPES:
+        sc["today_override"] = {
+            "date": (target_date or date.today()).isoformat(),
+            "day_type": str(day_type),
+        }
+    else:
+        sc["today_override"] = {"date": None, "day_type": None}
+
+
+def clear_stale_today_override(
+    data: dict[str, Any],
+    today: date | None = None,
+) -> bool:
+    """Clear ``today_override`` if its date is not ``today``. Returns True if cleared."""
+    sc = data.get("schedule_config")
+    if not isinstance(sc, dict):
+        return False
+    ov = sc.get("today_override")
+    if not isinstance(ov, dict):
+        return False
+    ov_date = ov.get("date")
+    if ov_date and ov_date != (today or date.today()).isoformat():
+        sc["today_override"] = {"date": None, "day_type": None}
+        return True
+    return False
+
+
+def get_profile_tasks(data: dict[str, Any], day_type: str) -> list[dict[str, Any]]:
+    """Return the task list for ``day_type`` (falling back cleanly if missing)."""
+    profiles = data.get("day_profiles")
+    if isinstance(profiles, dict) and isinstance(profiles.get(day_type), list):
+        return profiles[day_type]
+    if day_type == "work_day" and isinstance(data.get("tasks"), list):
+        return data["tasks"]
+    return []
+
+
+def get_all_profile_tasks(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return unique tasks across all 3 day-type profiles (work_day, friday, day_off)."""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for dt in DAY_TYPES:
+        for task in get_profile_tasks(data, dt):
+            if not isinstance(task, dict):
+                continue
+            tid = str(task.get("id") or "")
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            out.append(task)
+    if not out and isinstance(data.get("tasks"), list):
         for task in data["tasks"]:
             if not isinstance(task, dict):
                 continue
-            for key, default_val in _TASK_SCHEMA_DEFAULTS.items():
-                if key not in task:
-                    task[key] = list(default_val) if isinstance(default_val, list) else default_val
+            tid = str(task.get("id") or "")
+            if tid and tid not in seen:
+                seen.add(tid)
+                out.append(task)
+    return out
+
+
+def sync_legacy_tasks(data: dict[str, Any]) -> None:
+    """Mirror ``day_profiles['work_day']`` to legacy ``data['tasks']``."""
+    profiles = data.get("day_profiles")
+    if isinstance(profiles, dict) and isinstance(profiles.get("work_day"), list):
+        data["tasks"] = copy.deepcopy(profiles["work_day"])
+
+
+def apply_preset(data: dict[str, Any], preset: dict[str, Any]) -> None:
+    """Apply a built-in or custom preset's 3-day profiles without touching history."""
+    ensure_tasks_config(data)
+    raw_profiles = preset.get("day_profiles")
+    if not isinstance(raw_profiles, dict):
+        raise ValueError("Preset is missing day_profiles.")
+
+    new_profiles: dict[str, list[dict[str, Any]]] = {}
+    for dt in DAY_TYPES:
+        items = raw_profiles.get(dt, [])
+        if not isinstance(items, list):
+            items = []
+        norm_list: list[dict[str, Any]] = []
+        for t in items:
+            if not isinstance(t, dict):
+                continue
+            copied = copy.deepcopy(t)
+            if not copied.get("id"):
+                copied["id"] = f"task_{uuid.uuid4().hex[:6]}"
+            _normalize_task(copied)
+            norm_list.append(copied)
+        new_profiles[dt] = norm_list
+
+    data["day_profiles"] = new_profiles
+    data["schedule_config"]["active_preset_id"] = str(preset.get("id") or "custom")
+    if isinstance(preset.get("work_days"), list):
+        valid_days = [int(d) for d in preset["work_days"] if isinstance(d, int) and 0 <= d <= 6]
+        if valid_days:
+            data["schedule_config"]["work_days"] = valid_days
+            data["schedule_config"]["work_week_preset"] = detect_work_week_preset(valid_days)
+    sync_legacy_tasks(data)
+
+
+def _slugify_preset_id(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+    return slug[:32] if slug else f"custom_{uuid.uuid4().hex[:6]}"
+
+
+def save_custom_preset(
+    data: dict[str, Any],
+    name: str,
+    description: str = "",
+    preset_id: str | None = None,
+) -> dict[str, Any]:
+    """Save the user's current 3-day schedule as a custom preset."""
+    ensure_tasks_config(data)
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("Preset name cannot be empty.")
+
+    pid = preset_id or f"custom_{_slugify_preset_id(clean_name)}_{uuid.uuid4().hex[:4]}"
+    preset = {
+        "id": pid,
+        "name": clean_name,
+        "description": description.strip() or "Custom 3-day prayer-anchored schedule.",
+        "builtin": False,
+        "day_profiles": copy.deepcopy(data["day_profiles"]),
+    }
+    data.setdefault("custom_presets", {})[pid] = preset
+    data["schedule_config"]["active_preset_id"] = pid
+    return copy.deepcopy(preset)
+
+
+def delete_custom_preset(data: dict[str, Any], preset_id: str) -> bool:
+    """Delete a custom preset by ID. Returns True if removed."""
+    presets = data.get("custom_presets")
+    if not isinstance(presets, dict) or preset_id not in presets:
+        return False
+    del presets[preset_id]
+    sc = data.get("schedule_config")
+    if isinstance(sc, dict) and sc.get("active_preset_id") == preset_id:
+        sc["active_preset_id"] = "custom"
+    return True
+
+
+def export_preset_json(preset: dict[str, Any], work_days: list[int] | None = None) -> str:
+    """Serialize a 3-day preset to portable, Android-ready JSON."""
+    payload: dict[str, Any] = {
+        "format": PRESET_FORMAT,
+        "schema_version": PRESET_SCHEMA_VERSION,
+        "id": str(preset.get("id") or f"custom_{uuid.uuid4().hex[:6]}"),
+        "name": str(preset.get("name") or "Imported Preset"),
+        "description": str(preset.get("description") or ""),
+        "day_profiles": {
+            dt: copy.deepcopy(preset.get("day_profiles", {}).get(dt, []))
+            for dt in DAY_TYPES
+        },
+    }
+    if isinstance(work_days, list):
+        payload["work_days"] = [int(d) for d in work_days if isinstance(d, int) and 0 <= d <= 6]
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def import_preset_json(raw_json: str) -> dict[str, Any]:
+    """Parse and validate a portable Miqat preset JSON string."""
+    try:
+        parsed = json.loads(raw_json)
+    except Exception as exc:
+        raise ValueError(f"Invalid preset JSON: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Preset JSON must be an object.")
+
+    raw_profiles = parsed.get("day_profiles")
+    if not isinstance(raw_profiles, dict):
+        raise ValueError("Preset JSON is missing a 'day_profiles' object.")
+
+    if not any(isinstance(raw_profiles.get(dt), list) for dt in DAY_TYPES):
+        raise ValueError("Preset JSON must include at least one day profile list.")
+
+    clean_profiles: dict[str, list[dict[str, Any]]] = {}
+    for dt in DAY_TYPES:
+        raw_list = raw_profiles.get(dt, [])
+        if not isinstance(raw_list, list):
+            raise ValueError(f"Profile '{dt}' must be a list of tasks.")
+        clean_list: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, dict):
+                raise ValueError(f"Task #{idx + 1} in '{dt}' must be an object.")
+            task = copy.deepcopy(item)
+            if not task.get("id"):
+                task["id"] = f"task_{uuid.uuid4().hex[:6]}"
+            _normalize_task(task)
+            clean_list.append(task)
+        clean_profiles[dt] = clean_list
+
+    name = str(parsed.get("name") or "").strip() or "Imported Preset"
+    raw_id = str(parsed.get("id") or "").strip()
+    pid = raw_id if raw_id and raw_id not in _STARTER_PRESETS else f"import_{_slugify_preset_id(name)}_{uuid.uuid4().hex[:4]}"
+
+    result: dict[str, Any] = {
+        "id": pid,
+        "name": name,
+        "description": str(parsed.get("description") or "").strip(),
+        "builtin": False,
+        "day_profiles": clean_profiles,
+    }
+    if isinstance(parsed.get("work_days"), list):
+        valid_days = [int(d) for d in parsed["work_days"] if isinstance(d, int) and 0 <= d <= 6]
+        if valid_days:
+            result["work_days"] = valid_days
+    return result
+
+
+def ensure_tasks_config(data: dict[str, Any]) -> bool:
+    """Ensure 3-day ``day_profiles``, ``schedule_config``, presets, and legacy ``tasks``.
+
+    Performs zero-data-loss migration from older ``tasks``-only configs while
+    remaining strictly idempotent (calling a second time returns ``False``).
+    """
+    is_existing_user = bool(
+        data.get("first_run_complete") is True
+        or (
+            isinstance(data.get("day_profiles"), dict)
+            and any(isinstance(data["day_profiles"].get(dt), list) for dt in DAY_TYPES)
+        )
+        or (isinstance(data.get("tasks"), list) and len(data["tasks"]) > 0)
+        or (isinstance(data.get("days"), dict) and len(data["days"]) > 0)
+    )
+    modified = False
+
+    # 1. Ensure schedule_config
+    sc = data.get("schedule_config")
+    if not isinstance(sc, dict):
+        data["schedule_config"] = copy.deepcopy(DEFAULT_SCHEDULE_CONFIG)
+        sc = data["schedule_config"]
+        modified = True
+    else:
+        if not isinstance(sc.get("work_days"), list):
+            sc["work_days"] = list(DEFAULT_SCHEDULE_CONFIG["work_days"])
+            modified = True
+        if "work_week_preset" not in sc:
+            sc["work_week_preset"] = detect_work_week_preset(sc["work_days"])
+            modified = True
+        if "active_preset_id" not in sc:
+            sc["active_preset_id"] = "balanced"
+            modified = True
+        ov = sc.get("today_override")
+        if not isinstance(ov, dict) or "date" not in ov or "day_type" not in ov:
+            sc["today_override"] = {"date": None, "day_type": None}
+            modified = True
+
+    # 2. Ensure day_profiles (with zero-data-loss migration from legacy tasks)
+    balanced_profiles = get_starter_preset("balanced")["day_profiles"]  # type: ignore[index]
+    profiles = data.get("day_profiles")
+    if not isinstance(profiles, dict):
+        profiles = {}
+        data["day_profiles"] = profiles
+        modified = True
+
+    legacy_tasks = data.get("tasks")
+    has_legacy_tasks = isinstance(legacy_tasks, list) and len(legacy_tasks) > 0
+
+    for dt in DAY_TYPES:
+        if not isinstance(profiles.get(dt), list):
+            if dt == "work_day" and has_legacy_tasks:
+                migrated_list: list[dict[str, Any]] = []
+                for t in legacy_tasks:
+                    if not isinstance(t, dict):
+                        continue
+                    copied = copy.deepcopy(t)
+                    _normalize_task(copied)
+                    migrated_list.append(copied)
+                profiles["work_day"] = migrated_list
+                sc["active_preset_id"] = "custom"
+            else:
+                profiles[dt] = copy.deepcopy(balanced_profiles[dt])
+            modified = True
+        else:
+            for t in profiles[dt]:
+                if isinstance(t, dict) and _normalize_task(t):
                     modified = True
+
+    # 3. Ensure custom_presets & day_overrides
+    if not isinstance(data.get("custom_presets"), dict):
+        data["custom_presets"] = {}
+        modified = True
 
     if not isinstance(data.get("day_overrides"), dict):
         data["day_overrides"] = {}
         modified = True
+
+    # 4. Ensure first_run_complete (existing users skip onboarding automatically)
+    if "first_run_complete" not in data:
+        data["first_run_complete"] = is_existing_user
+        modified = True
+
+    # 5. Keep backward-compatible data["tasks"] populated & normalized
+    if not isinstance(data.get("tasks"), list) or len(data["tasks"]) == 0:
+        data["tasks"] = copy.deepcopy(profiles["work_day"])
+        modified = True
+    else:
+        for task in data["tasks"]:
+            if isinstance(task, dict) and _normalize_task(task):
+                modified = True
 
     return modified
 
@@ -415,6 +909,7 @@ class SolvedDay:
     collisions: list[CollisionWarning]
     badges: list[str]
     unplaced: list[dict[str, Any]]
+    day_type: str = "work_day"
 
 
 @dataclass
@@ -437,6 +932,7 @@ class Recommendation:
         data: dict[str, Any],
         scope: str = "today",
         target_date: date | None = None,
+        day_type: str | None = None,
     ) -> dict[str, Any]:
         """Apply this recommendation either for a single day or permanently."""
         ensure_tasks_config(data)
@@ -455,9 +951,7 @@ class Recommendation:
             return data
 
         if scope == "permanent":
-            for task in data.get("tasks", []):
-                if task.get("id") != self.task_id:
-                    continue
+            def _mutate_task(task: dict[str, Any]) -> None:
                 if self.suggested_window:
                     task["mode"] = "prayer_window"
                     task["window"] = self.suggested_window
@@ -480,7 +974,19 @@ class Recommendation:
                     task["window"] = None
                     task["anchor_prayer"] = None
                     task["offset_min"] = 0
-                break
+
+            target_types = (day_type,) if day_type in DAY_TYPES else DAY_TYPES
+            profiles = data.get("day_profiles", {})
+            for dt in target_types:
+                for task in profiles.get(dt, []):
+                    if isinstance(task, dict) and task.get("id") == self.task_id:
+                        _mutate_task(task)
+                        break
+
+            for task in data.get("tasks", []):
+                if isinstance(task, dict) and task.get("id") == self.task_id:
+                    _mutate_task(task)
+                    break
             return data
 
         raise ValueError(f"Unknown scope: {scope!r} (expected 'today' or 'permanent')")
@@ -619,9 +1125,13 @@ def solve_day(
     tasks: list[dict[str, Any]],
     day_overrides: dict[str, Any] | None = None,
     weekday_override: int | None = None,
+    day_type: str | None = None,
+    day_type_overridden: bool = False,
+    ignore_weekdays: bool = False,
 ) -> SolvedDay:
     """Solve a single day's schedule from dynamic tasks and prayer times."""
     active_weekday = target_date.weekday() if weekday_override is None else int(weekday_override)
+    eff_day_type = day_type if day_type in DAY_TYPES else ("friday" if active_weekday == 4 else "work_day")
     bedtime = compute_bedtime(prayers)
     iso = target_date.isoformat()
     today_overrides: dict[str, Any] = {}
@@ -640,9 +1150,10 @@ def solve_day(
             continue
         if not raw_task.get("enabled", True):
             continue
-        days = raw_task.get("days_of_week", _ALL_DAYS)
-        if active_weekday not in days:
-            continue
+        if not ignore_weekdays:
+            days = raw_task.get("days_of_week", _ALL_DAYS)
+            if active_weekday not in days:
+                continue
 
         override = today_overrides.get(tid)
         overridden = isinstance(override, dict)
@@ -774,13 +1285,14 @@ def solve_day(
 
     # 5. Build badges.
     badges: list[str] = []
-    has_uni = any(b["id"] == "uni" for b in blocks)
-    badges.append("Uni Day" if has_uni else "Open Day")
+    badges.append(DAY_TYPE_LABELS.get(eff_day_type, "Work Day"))
+    if day_type_overridden:
+        badges.append("Today Override")
 
     if int(prayers["Isha"]) >= 20 * 60 + 30:
-        badges.append("Summer Mode: Late Isha")
+        badges.append("Late Isha")
 
-    morning_ids = {"tahajjud", "fajr", "shower"}
+    morning_ids = {"tahajjud", "fajr", "shower", "morning_prep", "morning_rest", "commute_prep"}
     morning_cutoff = min(int(prayers.get("Sunrise", 7 * 60)) + 30, 8 * 60)
     has_fajr_collision = any(
         c.task_id in morning_ids
@@ -788,12 +1300,12 @@ def solve_day(
         or any(
             b["id"] in (c.task_id, c.other_id) and b["start"] < morning_cutoff
             for b in blocks
-            if b["id"] == "uni"
+            if b.get("mode") == "fixed"
         )
         for c in collisions
     )
     if has_fajr_collision:
-        badges.append("Winter Fajr Collision")
+        badges.append("Morning Prayer Collision")
 
     if any(b["overridden"] for b in blocks):
         badges.append("Custom Overrides")
@@ -809,6 +1321,7 @@ def solve_day(
         collisions=collisions,
         badges=badges,
         unplaced=unplaced,
+        day_type=eff_day_type,
     )
 
 

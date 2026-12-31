@@ -62,23 +62,38 @@ from location_prayer import (
     prayer_cache_key,
 )
 from scheduler_engine import (
+    DAY_NAMES,
+    DAY_TYPES,
+    DAY_TYPE_LABELS,
+    WORK_WEEK_PRESETS,
     Recommendation,
     SolvedDay,
+    apply_preset,
+    clear_stale_today_override,
     default_tasks,
+    detect_work_week_preset,
     ensure_tasks_config,
     fmt_min,
     generate_recommendations,
+    get_all_profile_tasks,
+    get_profile_tasks,
+    get_starter_preset,
     parse_hhmm,
+    resolve_day_type,
+    set_today_override,
     solve_day,
+    sync_legacy_tasks,
 )
 from timeline_ui import (
     CalmGateBentoCard,
     CelestialPrayerArcWidget,
     CollisionBanner,
+    DayTypeBar,
+    FirstRunWelcomeDialog,
     GameGuardBentoCard,
     PrayerTimelineWidget,
+    PresetsManagerDialog,
     RecommendationBanner,
-    SeasonPreviewBar,
     ShortsRegulatorBentoCard,
     TaskEditorDialog,
 )
@@ -320,12 +335,18 @@ class PrayerFetcher(QThread):
 
 def build_schedule(d: date, prayers: dict[str, int], day_mode: str = "auto") -> tuple[list[dict], list[str]]:
     """Backward-compatible wrapper delegating to scheduler_engine.solve_day()."""
-    weekday_override = None
-    if day_mode == "uni":
-        weekday_override = 0
+    balanced = get_starter_preset("balanced")
+    profiles = balanced["day_profiles"] if balanced else {}
+    if day_mode in DAY_TYPES:
+        dt = day_mode
+    elif day_mode == "uni":
+        dt = "work_day"
     elif day_mode == "open":
-        weekday_override = 1
-    solved = solve_day(d, prayers, default_tasks(), weekday_override=weekday_override)
+        dt = "day_off"
+    else:
+        dt, _ = resolve_day_type(d, None)
+    tasks = profiles.get(dt, default_tasks())
+    solved = solve_day(d, prayers, tasks, day_type=dt, ignore_weekdays=True)
     return solved.blocks, solved.badges
 
 
@@ -431,7 +452,8 @@ class MiqatApp(QMainWindow):
         self._update_window_title()
         self.prayer_cache = self._load_cache()
         self.selected_date = date.today()
-        self.day_mode = "auto"
+        clear_stale_today_override(self.data, self.selected_date)
+        self.viewing_day_type, _ = resolve_day_type(self.selected_date, self.data.get("schedule_config"))
         self.current_blocks: list[dict] = []
         self.current_solved: SolvedDay | None = None
         self.current_recommendations: list[Recommendation] = []
@@ -594,8 +616,6 @@ class MiqatApp(QMainWindow):
             self.ticker.stop()
         if hasattr(self, "_startup_update_timer"):
             self._startup_update_timer.stop()
-        if hasattr(self, "season_bar") and hasattr(self.season_bar, "_debounce_timer"):
-            self.season_bar._debounce_timer.stop()
         if hasattr(self, "bento_calm_gate"):
             self.bento_calm_gate.stop_animation()
 
@@ -678,25 +698,32 @@ class MiqatApp(QMainWindow):
         if cache_key == prayer_cache_key(self.selected_date, loc):
             self._render_schedule()
 
-    def _solve_for_date(self, d: date, prayers: dict[str, int], day_mode: str = "auto") -> SolvedDay:
-        weekday_override = None
-        if day_mode == "uni":
-            weekday_override = 0
-        elif day_mode == "open":
-            weekday_override = 1
+    def _solve_for_date(
+        self,
+        d: date,
+        prayers: dict[str, int],
+        day_type: str | None = None,
+        ignore_weekdays: bool = False,
+    ) -> SolvedDay:
+        resolved_dt, is_ov = resolve_day_type(d, self.data.get("schedule_config"))
+        eff_dt = day_type if day_type in DAY_TYPES else resolved_dt
+        tasks = get_profile_tasks(self.data, eff_dt)
         return solve_day(
             d,
             prayers,
-            self.data.get("tasks", []),
+            tasks,
             day_overrides=self.data.get("day_overrides"),
-            weekday_override=weekday_override,
+            day_type=eff_dt,
+            day_type_overridden=(is_ov if day_type is None else False),
+            ignore_weekdays=ignore_weekdays,
         )
 
     def _refresh_today_prayers(self):
         today = date.today()
+        clear_stale_today_override(self.data, today)
         prayers, cached = self._get_prayers_sync(today)
         self.today_prayers = prayers
-        self.today_blocks = self._solve_for_date(today, prayers, "auto").blocks
+        self.today_blocks = self._solve_for_date(today, prayers).blocks
         if not cached:
             self._fetch_prayers_async(today)
 
@@ -955,35 +982,45 @@ class MiqatApp(QMainWindow):
         ctrl.addWidget(sched_title)
         ctrl.addSpacing(4)
 
-        btn_prev = QPushButton("◀")
-        btn_prev.setFixedWidth(28)
-        btn_today = QPushButton("Today")
-        btn_today.setObjectName("primary")
-        btn_next = QPushButton("▶")
-        btn_next.setFixedWidth(28)
         self.lbl_date = QLabel("")
         self.lbl_date.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {COL_GOLD}; padding: 0 4px;")
 
-        btn_prev.clicked.connect(lambda: self._load_date(self.selected_date - timedelta(days=1)))
-        btn_today.clicked.connect(lambda: self._load_date(date.today()))
-        btn_next.clicked.connect(lambda: self._load_date(self.selected_date + timedelta(days=1)))
-
         ctrl.addStretch()
-        ctrl.addWidget(btn_prev)
-        ctrl.addWidget(btn_today)
-        ctrl.addWidget(btn_next)
         ctrl.addWidget(self.lbl_date)
+
+        self.btn_presets = QPushButton(tr("btn_presets"))
+        self.btn_presets.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_presets.clicked.connect(self._open_presets_manager)
+        ctrl.addWidget(self.btn_presets)
 
         btn_add_task = QPushButton(tr("btn_add_task"))
         btn_add_task.setObjectName("accent")
         btn_add_task.clicked.connect(self._add_task)
         ctrl.addWidget(btn_add_task)
-
-        self.cmb_mode = QComboBox()
-        self.cmb_mode.addItems([tr("mode_auto"), tr("mode_uni"), tr("mode_open")])
-        self.cmb_mode.currentIndexChanged.connect(self._on_mode_change)
-        ctrl.addWidget(self.cmb_mode)
         lay.addLayout(ctrl)
+
+        # 3-Day-Type Profile Switcher + 1-click Today Override
+        self.day_type_bar = DayTypeBar(self.viewing_day_type)
+        self.day_type_bar.day_type_selected.connect(self._on_day_type_selected)
+        self.day_type_bar.today_override_changed.connect(self._on_today_override_changed)
+        lay.addWidget(self.day_type_bar)
+
+        # Slim Profile-Editing / Non-Today Banner (hidden when viewing live today)
+        self.profile_edit_banner = QFrame()
+        self.profile_edit_banner.setObjectName("innerTile")
+        peb_lay = QHBoxLayout(self.profile_edit_banner)
+        peb_lay.setContentsMargins(10, 5, 10, 5)
+        peb_lay.setSpacing(8)
+        self.lbl_profile_edit = QLabel("")
+        self.lbl_profile_edit.setStyleSheet(f"color: {COL_GOLD}; font-size: 11.5px; font-weight: 600;")
+        self.btn_back_today = QPushButton(tr("btn_back_today"))
+        self.btn_back_today.setFixedHeight(24)
+        self.btn_back_today.setStyleSheet("padding: 2px 10px; font-size: 11px;")
+        self.btn_back_today.clicked.connect(self._back_to_today)
+        peb_lay.addWidget(self.lbl_profile_edit, 1)
+        peb_lay.addWidget(self.btn_back_today)
+        self.profile_edit_banner.setVisible(False)
+        lay.addWidget(self.profile_edit_banner)
 
         # Slim Now & Next status strip + progress bar (updated on 1s tick)
         status_row = QHBoxLayout()
@@ -1041,11 +1078,6 @@ class MiqatApp(QMainWindow):
         ref_row.addWidget(ref_lbl)
         ref_row.addWidget(self.txt_reflection, 1)
         lay.addLayout(ref_row)
-
-        # Season Preview slider anchored at the bottom of the Schedule card
-        self.season_bar = SeasonPreviewBar(date.today())
-        self.season_bar.date_selected.connect(self._load_date)
-        lay.addWidget(self.season_bar)
 
         cols.addWidget(left_card, 6)
 
@@ -1258,6 +1290,53 @@ class MiqatApp(QMainWindow):
         outer_lay.addWidget(scroll)
 
         s = self.data["settings"]
+
+        # Schedule & Work Week card
+        wkcard = QFrame()
+        wkcard.setObjectName("card")
+        wkl = QVBoxLayout(wkcard)
+        wkl.setContentsMargins(16, 14, 16, 14)
+        wkl.setSpacing(8)
+
+        wk_hdr = QHBoxLayout()
+        wk_title = QLabel(tr("work_week_card"))
+        wk_title.setStyleSheet(f"font-weight: 700; color: {COL_MINT}; font-size: 13.5px;")
+        wk_hdr.addWidget(wk_title)
+        wk_hdr.addStretch()
+        btn_wk_st = QPushButton(tr("work_week_sun_thu"))
+        btn_wk_st.clicked.connect(lambda: self._apply_work_week_days(WORK_WEEK_PRESETS["sun_thu"]))
+        btn_wk_mf = QPushButton(tr("work_week_mon_fri"))
+        btn_wk_mf.clicked.connect(lambda: self._apply_work_week_days(WORK_WEEK_PRESETS["mon_fri"]))
+        wk_hdr.addWidget(btn_wk_st)
+        wk_hdr.addWidget(btn_wk_mf)
+        wkl.addLayout(wk_hdr)
+
+        wk_days_row = QHBoxLayout()
+        wk_days_row.setSpacing(10)
+        self.work_day_checks: dict[int, QCheckBox] = {}
+        for idx, dname in enumerate(DAY_NAMES):
+            cb = QCheckBox(f"{dname} (Jumu'ah)" if idx == 4 else dname)
+            if idx == 4:
+                cb.setEnabled(False)
+                cb.setToolTip(tr("work_week_friday_note"))
+            else:
+                cb.toggled.connect(self._on_work_day_checkbox_toggled)
+            self.work_day_checks[idx] = cb
+            wk_days_row.addWidget(cb)
+        wk_days_row.addStretch()
+        wkl.addLayout(wk_days_row)
+
+        wk_foot = QHBoxLayout()
+        wk_note = QLabel(tr("work_week_friday_note"))
+        wk_note.setStyleSheet(f"color: {COL_TEXT_MUTED}; font-size: 11px;")
+        btn_mgr = QPushButton(tr("btn_presets"))
+        btn_mgr.setObjectName("accent")
+        btn_mgr.clicked.connect(self._open_presets_manager)
+        wk_foot.addWidget(wk_note, 1)
+        wk_foot.addWidget(btn_mgr)
+        wkl.addLayout(wk_foot)
+        lay.addWidget(wkcard)
+        self._sync_work_week_ui()
 
         # Notifications card
         ncard = QFrame()
@@ -1540,26 +1619,148 @@ class MiqatApp(QMainWindow):
 
     # ---------------- Schedule Rendering ----------------
 
-    def _on_mode_change(self, idx: int):
-        self.day_mode = ("auto", "uni", "open")[idx]
+    def _sync_work_week_ui(self):
+        if not hasattr(self, "work_day_checks"):
+            return
+        sc = self.data.get("schedule_config", {})
+        wd_set = set(sc.get("work_days", WORK_WEEK_PRESETS["sun_thu"]))
+        for idx, cb in self.work_day_checks.items():
+            cb.blockSignals(True)
+            cb.setChecked(idx in wd_set if idx != 4 else False)
+            cb.blockSignals(False)
+
+    def _apply_work_week_days(self, days: list[int]):
+        sc = self.data.setdefault("schedule_config", {})
+        sc["work_days"] = list(days)
+        sc["work_week_preset"] = detect_work_week_preset(days)
+        self._sync_work_week_ui()
+        today = date.today()
+        if self.selected_date == today:
+            self.viewing_day_type, _ = resolve_day_type(today, sc)
+        self._save_data()
+        self._refresh_today_prayers()
         self._render_schedule()
+
+    def _on_work_day_checkbox_toggled(self):
+        days = [idx for idx, cb in self.work_day_checks.items() if idx != 4 and cb.isChecked()]
+        sc = self.data.setdefault("schedule_config", {})
+        sc["work_days"] = days
+        sc["work_week_preset"] = detect_work_week_preset(days)
+        today = date.today()
+        if self.selected_date == today:
+            self.viewing_day_type, _ = resolve_day_type(today, sc)
+        self._save_data()
+        self._refresh_today_prayers()
+        self._render_schedule()
+
+    def _on_day_type_selected(self, day_type: str):
+        if day_type in DAY_TYPES:
+            self.viewing_day_type = day_type
+            self._render_schedule()
+
+    def _on_today_override_changed(self, day_type: object):
+        today = date.today()
+        ov_dt = day_type if day_type in DAY_TYPES else None
+        set_today_override(self.data, ov_dt, today)
+        self.selected_date = today
+        self.viewing_day_type, _ = resolve_day_type(today, self.data.get("schedule_config"))
+        self._save_data()
+        self._refresh_today_prayers()
+        self._render_schedule()
+
+    def _back_to_today(self):
+        today = date.today()
+        self.selected_date = today
+        self.viewing_day_type, _ = resolve_day_type(today, self.data.get("schedule_config"))
+        self._render_schedule()
+        self._fetch_prayers_async(today)
+
+    def _open_presets_manager(self):
+        dlg = PresetsManagerDialog(
+            self.data,
+            self.today_prayers,
+            on_save=self._save_data,
+            parent=self,
+        )
+        dlg.schedule_changed.connect(self._on_presets_changed)
+        dlg.exec()
+
+    def _on_presets_changed(self):
+        self._sync_work_week_ui()
+        today = date.today()
+        if self.selected_date == today:
+            self.viewing_day_type, _ = resolve_day_type(today, self.data.get("schedule_config"))
+        self._refresh_today_prayers()
+        self._render_schedule()
+        self.prelock_tab.refresh_tasks()
+
+    def should_show_first_run(self) -> bool:
+        return not bool(self.data.get("first_run_complete", False))
+
+    def run_first_run_wizard(self) -> bool:
+        dlg = FirstRunWelcomeDialog(self.today_prayers, parent=self)
+        accepted = dlg.exec() == dlg.DialogCode.Accepted
+        if accepted:
+            sc = self.data.setdefault("schedule_config", {})
+            sc["work_days"] = dlg.selected_work_days()
+            sc["work_week_preset"] = dlg.selected_work_week_preset()
+            apply_preset(self.data, dlg.selected_preset())
+        self.data["first_run_complete"] = True
+        self._save_data()
+        self._sync_work_week_ui()
+        today = date.today()
+        self.selected_date = today
+        self.viewing_day_type, _ = resolve_day_type(today, self.data.get("schedule_config"))
+        self._refresh_today_prayers()
+        self._render_schedule()
+        self.prelock_tab.refresh_tasks()
+        return accepted
 
     def _load_date(self, d: date):
         self.selected_date = d
+        self.viewing_day_type, _ = resolve_day_type(d, self.data.get("schedule_config"))
         self._render_schedule()
         self._fetch_prayers_async(d)
 
     def _render_schedule(self):
         d = self.selected_date
+        today = date.today()
+        if clear_stale_today_override(self.data, today):
+            self._save_data()
         iso = d.isoformat()
+        sc = self.data.get("schedule_config", {})
+        auto_today_type, _ = resolve_day_type(today, {**sc, "today_override": {"date": None, "day_type": None}})
+        active_today_type, is_today_ov = resolve_day_type(today, sc)
+        ov_val = active_today_type if is_today_ov else None
+
+        is_live_today = d == today and self.viewing_day_type == active_today_type
         prayers, live = self._get_prayers_sync(d)
-        solved = self._solve_for_date(d, prayers, self.day_mode)
+        solved = self._solve_for_date(
+            d,
+            prayers,
+            day_type=self.viewing_day_type,
+            ignore_weekdays=(not is_live_today),
+        )
         self.current_solved = solved
         self.current_blocks = solved.blocks
 
-        self.season_bar.set_date(d)
-        tag = " (Today)" if d == date.today() else ""
+        self.day_type_bar.set_state(
+            self.viewing_day_type,
+            active_today_type,
+            ov_val,
+            auto_today_type,
+        )
+        tag = " (Today)" if d == today else ""
         self.lbl_date.setText(d.strftime("%a, %b %d, %Y") + tag)
+
+        show_banner = (self.viewing_day_type != active_today_type) or (d != today)
+        if show_banner:
+            prof_lbl = DAY_TYPE_LABELS.get(self.viewing_day_type, self.viewing_day_type)
+            active_lbl = DAY_TYPE_LABELS.get(active_today_type, active_today_type)
+            self.lbl_profile_edit.setText(
+                tr("editing_profile_banner", profile=prof_lbl, active=active_lbl)
+            )
+        self.profile_edit_banner.setVisible(show_banner)
 
         loc = self._location()
         src = tr("src_live") if live else tr("src_offline")
@@ -1574,10 +1775,11 @@ class MiqatApp(QMainWindow):
         self.lbl_badges.setText("  |  ".join(solved.badges))
 
         self.collision_banner.set_collisions(solved.collisions)
+        profile_tasks = get_profile_tasks(self.data, self.viewing_day_type)
         recs = generate_recommendations(
             solved.blocks,
             prayers,
-            self.data.get("tasks", []),
+            profile_tasks,
             target_date=d,
             bedtime=solved.bedtime,
             dismissed_ids=self.dismissed_rec_ids,
@@ -1586,10 +1788,11 @@ class MiqatApp(QMainWindow):
         self.rec_banner.set_recommendations(recs)
 
         rec = self._day_record(iso)
-        is_today = d == date.today()
-        now_m = datetime.now().hour * 60 + datetime.now().minute if is_today else -1
+        now_m = datetime.now().hour * 60 + datetime.now().minute if is_live_today else -1
+        today_now_m = datetime.now().hour * 60 + datetime.now().minute
         if hasattr(self, "prayer_arc"):
-            self.prayer_arc.set_state(prayers, now_m, location=loc, live=live, is_today=is_today)
+            today_prayers, today_live = self._get_prayers_sync(today)
+            self.prayer_arc.set_state(today_prayers, today_now_m, location=loc, live=today_live, is_today=True)
         self.timeline.set_day(solved, rec, now_m)
         self._refresh_sidebar_footer()
 
@@ -1604,43 +1807,47 @@ class MiqatApp(QMainWindow):
         self._edit_note(self.selected_date.isoformat(), bid, text)
 
     def _add_task(self):
-        dlg = TaskEditorDialog(None, parent=self)
+        dlg = TaskEditorDialog(None, parent=self, day_type=self.viewing_day_type)
         if dlg.exec() == dlg.DialogCode.Accepted:
             new_task = dlg.get_task_dict()
-            self.data.setdefault("tasks", []).append(new_task)
+            self.data.setdefault("day_profiles", {}).setdefault(self.viewing_day_type, []).append(new_task)
+            sync_legacy_tasks(self.data)
             self._save_data()
             self._refresh_today_prayers()
             self._render_schedule()
             self.prelock_tab.refresh_tasks()
 
     def _edit_task(self, task_id: str):
-        tasks = self.data.get("tasks", [])
+        tasks = self.data.setdefault("day_profiles", {}).setdefault(self.viewing_day_type, [])
         idx = next((i for i, t in enumerate(tasks) if t.get("id") == task_id), None)
         if idx is None:
             return
-        dlg = TaskEditorDialog(tasks[idx], parent=self)
+        dlg = TaskEditorDialog(tasks[idx], parent=self, day_type=self.viewing_day_type)
         if dlg.exec() == dlg.DialogCode.Accepted:
             tasks[idx] = dlg.get_task_dict()
+            sync_legacy_tasks(self.data)
             self._save_data()
             self._refresh_today_prayers()
             self._render_schedule()
             self.prelock_tab.refresh_tasks()
 
     def _delete_task(self, task_id: str):
-        tasks = self.data.get("tasks", [])
+        tasks = self.data.setdefault("day_profiles", {}).setdefault(self.viewing_day_type, [])
         target = next((t for t in tasks if t.get("id") == task_id), None)
         if not target:
             return
         res = QMessageBox.question(
             self,
-            "Delete Task",
-            f"Delete '{target.get('title', task_id)}' from your schedule?",
+            tr("confirm_delete_title"),
+            tr("confirm_delete_body", title=target.get("title", task_id)),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if res != QMessageBox.StandardButton.Yes:
             return
-        self.data["tasks"] = [t for t in tasks if t.get("id") != task_id]
-        self.data.get("block_workplaces", {}).pop(task_id, None)
+        self.data["day_profiles"][self.viewing_day_type] = [t for t in tasks if t.get("id") != task_id]
+        sync_legacy_tasks(self.data)
+        if not any(t.get("id") == task_id for t in get_all_profile_tasks(self.data)):
+            self.data.get("block_workplaces", {}).pop(task_id, None)
         for ov in self.data.get("day_overrides", {}).values():
             if isinstance(ov, dict):
                 ov.pop(task_id, None)
@@ -1656,7 +1863,13 @@ class MiqatApp(QMainWindow):
         self._render_schedule()
 
     def _apply_rec_permanent(self, rec: Recommendation):
-        rec.apply(self.data, scope="permanent", target_date=self.selected_date)
+        rec.apply(
+            self.data,
+            scope="permanent",
+            target_date=self.selected_date,
+            day_type=self.viewing_day_type,
+        )
+        sync_legacy_tasks(self.data)
         self._save_data()
         self._refresh_today_prayers()
         self._render_schedule()
@@ -2162,15 +2375,13 @@ class MiqatApp(QMainWindow):
                 it.widget().deleteLater()
 
         habits = [
-            ("Fajr in Mosque", "fajr"),
-            ("Tahajjud", "tahajjud"),
-            ("SprechCard", "sprechcard"),
-            ("Uni Studying", "uni_study"),
+            ("Fajr Prayer", "fajr"),
+            ("Jumu'ah", "jumuah"),
+            ("Deep Work", "deep_work"),
             ("Reading", "reading"),
-            ("Sleep / RL Cap", "sleep_rl"),
         ]
         seen_keys = {k for _, k in habits}
-        for t in self.data.get("tasks", []):
+        for t in get_all_profile_tasks(self.data):
             hk = (t.get("habit_key") or "").strip()
             if hk and hk not in seen_keys:
                 seen_keys.add(hk)
@@ -2545,9 +2756,22 @@ class MiqatApp(QMainWindow):
                 if "days" in loaded:
                     self.data["days"].update(loaded["days"])
                     changed = True
-                if "tasks" in loaded and isinstance(loaded["tasks"], list):
-                    self.data["tasks"] = loaded["tasks"]
+                if "day_profiles" in loaded and isinstance(loaded["day_profiles"], dict):
+                    self.data["day_profiles"] = loaded["day_profiles"]
                     ensure_tasks_config(self.data)
+                    sync_legacy_tasks(self.data)
+                    changed = True
+                elif "tasks" in loaded and isinstance(loaded["tasks"], list):
+                    self.data["tasks"] = loaded["tasks"]
+                    self.data.setdefault("day_profiles", {})["work_day"] = list(loaded["tasks"])
+                    ensure_tasks_config(self.data)
+                    changed = True
+                if "schedule_config" in loaded and isinstance(loaded["schedule_config"], dict):
+                    self.data["schedule_config"] = loaded["schedule_config"]
+                    ensure_tasks_config(self.data)
+                    changed = True
+                if "custom_presets" in loaded and isinstance(loaded["custom_presets"], dict):
+                    self.data.setdefault("custom_presets", {}).update(loaded["custom_presets"])
                     changed = True
                 if "day_overrides" in loaded and isinstance(loaded["day_overrides"], dict):
                     self.data.setdefault("day_overrides", {}).update(loaded["day_overrides"])
@@ -2558,6 +2782,7 @@ class MiqatApp(QMainWindow):
                     changed = True
                 if changed:
                     self._save_data()
+                    self._sync_work_week_ui()
                     self._refresh_today_prayers()
                     self._render_schedule()
                     self.prelock_tab.refresh_tasks()
@@ -2571,8 +2796,14 @@ class MiqatApp(QMainWindow):
         now = datetime.now()
         today = date.today()
         if not self.today_blocks or (now.hour == 0 and now.minute == 0 and now.second < 2):
+            if clear_stale_today_override(self.data, today):
+                self._save_data()
             self._refresh_today_prayers()
             self._notified_keys.clear()
+            if now.hour == 0 and now.minute == 0 and now.second < 2:
+                self.selected_date = today
+                self.viewing_day_type, _ = resolve_day_type(today, self.data.get("schedule_config"))
+                self._render_schedule()
 
         now_sec = now.hour * 3600 + now.minute * 60 + now.second
         now_m = now.hour * 60 + now.minute
@@ -2686,6 +2917,8 @@ def main():
     win = MiqatApp()
     if "--minimized" not in sys.argv:
         win.show()
+        if win.should_show_first_run():
+            win.run_first_run_wizard()
     sys.exit(app.exec())
 
 

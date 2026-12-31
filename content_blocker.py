@@ -55,7 +55,7 @@ from calm_gate import CalmGateDialog, RESULT_KEPT_GUARD, RESULT_UNLOCK
 APP_DIR = Path.home() / ".local" / "share" / "miqat"
 HELPER_PATH = Path(__file__).resolve().parent / "miqat-guard-helper.py"
 X_GUARD_EXT_DIR = APP_DIR / "miqat-guard-extension"
-X_GUARD_EXT_VERSION = "2.1.0"
+X_GUARD_EXT_VERSION = "2.2.0"
 X_GUARD_MODES: tuple[str, ...] = ("hide_post", "replace_badge")
 SHORTS_PLATFORMS: tuple[str, ...] = (
     "youtube_shorts",

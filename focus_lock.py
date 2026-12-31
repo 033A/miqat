@@ -927,7 +927,11 @@ class PreLockInTab(QWidget):
                 it.widget().deleteLater()
 
         wps = self.data["workplaces"]
-        tasks = self.data.get("tasks", [])
+        try:
+            from scheduler_engine import get_all_profile_tasks
+            tasks = get_all_profile_tasks(self.data)
+        except Exception:
+            tasks = self.data.get("tasks", [])
         if tasks:
             assignable = [
                 (t["id"], t.get("title", t["id"]))

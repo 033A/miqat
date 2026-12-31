@@ -1,4 +1,4 @@
-"""Visual Prayer-Anchored Timeline, Season Preview, Task CRUD Dialog & Banners.
+"""Visual Prayer-Anchored Timeline, 3-Day-Type Bar, Presets & Onboarding Dialogs.
 
 PyQt6 UI components designed to plug into MiqatApp using the contract
 exported by ``scheduler_engine``.
@@ -6,9 +6,12 @@ exported by ``scheduler_engine``.
 
 from __future__ import annotations
 
+import copy
 import math
 import uuid
-from datetime import date, timedelta
+from datetime import date
+from pathlib import Path
+from typing import Any, Callable
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTime, QTimer, pyqtSignal
 from PyQt6.QtGui import (
@@ -27,21 +30,25 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
     QSizePolicy,
-    QSlider,
     QSpinBox,
     QStackedWidget,
+    QTabWidget,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
@@ -52,14 +59,26 @@ from scheduler_engine import (
     ANCHOR_OPTIONS,
     CATEGORIES,
     DAY_NAMES,
+    DAY_TYPES,
+    DAY_TYPE_LABELS,
     PRAYERS,
     PRAYER_WINDOWS,
+    WORK_WEEK_PRESETS,
     CollisionWarning,
     Recommendation,
     SolvedDay,
+    apply_preset,
+    delete_custom_preset,
+    detect_work_week_preset,
+    export_preset_json,
     fmt_min,
     format_hhmm,
+    get_starter_preset,
+    get_starter_presets,
+    import_preset_json,
     parse_hhmm,
+    save_custom_preset,
+    solve_day,
 )
 from ui_theme import (
     COL_AMBER,
@@ -82,7 +101,9 @@ from ui_theme import (
     COL_TILE_BG,
     COL_TILE_BORDER,
     COL_WINDOW_BG,
+    MIQAT_APP_ICON_SVG,
     get_pixmap,
+    render_svg_pixmap,
 )
 
 # ---------------------------------------------------------------------------
@@ -137,10 +158,12 @@ HABIT_KEY_CHOICES = [
     "",
     "fajr",
     "tahajjud",
-    "sprechcard",
-    "uni_study",
+    "jumuah",
+    "deep_work",
+    "study",
     "reading",
-    "sleep_rl",
+    "exercise",
+    "sleep",
 ]
 
 
@@ -148,24 +171,34 @@ def _format_slot_range(slot: tuple[int, int]) -> str:
     return f"{fmt_min(slot[0])} – {fmt_min(slot[1])}"
 
 
-def _doy_to_date(year: int, doy: int) -> date:
-    """Convert 1-based day-of-year (1..365) to a date within ``year``."""
-    doy = max(1, min(365, int(doy)))
-    return date(year, 1, 1) + timedelta(days=doy - 1)
+def _day_type_tab_label(day_type: str) -> str:
+    return {
+        "work_day": tr("day_work"),
+        "friday": tr("day_friday"),
+        "day_off": tr("day_off"),
+    }.get(day_type, day_type)
 
 
-def _format_season_label(d: date) -> str:
-    if (d.month, d.day) == (6, 21):
-        base = "Jun 21 — Summer Solstice"
-    elif (d.month, d.day) == (12, 21):
-        base = "Dec 21 — Winter Solstice"
-    elif (d.month, d.day) == (3, 21):
-        base = "Mar 21 — Spring Equinox"
-    else:
-        base = d.strftime("%a, %b %d")
-    if d == date.today():
-        base += " (Today)"
-    return base
+def _day_type_single_label(day_type: str) -> str:
+    return {
+        "work_day": tr("day_work_single"),
+        "friday": tr("day_friday_single"),
+        "day_off": tr("day_off_single"),
+    }.get(day_type, DAY_TYPE_LABELS.get(day_type, day_type))
+
+
+def _preset_display_name(preset: dict[str, Any]) -> str:
+    pid = str(preset.get("id") or "")
+    key_map = {
+        "balanced": "preset_balanced_name",
+        "student": "preset_student_name",
+        "developer": "preset_developer_name",
+        "nine_to_five": "preset_nine_to_five_name",
+        "blank": "preset_blank_name",
+    }
+    if pid in key_map:
+        return tr(key_map[pid])
+    return str(preset.get("name") or pid or "Custom Preset")
 
 
 def _badge_style(fg: str, bg: str, border: str) -> str:
@@ -404,32 +437,27 @@ class CollisionBanner(QFrame):
 
 
 # ---------------------------------------------------------------------------
-# 3. SeasonPreviewBar
+# 3. DayTypeBar (Work Days / Friday / Days Off + Today Override)
 # ---------------------------------------------------------------------------
 
-class SeasonPreviewBar(QWidget):
-    """Quick seasonal date toggles paired with a debounced 365-day preview slider."""
+class DayTypeBar(QWidget):
+    """Segmented 3-day-type profile switcher paired with a 1-click Today Override."""
 
-    date_selected = pyqtSignal(object)  # emits datetime.date
+    day_type_selected = pyqtSignal(str)
+    today_override_changed = pyqtSignal(object)  # emits str | None
 
-    def __init__(self, initial_date: date | None = None, parent: QWidget | None = None):
+    def __init__(self, initial_day_type: str = "work_day", parent: QWidget | None = None):
         super().__init__(parent)
-        self._current_date = initial_date or date.today()
-        self._year = self._current_date.year
-        self._pending_date: date | None = None
-
-        self._debounce_timer = QTimer(self)
-        self._debounce_timer.setSingleShot(True)
-        self._debounce_timer.setInterval(120)
-        self._debounce_timer.timeout.connect(self._flush_pending_date)
+        self._viewing_type = initial_day_type if initial_day_type in DAY_TYPES else "work_day"
+        self._active_today_type = self._viewing_type
 
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         outer = QFrame()
-        outer.setObjectName("seasonBar")
+        outer.setObjectName("dayTypeBar")
         outer.setStyleSheet(
             f"""
-            QFrame#seasonBar {{
+            QFrame#dayTypeBar {{
                 background-color: {COL_TILE_BG};
                 border: 1px solid {COL_CARD_BORDER};
                 border-radius: 10px;
@@ -438,40 +466,33 @@ class SeasonPreviewBar(QWidget):
                 background: transparent;
                 border: none;
             }}
-            QPushButton#seasonBtn {{
+            QPushButton#dayTypeBtn {{
                 background-color: {COL_CARD_BG};
                 border: 1px solid rgba(255, 255, 255, 0.08);
                 color: {COL_TEXT_SEC};
-                border-radius: 7px;
-                padding: 3px 9px;
-                font-size: 11px;
-                font-weight: 600;
+                border-radius: 8px;
+                padding: 5px 12px;
+                font-size: 11.5px;
+                font-weight: 700;
             }}
-            QPushButton#seasonBtn:hover {{
+            QPushButton#dayTypeBtn:hover {{
                 background-color: #283348;
                 color: {COL_TEXT};
             }}
-            QPushButton#seasonBtn:checked {{
+            QPushButton#dayTypeBtn:checked {{
                 background-color: {COL_JADE};
-                border: 1px solid {COL_MINT};
-                color: {COL_MINT};
+                border: 1.5px solid {COL_MINT};
+                color: {COL_TEXT};
             }}
-            QSlider::groove:horizontal {{
-                height: 5px;
-                background: #111622;
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 3px;
-            }}
-            QSlider::sub-page:horizontal {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {COL_JADE}, stop:1 {COL_MINT});
-                border-radius: 3px;
-            }}
-            QSlider::handle:horizontal {{
-                background: {COL_MINT};
-                border: 2px solid {COL_WINDOW_BG};
-                width: 14px;
-                margin: -5px 0;
-                border-radius: 7px;
+            QComboBox#overrideCombo {{
+                background-color: {COL_CARD_BG};
+                color: {COL_GOLD};
+                border: 1px solid rgba(230, 194, 82, 0.35);
+                border-radius: 8px;
+                padding: 3px 8px;
+                font-size: 11px;
+                font-weight: 700;
+                min-width: 145px;
             }}
             """
         )
@@ -481,105 +502,77 @@ class SeasonPreviewBar(QWidget):
         main.addWidget(outer)
 
         row = QHBoxLayout(outer)
-        row.setContentsMargins(8, 5, 10, 5)
+        row.setContentsMargins(8, 6, 8, 6)
         row.setSpacing(6)
 
-        self._btn_today = QPushButton(tr("btn_today"))
-        self._btn_winter = QPushButton(tr("season_winter"))
-        self._btn_winter.setToolTip("Dec 21 — Winter Solstice")
-        self._btn_spring = QPushButton(tr("season_spring"))
-        self._btn_spring.setToolTip("Mar 21 — Spring Equinox")
-        self._btn_summer = QPushButton(tr("season_summer"))
-        self._btn_summer.setToolTip("Jun 21 — Summer Solstice")
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._buttons: dict[str, QPushButton] = {}
 
-        self._buttons = (
-            ("today", self._btn_today),
-            ("winter", self._btn_winter),
-            ("spring", self._btn_spring),
-            ("summer", self._btn_summer),
-        )
-        for key, btn in self._buttons:
-            btn.setObjectName("seasonBtn")
+        for idx, dt in enumerate(DAY_TYPES):
+            btn = QPushButton(_day_type_tab_label(dt))
+            btn.setObjectName("dayTypeBtn")
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _checked, k=key: self._on_preset_clicked(k))
+            self._group.addButton(btn, idx)
+            self._buttons[dt] = btn
             row.addWidget(btn)
 
-        self._slider = QSlider(Qt.Orientation.Horizontal)
-        self._slider.setRange(1, 365)
-        self._slider.setMinimumWidth(120)
-        self._slider.valueChanged.connect(self._on_slider_changed)
-        self._slider.sliderReleased.connect(self._flush_pending_date)
-        row.addWidget(self._slider, 1)
+        self._group.idClicked.connect(self._on_group_clicked)
 
-        self._lbl_date = QLabel("")
-        self._lbl_date.setMinimumWidth(170)
-        self._lbl_date.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._lbl_date.setStyleSheet(f"color: {COL_PRIMARY}; font-weight: 700; font-size: 12px;")
-        row.addWidget(self._lbl_date)
+        row.addStretch()
 
-        self.set_date(self._current_date)
+        lbl_ov = QLabel(tr("override_today_lbl"))
+        lbl_ov.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 11px; font-weight: 600;")
+        row.addWidget(lbl_ov)
 
-    def set_date(self, d: date) -> None:
-        """Sync slider, label, and active preset button without emitting signals."""
-        self._debounce_timer.stop()
-        self._pending_date = None
-        self._current_date = d
-        self._year = d.year
-        doy = max(1, min(365, d.timetuple().tm_yday))
+        self.cmb_override = QComboBox()
+        self.cmb_override.setObjectName("overrideCombo")
+        self.cmb_override.addItem(tr("override_auto", day_type=_day_type_single_label("work_day")), None)
+        self.cmb_override.addItem(tr("day_work_single"), "work_day")
+        self.cmb_override.addItem(tr("day_friday_single"), "friday")
+        self.cmb_override.addItem(tr("day_off_single"), "day_off")
+        self.cmb_override.currentIndexChanged.connect(self._on_override_index_changed)
+        row.addWidget(self.cmb_override)
 
-        self._slider.blockSignals(True)
-        self._slider.setValue(doy)
-        self._slider.blockSignals(False)
+        self.set_state(self._viewing_type, self._active_today_type, None, self._active_today_type)
 
-        self._lbl_date.setText(_format_season_label(d))
-        self._sync_button_highlights(d)
+    def _on_group_clicked(self, idx: int) -> None:
+        if 0 <= idx < len(DAY_TYPES):
+            dt = DAY_TYPES[idx]
+            self._viewing_type = dt
+            self.day_type_selected.emit(dt)
 
-    def _sync_button_highlights(self, d: date) -> None:
-        active_key: str | None = None
-        if d == date.today():
-            active_key = "today"
-        elif (d.month, d.day) == (12, 21):
-            active_key = "winter"
-        elif (d.month, d.day) == (3, 21):
-            active_key = "spring"
-        elif (d.month, d.day) == (6, 21):
-            active_key = "summer"
+    def _on_override_index_changed(self, _idx: int) -> None:
+        self.today_override_changed.emit(self.cmb_override.currentData())
 
-        for key, btn in self._buttons:
+    def set_state(
+        self,
+        viewing_day_type: str,
+        active_today_type: str,
+        override_day_type: str | None = None,
+        auto_today_type: str | None = None,
+    ) -> None:
+        """Sync buttons and Override Today combo without emitting signals."""
+        self._viewing_type = viewing_day_type if viewing_day_type in DAY_TYPES else "work_day"
+        self._active_today_type = active_today_type if active_today_type in DAY_TYPES else "work_day"
+        auto_dt = auto_today_type if auto_today_type in DAY_TYPES else self._active_today_type
+
+        for dt, btn in self._buttons.items():
+            base = _day_type_tab_label(dt)
+            is_active_today = dt == self._active_today_type
+            btn.setText(f"● {base}" if is_active_today else base)
+            btn.setToolTip(tr("badge_active_today") if is_active_today else base)
             btn.blockSignals(True)
-            btn.setChecked(key == active_key)
+            btn.setChecked(dt == self._viewing_type)
             btn.blockSignals(False)
 
-    def _on_preset_clicked(self, key: str) -> None:
-        self._debounce_timer.stop()
-        self._pending_date = None
-        if key == "today":
-            target = date.today()
-        elif key == "winter":
-            target = date(self._year, 12, 21)
-        elif key == "spring":
-            target = date(self._year, 3, 21)
-        else:
-            target = date(self._year, 6, 21)
-        self.set_date(target)
-        self.date_selected.emit(target)
-
-    def _on_slider_changed(self, doy: int) -> None:
-        target = _doy_to_date(self._year, doy)
-        self._current_date = target
-        self._pending_date = target
-        # Instant lightweight label & button feedback; heavy rebuild is debounced 120ms
-        self._lbl_date.setText(_format_season_label(target))
-        self._sync_button_highlights(target)
-        self._debounce_timer.start()
-
-    def _flush_pending_date(self) -> None:
-        self._debounce_timer.stop()
-        if self._pending_date is not None:
-            target = self._pending_date
-            self._pending_date = None
-            self.date_selected.emit(target)
+        self.cmb_override.blockSignals(True)
+        self.cmb_override.setItemText(0, tr("override_auto", day_type=_day_type_single_label(auto_dt)))
+        target_val = override_day_type if override_day_type in DAY_TYPES else None
+        idx = self.cmb_override.findData(target_val)
+        self.cmb_override.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_override.blockSignals(False)
 
 
 # ---------------------------------------------------------------------------
@@ -589,9 +582,15 @@ class SeasonPreviewBar(QWidget):
 class TaskEditorDialog(QDialog):
     """Create or edit a dynamic prayer-anchored or fixed-time task."""
 
-    def __init__(self, task: dict | None = None, parent: QWidget | None = None):
+    def __init__(
+        self,
+        task: dict | None = None,
+        parent: QWidget | None = None,
+        day_type: str | None = None,
+    ):
         super().__init__(parent)
         self._orig = dict(task) if task is not None else None
+        self._day_type = day_type if day_type in DAY_TYPES else None
         is_edit = self._orig is not None
         self.setWindowTitle("Edit Task" if is_edit else "New Task")
         self.setMinimumWidth(520)
@@ -599,7 +598,7 @@ class TaskEditorDialog(QDialog):
         self.setStyleSheet(
             f"""
             QDialog {{
-                background-color: {COL_BG};
+                background-color: {COL_WINDOW_BG};
                 color: {COL_TEXT};
             }}
             QLabel {{
@@ -607,53 +606,53 @@ class TaskEditorDialog(QDialog):
                 background: transparent;
             }}
             QFrame#modePanel {{
-                background-color: {COL_CARD};
-                border: 1px solid {COL_BORDER};
-                border-radius: 9px;
+                background-color: {COL_CARD_BG};
+                border: 1px solid {COL_CARD_BORDER};
+                border-radius: 12px;
             }}
             QPushButton#segBtn {{
-                background-color: #182030;
-                border: 1px solid {COL_BORDER};
-                color: {COL_MUTED};
+                background-color: {COL_TILE_BG};
+                border: 1px solid {COL_CARD_BORDER};
+                color: {COL_TEXT_SEC};
                 padding: 8px 14px;
                 font-weight: 700;
-                border-radius: 7px;
+                border-radius: 9px;
             }}
             QPushButton#segBtn:checked {{
-                background-color: #0e3a56;
-                border: 1.5px solid {COL_PRIMARY};
-                color: {COL_PRIMARY};
+                background-color: {COL_JADE};
+                border: 1.5px solid {COL_MINT};
+                color: {COL_TEXT};
             }}
             QPushButton#dayPill {{
-                background-color: #182030;
-                border: 1px solid {COL_BORDER};
-                color: {COL_MUTED};
+                background-color: {COL_TILE_BG};
+                border: 1px solid {COL_CARD_BORDER};
+                color: {COL_TEXT_SEC};
                 padding: 5px 0px;
                 border-radius: 7px;
                 font-weight: 700;
                 min-width: 46px;
             }}
             QPushButton#dayPill:checked {{
-                background-color: #064e3b;
-                border: 1.5px solid {COL_ACCENT};
-                color: #ecfdf5;
+                background-color: {COL_JADE};
+                border: 1.5px solid {COL_MINT};
+                color: {COL_TEXT};
             }}
             QPushButton#quickDayBtn {{
-                background-color: #1e293b;
-                border: 1px solid #334155;
+                background-color: {COL_TILE_BG};
+                border: 1px solid {COL_CARD_BORDER};
                 color: {COL_TEXT};
                 padding: 3px 9px;
                 border-radius: 6px;
                 font-size: 11.5px;
             }}
             QPushButton#quickDayBtn:hover {{
-                background-color: #293548;
+                background-color: #2A364C;
             }}
             QTimeEdit {{
-                background-color: #111620;
-                color: #e2e8f0;
-                border: 1px solid #2c384e;
-                border-radius: 6px;
+                background-color: #131926;
+                color: {COL_TEXT};
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 8px;
                 padding: 5px 8px;
             }}
             QRadioButton {{
@@ -668,13 +667,19 @@ class TaskEditorDialog(QDialog):
         main.setContentsMargins(16, 14, 16, 14)
         main.setSpacing(12)
 
+        if self._day_type is not None:
+            prof_pill = QLabel(f"Profile: {_day_type_tab_label(self._day_type)}")
+            prof_pill.setStyleSheet(_badge_style(COL_GOLD, COL_GOLD_SOFT, "rgba(230, 194, 82, 0.45)"))
+            prof_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            main.addWidget(prof_pill)
+
         # Basic fields
         form = QFormLayout()
         form.setSpacing(8)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
         self._txt_title = QLineEdit()
-        self._txt_title.setPlaceholderText("e.g. SprechCard Morning Sprint")
+        self._txt_title.setPlaceholderText("e.g. Morning Deep Work")
         form.addRow("Title:", self._txt_title)
 
         self._txt_desc = QLineEdit()
@@ -801,10 +806,14 @@ class TaskEditorDialog(QDialog):
         fix_f.addRow("", fix_hint)
         self._mode_stack.addWidget(fixed_page)
 
-        # Days of week selector
-        days_lbl = QLabel("Active Days:")
-        days_lbl.setStyleSheet("font-weight: 600;")
-        main.addWidget(days_lbl)
+        # Days of week selector (compact; preserves legacy per-weekday rules when edited)
+        self._days_container = QWidget()
+        dc_lay = QVBoxLayout(self._days_container)
+        dc_lay.setContentsMargins(0, 0, 0, 0)
+        dc_lay.setSpacing(6)
+        days_lbl = QLabel("Active Days (optional filter):")
+        days_lbl.setStyleSheet(f"font-weight: 600; color: {COL_TEXT_SEC}; font-size: 11.5px;")
+        dc_lay.addWidget(days_lbl)
 
         days_row = QHBoxLayout()
         days_row.setSpacing(6)
@@ -817,14 +826,14 @@ class TaskEditorDialog(QDialog):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self._day_buttons.append(btn)
             days_row.addWidget(btn, 1)
-        main.addLayout(days_row)
+        dc_lay.addLayout(days_row)
 
         quick_row = QHBoxLayout()
         quick_row.setSpacing(6)
         for label, indices in (
             ("All", [0, 1, 2, 3, 4, 5, 6]),
-            ("Mon & Wed", [0, 2]),
-            ("Open Days", [1, 3, 4, 5, 6]),
+            ("Sun–Thu", WORK_WEEK_PRESETS["sun_thu"]),
+            ("Mon–Fri", WORK_WEEK_PRESETS["mon_fri"]),
         ):
             qb = QPushButton(label)
             qb.setObjectName("quickDayBtn")
@@ -832,7 +841,16 @@ class TaskEditorDialog(QDialog):
             qb.clicked.connect(lambda _c, idxs=indices: self._set_selected_days(idxs))
             quick_row.addWidget(qb)
         quick_row.addStretch()
-        main.addLayout(quick_row)
+        dc_lay.addLayout(quick_row)
+
+        has_subset_days = (
+            self._orig is not None
+            and isinstance(self._orig.get("days_of_week"), list)
+            and set(int(d) for d in self._orig["days_of_week"]) != {0, 1, 2, 3, 4, 5, 6}
+        )
+        if self._day_type is not None and not has_subset_days:
+            self._days_container.setVisible(False)
+        main.addWidget(self._days_container)
 
         # Options & Habit Key
         opt_grid = QHBoxLayout()
@@ -1817,7 +1835,7 @@ class CelestialPrayerArcWidget(QFrame):
             i_t = self._prayers.get("Isha")
             if f_t is not None and i_t is not None:
                 return f"Fajr {fmt_min(f_t)}  →  Isha {fmt_min(i_t)}"
-            return "Seasonal Prayer Preview"
+            return "Prayer Times Preview"
 
         ordered = [(p, self._prayers[p]) for p in self.ARC_PRAYERS if p in self._prayers]
         for idx, (name, pt) in enumerate(ordered):
@@ -2391,11 +2409,622 @@ class ShortsRegulatorBentoCard(QFrame):
             self.lbl_foot.setText(f"Desktop Bridge offline · port {bridge_port}")
 
 
+def _render_preview_blocks(
+    list_widget: QListWidget,
+    prayers: dict[str, int],
+    tasks: list[dict[str, Any]],
+    day_type: str,
+) -> None:
+    """Populate a read-only preview QListWidget with solved blocks."""
+    list_widget.clear()
+    if not prayers or not {"Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"}.issubset(prayers):
+        fallback_p = {"Fajr": 320, "Sunrise": 400, "Dhuhr": 720, "Asr": 900, "Maghrib": 1030, "Isha": 1110}
+    else:
+        fallback_p = prayers
+    solved = solve_day(
+        date.today(),
+        fallback_p,
+        tasks,
+        day_type=day_type,
+        ignore_weekdays=True,
+    )
+    if not solved.blocks:
+        list_widget.addItem("No tasks in this profile yet.")
+        return
+    for blk in solved.blocks:
+        mode = blk.get("mode", "prayer_window")
+        badge = "Fixed" if mode == "fixed" else "Prayer"
+        line = f"{fmt_min(blk['start'])} – {fmt_min(blk['end'])}   {blk['title']}   [{badge}]"
+        item = QListWidgetItem(line)
+        list_widget.addItem(item)
+
+
+# ---------------------------------------------------------------------------
+# 8. FirstRunWelcomeDialog (Onboarding Preset Picker)
+# ---------------------------------------------------------------------------
+
+class FirstRunWelcomeDialog(QDialog):
+    """Nocturnal Emerald onboarding dialog for new installs."""
+
+    def __init__(self, prayers: dict[str, int], parent: QWidget | None = None):
+        super().__init__(parent)
+        self._prayers = dict(prayers or {})
+        self._presets = get_starter_presets()
+        self._selected_preset_id = "balanced"
+        self._selected_week_preset = "sun_thu"
+
+        self.setWindowTitle(tr("welcome_title"))
+        self.setMinimumSize(820, 560)
+        self.setStyleSheet(
+            f"""
+            QDialog {{
+                background-color: {COL_WINDOW_BG};
+                color: {COL_TEXT};
+            }}
+            QFrame#welcomeHero {{
+                background-color: {COL_SIDEBAR};
+                border: 1px solid rgba(0, 229, 153, 0.25);
+                border-radius: 14px;
+            }}
+            QFrame#welcomeCard {{
+                background-color: {COL_CARD_BG};
+                border: 1px solid {COL_CARD_BORDER};
+                border-radius: 14px;
+            }}
+            QPushButton#weekBtn {{
+                background-color: {COL_TILE_BG};
+                color: {COL_TEXT_SEC};
+                border: 1px solid {COL_CARD_BORDER};
+                border-radius: 9px;
+                padding: 8px 16px;
+                font-weight: 700;
+            }}
+            QPushButton#weekBtn:checked {{
+                background-color: {COL_JADE};
+                border: 1.5px solid {COL_MINT};
+                color: {COL_TEXT};
+            }}
+            QListWidget {{
+                background-color: #131926;
+                border: 1px solid {COL_CARD_BORDER};
+                border-radius: 10px;
+                padding: 4px;
+                color: {COL_TEXT};
+            }}
+            QListWidget::item {{
+                padding: 8px 10px;
+                border-radius: 7px;
+                margin-bottom: 3px;
+            }}
+            QListWidget::item:selected {{
+                background-color: {COL_JADE};
+                border: 1px solid {COL_MINT};
+                color: {COL_TEXT};
+            }}
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(14)
+
+        # Emerald Hero Header
+        hero = QFrame()
+        hero.setObjectName("welcomeHero")
+        hl = QHBoxLayout(hero)
+        hl.setContentsMargins(18, 14, 18, 14)
+        hl.setSpacing(14)
+        emblem = QLabel()
+        emblem.setPixmap(render_svg_pixmap(MIQAT_APP_ICON_SVG, 44))
+        hl.addWidget(emblem)
+        hcol = QVBoxLayout()
+        hcol.setSpacing(3)
+        title = QLabel(tr("welcome_title"))
+        title.setStyleSheet(f"color: {COL_GOLD}; font-size: 20px; font-weight: 800;")
+        sub = QLabel(tr("welcome_subtitle"))
+        sub.setWordWrap(True)
+        sub.setStyleSheet(f"color: {COL_TEXT}; font-size: 12.5px;")
+        hcol.addWidget(title)
+        hcol.addWidget(sub)
+        hl.addLayout(hcol, 1)
+        root.addWidget(hero)
+
+        # Step 1: Work Week
+        week_card = QFrame()
+        week_card.setObjectName("welcomeCard")
+        wl = QHBoxLayout(week_card)
+        wl.setContentsMargins(16, 12, 16, 12)
+        wl.setSpacing(10)
+        wl_lbl = QLabel(tr("welcome_step_week"))
+        wl_lbl.setStyleSheet(f"color: {COL_TEXT}; font-weight: 700; font-size: 13px;")
+        wl.addWidget(wl_lbl)
+        wl.addStretch()
+
+        self._week_group = QButtonGroup(self)
+        self._week_group.setExclusive(True)
+        self._btn_sun_thu = QPushButton(tr("work_week_sun_thu"))
+        self._btn_sun_thu.setObjectName("weekBtn")
+        self._btn_sun_thu.setCheckable(True)
+        self._btn_sun_thu.setChecked(True)
+        self._btn_mon_fri = QPushButton(tr("work_week_mon_fri"))
+        self._btn_mon_fri.setObjectName("weekBtn")
+        self._btn_mon_fri.setCheckable(True)
+        self._week_group.addButton(self._btn_sun_thu, 0)
+        self._week_group.addButton(self._btn_mon_fri, 1)
+        self._week_group.idClicked.connect(
+            lambda idx: setattr(self, "_selected_week_preset", "sun_thu" if idx == 0 else "mon_fri")
+        )
+        wl.addWidget(self._btn_sun_thu)
+        wl.addWidget(self._btn_mon_fri)
+        root.addWidget(week_card)
+
+        # Step 2: Preset Picker + Live 3-Day Preview
+        cols = QHBoxLayout()
+        cols.setSpacing(12)
+
+        left = QFrame()
+        left.setObjectName("welcomeCard")
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(14, 12, 14, 12)
+        ll.setSpacing(8)
+        ll_lbl = QLabel(tr("welcome_step_preset"))
+        ll_lbl.setStyleSheet(f"color: {COL_TEXT}; font-weight: 700; font-size: 13px;")
+        ll.addWidget(ll_lbl)
+
+        self.list_presets = QListWidget()
+        for preset in self._presets:
+            item = QListWidgetItem(_preset_display_name(preset))
+            item.setData(Qt.ItemDataRole.UserRole, preset["id"])
+            item.setToolTip(preset.get("description", ""))
+            self.list_presets.addItem(item)
+        self.list_presets.setCurrentRow(0)
+        self.list_presets.currentRowChanged.connect(self._on_preset_row_changed)
+        ll.addWidget(self.list_presets, 1)
+
+        self.lbl_preset_desc = QLabel("")
+        self.lbl_preset_desc.setWordWrap(True)
+        self.lbl_preset_desc.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 11.5px;")
+        ll.addWidget(self.lbl_preset_desc)
+        cols.addWidget(left, 4)
+
+        right = QFrame()
+        right.setObjectName("welcomeCard")
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(14, 12, 14, 12)
+        rl.setSpacing(8)
+        rl_lbl = QLabel(tr("welcome_preview"))
+        rl_lbl.setStyleSheet(f"color: {COL_MINT}; font-weight: 700; font-size: 13px;")
+        rl.addWidget(rl_lbl)
+
+        self.preview_tabs = QTabWidget()
+        self._preview_lists: dict[str, QListWidget] = {}
+        for dt in DAY_TYPES:
+            lw = QListWidget()
+            lw.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+            self._preview_lists[dt] = lw
+            self.preview_tabs.addTab(lw, _day_type_tab_label(dt))
+        rl.addWidget(self.preview_tabs, 1)
+        cols.addWidget(right, 6)
+        root.addLayout(cols, 1)
+
+        # Action buttons
+        btn_row = QHBoxLayout()
+        self.btn_skip = QPushButton(tr("welcome_btn_skip"))
+        self.btn_skip.clicked.connect(self.reject)
+        self.btn_start = QPushButton(tr("welcome_btn_start"))
+        self.btn_start.setObjectName("goldBtn")
+        self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_start.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_skip)
+        btn_row.addStretch()
+        btn_row.addWidget(self.btn_start)
+        root.addLayout(btn_row)
+
+        self._refresh_preview()
+
+    def _on_preset_row_changed(self, row: int) -> None:
+        item = self.list_presets.item(row)
+        if item is not None:
+            self._selected_preset_id = str(item.data(Qt.ItemDataRole.UserRole) or "balanced")
+        self._refresh_preview()
+
+    def _refresh_preview(self) -> None:
+        preset = self.selected_preset()
+        self.lbl_preset_desc.setText(str(preset.get("description") or ""))
+        profiles = preset.get("day_profiles", {})
+        for dt in DAY_TYPES:
+            _render_preview_blocks(self._preview_lists[dt], self._prayers, profiles.get(dt, []), dt)
+
+    def selected_work_week_preset(self) -> str:
+        return self._selected_week_preset
+
+    def selected_work_days(self) -> list[int]:
+        return list(WORK_WEEK_PRESETS.get(self._selected_week_preset, WORK_WEEK_PRESETS["sun_thu"]))
+
+    def selected_preset(self) -> dict[str, Any]:
+        preset = get_starter_preset(self._selected_preset_id)
+        if preset is not None:
+            return preset
+        balanced = get_starter_preset("balanced")
+        assert balanced is not None
+        return balanced
+
+
+# ---------------------------------------------------------------------------
+# 9. PresetsManagerDialog (Starter + Custom Presets + Portable JSON)
+# ---------------------------------------------------------------------------
+
+class PresetsManagerDialog(QDialog):
+    """Manage 3-day starter presets, custom saved presets, export/import, and work week."""
+
+    schedule_changed = pyqtSignal()
+
+    def __init__(
+        self,
+        data: dict[str, Any],
+        prayers: dict[str, int],
+        on_save: Callable[[], None] | None = None,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._data = data
+        self._prayers = dict(prayers or {})
+        self._on_save = on_save
+        self._selected_preset: dict[str, Any] | None = None
+
+        self.setWindowTitle(tr("presets_title"))
+        self.setMinimumSize(860, 600)
+        self.setStyleSheet(
+            f"""
+            QDialog {{
+                background-color: {COL_WINDOW_BG};
+                color: {COL_TEXT};
+            }}
+            QFrame#presetCard {{
+                background-color: {COL_CARD_BG};
+                border: 1px solid {COL_CARD_BORDER};
+                border-radius: 14px;
+            }}
+            QListWidget {{
+                background-color: #131926;
+                border: 1px solid {COL_CARD_BORDER};
+                border-radius: 9px;
+                padding: 4px;
+                color: {COL_TEXT};
+            }}
+            QListWidget::item {{
+                padding: 7px 9px;
+                border-radius: 6px;
+                margin-bottom: 2px;
+            }}
+            QListWidget::item:selected {{
+                background-color: {COL_JADE};
+                border: 1px solid {COL_MINT};
+                color: {COL_TEXT};
+            }}
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        hdr = QLabel(tr("presets_title"))
+        hdr.setStyleSheet(f"color: {COL_GOLD}; font-size: 17px; font-weight: 800;")
+        root.addWidget(hdr)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(12)
+
+        # Left pane: built-in + custom preset lists + actions
+        left = QFrame()
+        left.setObjectName("presetCard")
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(14, 12, 14, 12)
+        ll.setSpacing(8)
+
+        lbl_bi = QLabel(tr("presets_builtin"))
+        lbl_bi.setStyleSheet(f"color: {COL_MINT}; font-weight: 700; font-size: 12px;")
+        ll.addWidget(lbl_bi)
+        self.list_builtin = QListWidget()
+        self.list_builtin.currentRowChanged.connect(self._on_builtin_selected)
+        ll.addWidget(self.list_builtin, 5)
+
+        lbl_cu = QLabel(tr("presets_custom"))
+        lbl_cu.setStyleSheet(f"color: {COL_GOLD}; font-weight: 700; font-size: 12px;")
+        ll.addWidget(lbl_cu)
+        self.list_custom = QListWidget()
+        self.list_custom.currentRowChanged.connect(self._on_custom_selected)
+        ll.addWidget(self.list_custom, 4)
+
+        self.lbl_custom_empty = QLabel(tr("presets_none_custom"))
+        self.lbl_custom_empty.setStyleSheet(f"color: {COL_TEXT_MUTED}; font-size: 11px;")
+        ll.addWidget(self.lbl_custom_empty)
+
+        btn_grid = QGridLayout()
+        btn_grid.setSpacing(6)
+        self.btn_apply = QPushButton(tr("presets_apply"))
+        self.btn_apply.setObjectName("primary")
+        self.btn_apply.clicked.connect(self._apply_selected)
+        self.btn_save_cur = QPushButton(tr("presets_save_current"))
+        self.btn_save_cur.setObjectName("accent")
+        self.btn_save_cur.clicked.connect(self._save_current)
+        self.btn_delete = QPushButton(tr("presets_delete"))
+        self.btn_delete.setObjectName("danger")
+        self.btn_delete.clicked.connect(self._delete_selected_custom)
+        self.btn_export = QPushButton(tr("presets_export"))
+        self.btn_export.clicked.connect(self._export_selected)
+        self.btn_import = QPushButton(tr("presets_import"))
+        self.btn_import.clicked.connect(self._import_preset)
+
+        btn_grid.addWidget(self.btn_apply, 0, 0, 1, 2)
+        btn_grid.addWidget(self.btn_save_cur, 1, 0, 1, 2)
+        btn_grid.addWidget(self.btn_export, 2, 0)
+        btn_grid.addWidget(self.btn_import, 2, 1)
+        btn_grid.addWidget(self.btn_delete, 3, 0, 1, 2)
+        ll.addLayout(btn_grid)
+        cols.addWidget(left, 4)
+
+        # Right pane: 3-day preview
+        right = QFrame()
+        right.setObjectName("presetCard")
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(14, 12, 14, 12)
+        rl.setSpacing(8)
+
+        self.lbl_preview_title = QLabel(tr("welcome_preview"))
+        self.lbl_preview_title.setStyleSheet(f"color: {COL_TEXT}; font-weight: 800; font-size: 13.5px;")
+        rl.addWidget(self.lbl_preview_title)
+        self.lbl_preview_desc = QLabel("")
+        self.lbl_preview_desc.setWordWrap(True)
+        self.lbl_preview_desc.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 11.5px;")
+        rl.addWidget(self.lbl_preview_desc)
+
+        self.preview_tabs = QTabWidget()
+        self._preview_lists: dict[str, QListWidget] = {}
+        for dt in DAY_TYPES:
+            lw = QListWidget()
+            lw.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+            self._preview_lists[dt] = lw
+            self.preview_tabs.addTab(lw, _day_type_tab_label(dt))
+        rl.addWidget(self.preview_tabs, 1)
+        cols.addWidget(right, 6)
+        root.addLayout(cols, 1)
+
+        # Bottom strip: Work-Week configuration
+        wk_card = QFrame()
+        wk_card.setObjectName("presetCard")
+        wl = QVBoxLayout(wk_card)
+        wl.setContentsMargins(14, 10, 14, 10)
+        wl.setSpacing(6)
+
+        wk_top = QHBoxLayout()
+        wk_lbl = QLabel(tr("work_week_card"))
+        wk_lbl.setStyleSheet(f"color: {COL_MINT}; font-weight: 700; font-size: 12.5px;")
+        wk_top.addWidget(wk_lbl)
+        wk_top.addStretch()
+        btn_sun_thu = QPushButton(tr("work_week_sun_thu"))
+        btn_sun_thu.clicked.connect(lambda: self._set_work_days(WORK_WEEK_PRESETS["sun_thu"]))
+        btn_mon_fri = QPushButton(tr("work_week_mon_fri"))
+        btn_mon_fri.clicked.connect(lambda: self._set_work_days(WORK_WEEK_PRESETS["mon_fri"]))
+        wk_top.addWidget(btn_sun_thu)
+        wk_top.addWidget(btn_mon_fri)
+        wl.addLayout(wk_top)
+
+        cb_row = QHBoxLayout()
+        cb_row.setSpacing(10)
+        self._wk_checks: dict[int, QCheckBox] = {}
+        for idx, dname in enumerate(DAY_NAMES):
+            label = f"{dname} (Jumu'ah)" if idx == 4 else dname
+            cb = QCheckBox(label)
+            if idx == 4:
+                cb.setEnabled(False)
+                cb.setToolTip(tr("work_week_friday_note"))
+            else:
+                cb.toggled.connect(self._on_work_day_toggled)
+            self._wk_checks[idx] = cb
+            cb_row.addWidget(cb)
+        cb_row.addStretch()
+        wl.addLayout(cb_row)
+
+        note = QLabel(tr("work_week_friday_note"))
+        note.setStyleSheet(f"color: {COL_TEXT_MUTED}; font-size: 11px;")
+        wl.addWidget(note)
+        root.addWidget(wk_card)
+
+        close_row = QHBoxLayout()
+        close_row.addStretch()
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.accept)
+        close_row.addWidget(btn_close)
+        root.addLayout(close_row)
+
+        self._populate_lists()
+        self._sync_work_week_checks()
+        if self.list_builtin.count() > 0:
+            self.list_builtin.setCurrentRow(0)
+
+    def _populate_lists(self) -> None:
+        self.list_builtin.blockSignals(True)
+        self.list_builtin.clear()
+        for preset in get_starter_presets():
+            item = QListWidgetItem(_preset_display_name(preset))
+            item.setData(Qt.ItemDataRole.UserRole, preset["id"])
+            self.list_builtin.addItem(item)
+        self.list_builtin.blockSignals(False)
+
+        self.list_custom.blockSignals(True)
+        self.list_custom.clear()
+        custom_map = self._data.get("custom_presets", {})
+        if isinstance(custom_map, dict):
+            for pid, preset in custom_map.items():
+                if not isinstance(preset, dict):
+                    continue
+                item = QListWidgetItem(str(preset.get("name") or pid))
+                item.setData(Qt.ItemDataRole.UserRole, pid)
+                self.list_custom.addItem(item)
+        self.list_custom.blockSignals(False)
+        self.lbl_custom_empty.setVisible(self.list_custom.count() == 0)
+
+    def _sync_work_week_checks(self) -> None:
+        sc = self._data.get("schedule_config", {})
+        wd_set = set(sc.get("work_days", WORK_WEEK_PRESETS["sun_thu"]))
+        for idx, cb in self._wk_checks.items():
+            cb.blockSignals(True)
+            cb.setChecked(idx in wd_set if idx != 4 else False)
+            cb.blockSignals(False)
+
+    def _set_work_days(self, days: list[int]) -> None:
+        sc = self._data.setdefault("schedule_config", {})
+        sc["work_days"] = list(days)
+        sc["work_week_preset"] = detect_work_week_preset(days)
+        self._sync_work_week_checks()
+        if self._on_save:
+            self._on_save()
+        self.schedule_changed.emit()
+
+    def _on_work_day_toggled(self) -> None:
+        days = [idx for idx, cb in self._wk_checks.items() if idx != 4 and cb.isChecked()]
+        sc = self._data.setdefault("schedule_config", {})
+        sc["work_days"] = days
+        sc["work_week_preset"] = detect_work_week_preset(days)
+        if self._on_save:
+            self._on_save()
+        self.schedule_changed.emit()
+
+    def _on_builtin_selected(self, row: int) -> None:
+        if row < 0:
+            return
+        self.list_custom.blockSignals(True)
+        self.list_custom.clearSelection()
+        self.list_custom.setCurrentRow(-1)
+        self.list_custom.blockSignals(False)
+        item = self.list_builtin.item(row)
+        pid = str(item.data(Qt.ItemDataRole.UserRole)) if item else "balanced"
+        preset = get_starter_preset(pid)
+        self._set_preview_preset(preset)
+        self.btn_delete.setEnabled(False)
+
+    def _on_custom_selected(self, row: int) -> None:
+        if row < 0:
+            return
+        self.list_builtin.blockSignals(True)
+        self.list_builtin.clearSelection()
+        self.list_builtin.setCurrentRow(-1)
+        self.list_builtin.blockSignals(False)
+        item = self.list_custom.item(row)
+        pid = str(item.data(Qt.ItemDataRole.UserRole)) if item else ""
+        preset = self._data.get("custom_presets", {}).get(pid)
+        self._set_preview_preset(copy.deepcopy(preset) if isinstance(preset, dict) else None)
+        self.btn_delete.setEnabled(isinstance(preset, dict))
+
+    def _set_preview_preset(self, preset: dict[str, Any] | None) -> None:
+        self._selected_preset = preset
+        if preset is None:
+            self.lbl_preview_title.setText(tr("welcome_preview"))
+            self.lbl_preview_desc.setText("")
+            for dt in DAY_TYPES:
+                self._preview_lists[dt].clear()
+            return
+        self.lbl_preview_title.setText(_preset_display_name(preset))
+        self.lbl_preview_desc.setText(str(preset.get("description") or ""))
+        profiles = preset.get("day_profiles", {})
+        for dt in DAY_TYPES:
+            _render_preview_blocks(self._preview_lists[dt], self._prayers, profiles.get(dt, []), dt)
+
+    def _apply_selected(self) -> None:
+        if self._selected_preset is None:
+            return
+        res = QMessageBox.question(
+            self,
+            tr("presets_apply"),
+            f"Replace your Work Days, Friday, and Days Off profiles with '{_preset_display_name(self._selected_preset)}'?\n\nYour history, notes, streaks, and guard settings are preserved.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if res != QMessageBox.StandardButton.Yes:
+            return
+        apply_preset(self._data, self._selected_preset)
+        self._sync_work_week_checks()
+        if self._on_save:
+            self._on_save()
+        self.schedule_changed.emit()
+
+    def _save_current(self) -> None:
+        name, ok = QInputDialog.getText(self, tr("presets_save_current"), "Preset name:")
+        if not ok or not name.strip():
+            return
+        preset = save_custom_preset(self._data, name.strip())
+        if self._on_save:
+            self._on_save()
+        self._populate_lists()
+        for i in range(self.list_custom.count()):
+            it = self.list_custom.item(i)
+            if it and it.data(Qt.ItemDataRole.UserRole) == preset["id"]:
+                self.list_custom.setCurrentRow(i)
+                break
+        self.schedule_changed.emit()
+
+    def _delete_selected_custom(self) -> None:
+        item = self.list_custom.currentItem()
+        if item is None:
+            return
+        pid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if delete_custom_preset(self._data, pid):
+            if self._on_save:
+                self._on_save()
+            self._populate_lists()
+            if self.list_builtin.count() > 0:
+                self.list_builtin.setCurrentRow(0)
+            self.schedule_changed.emit()
+
+    def _export_selected(self) -> None:
+        target = self._selected_preset or {
+            "id": str(self._data.get("schedule_config", {}).get("active_preset_id") or "custom"),
+            "name": "My Miqat Schedule",
+            "description": "Exported 3-day Miqat preset.",
+            "day_profiles": self._data.get("day_profiles", {}),
+        }
+        default_name = f"miqat-preset-{target.get('id', 'custom')}.json"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("presets_export"),
+            str(Path.home() / default_name),
+            "JSON (*.json)",
+        )
+        if not path:
+            return
+        raw = export_preset_json(target, work_days=self._data.get("schedule_config", {}).get("work_days"))
+        Path(path).write_text(raw, encoding="utf-8")
+        QMessageBox.information(self, "Exported", f"Preset saved to {path}")
+
+    def _import_preset(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, tr("presets_import"), str(Path.home()), "JSON (*.json)")
+        if not path:
+            return
+        try:
+            preset = import_preset_json(Path(path).read_text(encoding="utf-8"))
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Failed", str(exc))
+            return
+        self._data.setdefault("custom_presets", {})[preset["id"]] = preset
+        if self._on_save:
+            self._on_save()
+        self._populate_lists()
+        for i in range(self.list_custom.count()):
+            it = self.list_custom.item(i)
+            if it and it.data(Qt.ItemDataRole.UserRole) == preset["id"]:
+                self.list_custom.setCurrentRow(i)
+                break
+        QMessageBox.information(self, "Imported", f"Imported preset '{preset['name']}'.")
+
+
 __all__ = [
     "RecommendationBanner",
     "CollisionBanner",
-    "SeasonPreviewBar",
+    "DayTypeBar",
     "TaskEditorDialog",
+    "FirstRunWelcomeDialog",
+    "PresetsManagerDialog",
     "PrayerTimelineWidget",
     "CelestialPrayerArcWidget",
     "CalmGateBentoCard",

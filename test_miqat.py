@@ -41,39 +41,35 @@ MIQAT = _load_miqat_module()
 
 class TestSeasonalSolver(unittest.TestCase):
     def test_floating_tasks_shift_while_fixed_uni_stays_pinned(self):
-        tasks = se.default_tasks()
+        student = se.get_starter_preset("student")
+        assert student is not None
+        tasks = student["day_profiles"]["work_day"]
         winter_mon = date(2026, 12, 21)
         summer_mon = date(2026, 6, 22)
-        summer_sun = date(2026, 6, 21)
 
         p_winter = MIQAT.calc_amman_solar_fallback(winter_mon)
         p_summer_mon = MIQAT.calc_amman_solar_fallback(summer_mon)
-        p_summer_sun = MIQAT.calc_amman_solar_fallback(summer_sun)
 
-        s_winter = se.solve_day(winter_mon, p_winter, tasks)
-        s_summer_mon = se.solve_day(summer_mon, p_summer_mon, tasks)
-        s_summer_sun = se.solve_day(summer_sun, p_summer_sun, tasks)
+        s_winter = se.solve_day(winter_mon, p_winter, tasks, day_type="work_day")
+        s_summer_mon = se.solve_day(summer_mon, p_summer_mon, tasks, day_type="work_day")
 
         bw = {b["id"]: b for b in s_winter.blocks}
         bsm = {b["id"]: b for b in s_summer_mon.blocks}
-        bss = {b["id"]: b for b in s_summer_sun.blocks}
 
-        # Fixed University block stays locked at 06:30–13:00 (390..780)
-        self.assertEqual((bw["uni"]["start"], bw["uni"]["end"]), (390, 780))
-        self.assertEqual((bsm["uni"]["start"], bsm["uni"]["end"]), (390, 780))
-        self.assertNotIn("uni", bss)  # Sunday is not a Mon/Wed uni day
+        # Fixed Lectures block stays locked at 08:30–12:30 (510..750)
+        self.assertEqual((bw["lectures"]["start"], bw["lectures"]["end"]), (510, 750))
+        self.assertEqual((bsm["lectures"]["start"], bsm["lectures"]["end"]), (510, 750))
 
         # Floating prayer-relative & prayer-window tasks shift significantly
         self.assertGreater(bw["fajr"]["start"] - bsm["fajr"]["start"], 60)
-        self.assertGreater(bw["tahajjud"]["start"] - bsm["tahajjud"]["start"], 60)
-        self.assertGreater(bsm["afternoon"]["start"] - bw["afternoon"]["start"], 30)
+        self.assertGreater(bsm["study_pm"]["start"] - bw["study_pm"]["start"], 30)
         self.assertGreater(bsm["isha"]["start"] - bw["isha"]["start"], 90)
-        self.assertIn("sprech_pm", bw)
-        self.assertEqual(bw["sprech_pm"]["mode"], "prayer_window")
-        self.assertEqual(bw["uni"]["mode"], "fixed")
+        self.assertIn("assignments", bw)
+        self.assertEqual(bw["assignments"]["mode"], "prayer_window")
+        self.assertEqual(bw["lectures"]["mode"], "fixed")
 
     def test_winter_fajr_collision_flagged(self):
-        # Simulate late winter Fajr at 06:15 (375m) colliding with fixed 06:30 (390m) Uni block
+        # Simulate late winter Fajr at 06:15 (375m) colliding with a fixed 06:30 (390m) morning shift
         prayers = {
             "Fajr": 6 * 60 + 15,
             "Sunrise": 7 * 60 + 35,
@@ -82,11 +78,32 @@ class TestSeasonalSolver(unittest.TestCase):
             "Maghrib": 17 * 60 + 15,
             "Isha": 18 * 60 + 40,
         }
-        solved = se.solve_day(date(2026, 12, 21), prayers, se.default_tasks())
+        tasks = list(se.default_tasks()) + [
+            {
+                "id": "early_shift",
+                "title": "Early Shift",
+                "desc": "",
+                "category": "work",
+                "duration_min": 240,
+                "days_of_week": [0, 1, 2, 3, 4, 5, 6],
+                "focusable": False,
+                "habit_key": None,
+                "mode": "fixed",
+                "anchor_prayer": None,
+                "offset_min": 0,
+                "window": None,
+                "priority": 1,
+                "fixed_start": "06:30",
+                "fixed_end": "10:30",
+                "flexible": False,
+                "enabled": True,
+            }
+        ]
+        solved = se.solve_day(date(2026, 12, 21), prayers, tasks, day_type="work_day")
         self.assertTrue(len(solved.collisions) >= 1)
         bmap = {b["id"]: b for b in solved.blocks}
-        self.assertTrue(bmap["uni"]["collision"])
-        self.assertTrue(bmap["fajr"]["collision"] or bmap["shower"]["collision"])
+        self.assertTrue(bmap["early_shift"]["collision"])
+        self.assertTrue(bmap["fajr"]["collision"] or bmap["morning_prep"]["collision"])
         self.assertTrue(any("Collision" in badge for badge in solved.badges))
 
 
@@ -570,7 +587,7 @@ class TestUpdater(unittest.TestCase):
                 tf.addfile(info, io.BytesIO(raw))
 
     def test_miqat_updater_constants(self):
-        self.assertEqual(upd.APP_VERSION, "2.1.0")
+        self.assertEqual(upd.APP_VERSION, "2.2.0")
         self.assertEqual(upd.DEFAULT_GITHUB_REPO, "033A/miqat")
         self.assertEqual(len(upd.MANAGED_MODULES), 14)
         self.assertIn("miqat.py", upd.MANAGED_MODULES)
@@ -860,7 +877,7 @@ class TestXGuardExtension(unittest.TestCase):
             manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["manifest_version"], 3)
             self.assertEqual(manifest["name"], "Miqat Guard — X Sensitive Media Blocker & Calm Gate")
-            self.assertEqual(cb.X_GUARD_EXT_VERSION, "2.1.0")
+            self.assertEqual(cb.X_GUARD_EXT_VERSION, "2.2.0")
             self.assertEqual(manifest["version"], cb.X_GUARD_EXT_VERSION)
             self.assertNotIn("update_url", manifest)
             self.assertEqual(manifest["action"]["default_popup"], "popup.html")
@@ -1308,8 +1325,8 @@ class TestPackageExtension(unittest.TestCase):
             )
             cr_zip = Path(result["chromium"])
             ff_zip = Path(result["firefox"])
-            self.assertEqual(cr_zip.name, "miqat-guard-chromium-v2.1.0.zip")
-            self.assertEqual(ff_zip.name, "miqat-guard-firefox-v2.1.0.zip")
+            self.assertEqual(cr_zip.name, "miqat-guard-chromium-v2.2.0.zip")
+            self.assertEqual(ff_zip.name, "miqat-guard-firefox-v2.2.0.zip")
             self.assertTrue(cr_zip.is_file())
             self.assertTrue(ff_zip.is_file())
 
@@ -1366,30 +1383,32 @@ class TestOffscreenUISmoke(unittest.TestCase):
         from PyQt6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_season_slider_debounced_and_zero_rebuild_tick(self):
-        from PyQt6.QtCore import QEventLoop, QTimer
-
+    def test_day_type_bar_and_zero_rebuild_tick(self):
         bar = None
         tl = None
         try:
-            bar = tu.SeasonPreviewBar(date(2026, 3, 1))
-            emitted: list[date] = []
-            bar.date_selected.connect(lambda d: emitted.append(d))
+            bar = tu.DayTypeBar("work_day")
+            picked: list[str] = []
+            overrides: list[object] = []
+            bar.day_type_selected.connect(lambda dt: picked.append(dt))
+            bar.today_override_changed.connect(lambda ov: overrides.append(ov))
 
-            # Rapid slider scrubs should coalesce into a single emission after 120ms
-            for doy in (10, 50, 120, 172):
-                bar._slider.setValue(doy)
-            self.assertEqual(len(emitted), 0)
+            bar._buttons["friday"].click()
+            bar._buttons["day_off"].click()
+            self.assertEqual(picked, ["friday", "day_off"])
 
-            loop = QEventLoop()
-            QTimer.singleShot(220, loop.quit)
-            loop.exec()
-            self.assertEqual(len(emitted), 1)
-            self.assertEqual(emitted[0], date(2026, 6, 21))
+            ov_idx = bar.cmb_override.findData("day_off")
+            bar.cmb_override.setCurrentIndex(ov_idx)
+            self.assertEqual(overrides, ["day_off"])
+
+            # set_state must not emit signals
+            bar.set_state("work_day", "work_day", None, "work_day")
+            self.assertEqual(picked, ["friday", "day_off"])
+            self.assertEqual(overrides, ["day_off"])
 
             # Zero-rebuild update_now preserves card widget instances
             prayers = MIQAT.calc_amman_solar_fallback(date(2026, 12, 21))
-            solved = se.solve_day(date(2026, 12, 21), prayers, se.default_tasks())
+            solved = se.solve_day(date(2026, 12, 21), prayers, se.default_tasks(), day_type="work_day")
             tl = tu.PrayerTimelineWidget()
             tl.set_day(solved, {"done": {}, "notes": {}}, now_min=400)
             ids_before = [id(c) for c in tl._block_cards]
@@ -1475,7 +1494,7 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     status_snap = win._build_bridge_status()
                     self.assertIn("prayer_curfew_active", status_snap)
                     self.assertIn("shorts_policy", status_snap)
-                    self.assertEqual(status_snap["extension_version"], "2.1.0")
+                    self.assertEqual(status_snap["extension_version"], "2.2.0")
 
                     # Dynamic city title & RTL switching
                     win._apply_new_location({
@@ -1490,21 +1509,44 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     i18n.set_language("en")
                     i18n.apply_qt_layout_direction(win, "en")
 
-                    # Switch between Winter and Summer dates via SeasonPreviewBar
-                    win._load_date(date(2026, 12, 21))
-                    w_fajr = next(b["start"] for b in win.current_blocks if b["id"] == "fajr")
-                    w_uni = next(b for b in win.current_blocks if b["id"] == "uni")
+                    # Verify 3-day-type UI & removal of SeasonPreviewBar
+                    self.assertFalse(hasattr(win, "season_bar"))
+                    self.assertIsNotNone(win.day_type_bar)
+                    self.assertIsNotNone(win.btn_presets)
+                    self.assertEqual(len(win.work_day_checks), 7)
+                    self.assertFalse(win.should_show_first_run())
 
-                    win._load_date(date(2026, 6, 22))
-                    s_fajr = next(b["start"] for b in win.current_blocks if b["id"] == "fajr")
-                    s_uni = next(b for b in win.current_blocks if b["id"] == "uni")
+                    # Switch between Work Days, Friday, and Days Off profiles
+                    win._on_day_type_selected("friday")
+                    self.assertEqual(win.viewing_day_type, "friday")
+                    self.assertTrue(any(b["id"] == "jumuah" for b in win.current_blocks))
 
-                    self.assertGreater(w_fajr - s_fajr, 60)
-                    self.assertEqual((w_uni["start"], w_uni["end"]), (390, 780))
-                    self.assertEqual((s_uni["start"], s_uni["end"]), (390, 780))
+                    win._on_day_type_selected("day_off")
+                    self.assertEqual(win.viewing_day_type, "day_off")
+                    self.assertGreater(len(win.current_blocks), 0)
 
-                    # Construct TaskEditorDialog & RecommendationBanner cleanly
-                    dlg = tu.TaskEditorDialog(None, parent=win)
+                    # Today override flips active day type without touching weekly work_days
+                    orig_work_days = list(win.data["schedule_config"]["work_days"])
+                    win._on_today_override_changed("day_off")
+                    self.assertEqual(win.data["schedule_config"]["today_override"]["day_type"], "day_off")
+                    self.assertEqual(win.data["schedule_config"]["work_days"], orig_work_days)
+                    win._on_today_override_changed(None)
+                    self.assertIsNone(win.data["schedule_config"]["today_override"]["day_type"])
+
+                    # Construct FirstRunWelcomeDialog, PresetsManagerDialog & TaskEditorDialog cleanly
+                    w_dlg = tu.FirstRunWelcomeDialog(win.today_prayers, parent=win)
+                    self.assertEqual(w_dlg.list_presets.count(), 5)
+                    w_dlg._btn_mon_fri.click()
+                    self.assertEqual(w_dlg.selected_work_days(), se.WORK_WEEK_PRESETS["mon_fri"])
+                    w_dlg.close()
+                    w_dlg.deleteLater()
+
+                    p_dlg = tu.PresetsManagerDialog(win.data, win.today_prayers, parent=win)
+                    self.assertEqual(p_dlg.list_builtin.count(), 5)
+                    p_dlg.close()
+                    p_dlg.deleteLater()
+
+                    dlg = tu.TaskEditorDialog(None, parent=win, day_type="friday")
                     new_t = dlg.get_task_dict()
                     self.assertIn("id", new_t)
                     self.assertIn("mode", new_t)
@@ -1513,6 +1555,10 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     # Check migration persisted to temp data.json
                     saved = json.loads(MIQAT.DATA_FILE.read_text(encoding="utf-8"))
                     self.assertIn("tasks", saved)
+                    self.assertIn("day_profiles", saved)
+                    self.assertEqual(set(saved["day_profiles"].keys()), {"work_day", "friday", "day_off"})
+                    self.assertIn("schedule_config", saved)
+                    self.assertTrue(saved["first_run_complete"])
                     self.assertIn("content_guard", saved)
                     self.assertIn("2026-12-20", saved["days"])
                     self.assertEqual(saved["settings"]["update_repo"], "033A/miqat")
@@ -1948,7 +1994,7 @@ class TestBridgeShortsUsage(unittest.TestCase):
                 status["shorts_policy"],
                 {"block_during_focus": True, "block_before_prayer": True},
             )
-            self.assertEqual(status["extension_version"], "2.1.0")
+            self.assertEqual(status["extension_version"], "2.2.0")
         finally:
             srv.stop()
 
@@ -2051,6 +2097,134 @@ class TestMiqatDesignSystem(unittest.TestCase):
         for w in (arc, calm, gg_card, shorts_card):
             w.deleteLater()
         self.app.processEvents()
+
+
+class TestThreeDayTypesAndPresets(unittest.TestCase):
+    def test_day_type_resolution_and_today_override_rollover(self):
+        # Known dates in Dec 2026: Mon=21, Tue=22, Wed=23, Thu=24, Fri=25, Sat=26, Sun=27
+        mon, fri, sat, sun = date(2026, 12, 21), date(2026, 12, 25), date(2026, 12, 26), date(2026, 12, 27)
+
+        sc_st = {"work_days": se.WORK_WEEK_PRESETS["sun_thu"], "today_override": {"date": None, "day_type": None}}
+        self.assertEqual(se.resolve_day_type(sun, sc_st), ("work_day", False))
+        self.assertEqual(se.resolve_day_type(mon, sc_st), ("work_day", False))
+        self.assertEqual(se.resolve_day_type(fri, sc_st), ("friday", False))
+        self.assertEqual(se.resolve_day_type(sat, sc_st), ("day_off", False))
+
+        sc_mf = {"work_days": se.WORK_WEEK_PRESETS["mon_fri"], "today_override": {"date": None, "day_type": None}}
+        self.assertEqual(se.resolve_day_type(mon, sc_mf), ("work_day", False))
+        # Friday always maps to "friday" unless explicitly overridden
+        self.assertEqual(se.resolve_day_type(fri, sc_mf), ("friday", False))
+        self.assertEqual(se.resolve_day_type(sat, sc_mf), ("day_off", False))
+        self.assertEqual(se.resolve_day_type(sun, sc_mf), ("day_off", False))
+
+        # Today override applies only on matching date and clears on rollover
+        data: dict = {"schedule_config": sc_st}
+        se.ensure_tasks_config(data)
+        se.set_today_override(data, "day_off", target_date=mon)
+        self.assertEqual(se.resolve_day_type(mon, data["schedule_config"]), ("day_off", True))
+        self.assertEqual(se.resolve_day_type(date(2026, 12, 22), data["schedule_config"]), ("work_day", False))
+        self.assertTrue(se.clear_stale_today_override(data, today=date(2026, 12, 22)))
+        self.assertIsNone(data["schedule_config"]["today_override"]["day_type"])
+
+    def test_starter_presets_global_custom_crud_and_json_roundtrip(self):
+        presets = se.get_starter_presets()
+        self.assertEqual([p["id"] for p in presets], ["balanced", "student", "developer", "nine_to_five", "blank"])
+        forbidden = ("sprechcard", "amman", "rocket league")
+        for p in presets:
+            for dt in se.DAY_TYPES:
+                self.assertIn(dt, p["day_profiles"])
+                self.assertGreater(len(p["day_profiles"][dt]), 0)
+            blob = json.dumps(p).lower()
+            for term in forbidden:
+                self.assertNotIn(term, blob, f"Preset {p['id']} leaked personal term '{term}'")
+
+        data: dict = {"days": {"2026-12-20": {"done": {"fajr": True}, "notes": {}, "reflection": "", "focus_min": 10}}}
+        se.ensure_tasks_config(data)
+        self.assertFalse(data["first_run_complete"] is False)  # existing history -> skip onboarding
+
+        dev = se.get_starter_preset("developer")
+        assert dev is not None
+        se.apply_preset(data, dev)
+        self.assertEqual(data["schedule_config"]["active_preset_id"], "developer")
+        self.assertTrue(any(t["id"] == "code_am" for t in data["day_profiles"]["work_day"]))
+        self.assertIn("2026-12-20", data["days"])
+
+        saved = se.save_custom_preset(data, "My Deep Week", "Custom test preset")
+        self.assertIn(saved["id"], data["custom_presets"])
+        exported = se.export_preset_json(saved, work_days=[6, 0, 1, 2, 3])
+        imported = se.import_preset_json(exported)
+        self.assertEqual(imported["name"], "My Deep Week")
+        self.assertEqual(imported["work_days"], [6, 0, 1, 2, 3])
+        self.assertEqual(
+            [t["id"] for t in imported["day_profiles"]["work_day"]],
+            [t["id"] for t in saved["day_profiles"]["work_day"]],
+        )
+
+        with self.assertRaises(ValueError):
+            se.import_preset_json("not valid json")
+        with self.assertRaises(ValueError):
+            se.import_preset_json(json.dumps({"name": "Bad"}))
+
+        self.assertTrue(se.delete_custom_preset(data, saved["id"]))
+        self.assertNotIn(saved["id"], data["custom_presets"])
+        self.assertFalse(se.delete_custom_preset(data, "nonexistent"))
+
+    def test_zero_data_loss_migration_vs_brand_new_install(self):
+        # Brand-new empty install -> first_run_complete is False
+        fresh: dict = {"days": {}, "settings": {}}
+        self.assertTrue(se.ensure_tasks_config(fresh))
+        self.assertFalse(fresh["first_run_complete"])
+        self.assertEqual(set(fresh["day_profiles"].keys()), {"work_day", "friday", "day_off"})
+        self.assertFalse(se.ensure_tasks_config(fresh))
+
+        # Legacy install with custom tasks, history, tokens, guard settings
+        legacy = {
+            "days": {"2026-12-19": {"done": {"custom_1": True}, "notes": {"custom_1": "kept"}, "reflection": "ok", "focus_min": 30}},
+            "tasks": [{"id": "custom_1", "title": "My Custom Task", "mode": "fixed", "fixed_start": "10:00", "fixed_end": "11:00"}],
+            "settings": {"bridge_token": "tok123"},
+            "content_guard": {"urges_defeated": 7},
+            "game_guard": {"mode": "hard_block"},
+            "workplaces": [{"id": "wp1", "name": "Code", "apps": ["code"]}],
+        }
+        self.assertTrue(se.ensure_tasks_config(legacy))
+        self.assertTrue(legacy["first_run_complete"])
+        self.assertEqual(legacy["day_profiles"]["work_day"][0]["id"], "custom_1")
+        self.assertGreater(len(legacy["day_profiles"]["friday"]), 0)
+        self.assertGreater(len(legacy["day_profiles"]["day_off"]), 0)
+        self.assertEqual(legacy["settings"]["bridge_token"], "tok123")
+        self.assertEqual(legacy["content_guard"]["urges_defeated"], 7)
+        self.assertEqual(legacy["game_guard"]["mode"], "hard_block")
+        self.assertEqual(legacy["workplaces"][0]["id"], "wp1")
+        self.assertIn("2026-12-19", legacy["days"])
+        # Idempotent second call
+        self.assertFalse(se.ensure_tasks_config(legacy))
+
+
+class TestRepoLegalDocs(unittest.TestCase):
+    def test_license_contributing_and_readme_present(self):
+        repo_dir = Path.home() / "projects" / "miqat"
+        if not repo_dir.is_dir():
+            repo_dir = BIN_DIR
+        lic_path = repo_dir / "LICENSE"
+        contrib_path = repo_dir / "CONTRIBUTING.md"
+        readme_path = repo_dir / "README.md"
+        if not lic_path.is_file():
+            self.skipTest("Repo legal files not alongside standalone live test copy")
+
+        lic = lic_path.read_text(encoding="utf-8")
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", lic)
+        self.assertIn("Version 3, 29 June 2007", lic)
+        self.assertIn("Copyright (C) 2026 Ahmed Al-Khatib (033A)", lic)
+
+        contrib = contrib_path.read_text(encoding="utf-8")
+        self.assertIn("033A", contrib)
+        self.assertIn("relicense", contrib.lower())
+        self.assertIn("Android", contrib)
+        self.assertIn("Miqat", contrib)
+
+        readme = readme_path.read_text(encoding="utf-8")
+        self.assertIn("GPL", readme)
+        self.assertIn("CONTRIBUTING.md", readme)
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 DEFAULT_GITHUB_REPO = "033A/miqat"
 
 APP_DIR = Path.home() / ".local" / "share" / "miqat"
