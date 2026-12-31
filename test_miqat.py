@@ -874,16 +874,18 @@ class TestXGuardExtension(unittest.TestCase):
             self.assertIn("https://twitter.com/*", matches)
             shorts_matches = manifest["content_scripts"][1]["matches"]
             for pat in (
-                "https://www.youtube.com/*",
-                "https://m.youtube.com/*",
-                "https://www.instagram.com/*",
-                "https://www.tiktok.com/*",
-                "https://m.tiktok.com/*",
-                "https://www.facebook.com/*",
-                "https://m.facebook.com/*",
+                "https://*.youtube.com/*",
+                "https://*.instagram.com/*",
+                "https://*.tiktok.com/*",
+                "https://*.facebook.com/*",
             ):
                 self.assertIn(pat, shorts_matches)
             self.assertEqual(manifest["content_scripts"][1]["js"], ["shorts_regulator.js"])
+            shorts_js = (ext_dir / "shorts_regulator.js").read_text(encoding="utf-8")
+            for dom in ("youtube.com", "instagram.com", "tiktok.com", "facebook.com"):
+                self.assertIn(f'HOST.endsWith(".{dom}")', shorts_js)
+                self.assertNotIn(f'HOST === "www.{dom}"', shorts_js)
+                self.assertNotIn(f'HOST === "m.{dom}"', shorts_js)
             self.assertEqual(manifest["browser_specific_settings"]["gecko"]["id"], "miqat-guard@033a.github.io")
 
             # Strict MV3 CSP checks: zero inline <script> body & zero inline on*= handlers

@@ -1080,13 +1080,10 @@ def build_x_guard_manifest() -> dict:
             },
             {
                 "matches": [
-                    "https://www.youtube.com/*",
-                    "https://m.youtube.com/*",
-                    "https://www.instagram.com/*",
-                    "https://www.tiktok.com/*",
-                    "https://m.tiktok.com/*",
-                    "https://www.facebook.com/*",
-                    "https://m.facebook.com/*",
+                    "https://*.youtube.com/*",
+                    "https://*.instagram.com/*",
+                    "https://*.tiktok.com/*",
+                    "https://*.facebook.com/*",
                 ],
                 "js": ["shorts_regulator.js"],
                 "run_at": "document_start",
@@ -4662,13 +4659,13 @@ def build_x_guard_shorts_regulator_js() -> str:
 
   const HOST = String(window.location.hostname || "").toLowerCase();
   let PLATFORM = "";
-  if (HOST === "www.youtube.com" || HOST === "m.youtube.com" || HOST.endsWith(".youtube.com")) {
+  if (HOST === "youtube.com" || HOST.endsWith(".youtube.com")) {
     PLATFORM = "youtube_shorts";
-  } else if (HOST === "www.instagram.com" || HOST.endsWith(".instagram.com")) {
+  } else if (HOST === "instagram.com" || HOST.endsWith(".instagram.com")) {
     PLATFORM = "instagram_reels";
-  } else if (HOST === "www.tiktok.com" || HOST === "m.tiktok.com" || HOST.endsWith(".tiktok.com")) {
+  } else if (HOST === "tiktok.com" || HOST.endsWith(".tiktok.com")) {
     PLATFORM = "tiktok";
-  } else if (HOST === "www.facebook.com" || HOST === "m.facebook.com" || HOST.endsWith(".facebook.com")) {
+  } else if (HOST === "facebook.com" || HOST.endsWith(".facebook.com")) {
     PLATFORM = "facebook_reels";
   }
   if (!PLATFORM) return;
