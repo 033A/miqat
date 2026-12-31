@@ -4697,6 +4697,8 @@ def build_x_guard_shorts_regulator_js() -> str:
   let redirecting = false;
   let lastUrl = window.location.href;
   let lastSyncSentTs = 0;
+  let lastFlushTs = 0;
+  let unsavedTicks = 0;
   let tickTimer = null;
   let scanScheduled = false;
 
@@ -4739,12 +4741,73 @@ def build_x_guard_shorts_regulator_js() -> str:
     return String(window.location.href || "").indexOf("shorts_blocked.html") !== -1;
   }
 
+  function isFacebookReelViewerActive() {
+    const search = String(window.location.search || "").toLowerCase();
+    if (search.indexOf("reels") !== -1) {
+      return true;
+    }
+
+    const dialogs = safeQueryAll("[role='dialog'], [aria-modal='true']");
+    for (let i = 0; i < dialogs.length; i += 1) {
+      const dlg = dialogs[i];
+      if (!dlg || dlg.nodeType !== 1) continue;
+      if (
+        dlg.querySelector("[aria-label*='Reel' i]") ||
+        dlg.querySelector("a[href*='/reel/']") ||
+        dlg.querySelector("a[href*='/reels/']")
+      ) {
+        return true;
+      }
+      const dlgVideos = dlg.querySelectorAll("video");
+      for (let j = 0; j < dlgVideos.length; j += 1) {
+        const v = dlgVideos[j];
+        const rect = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
+        if (!rect || rect.width <= 0 || rect.height < 240) continue;
+        if (v.videoHeight > 0 && v.videoWidth > 0 && v.videoHeight > v.videoWidth) {
+          return true;
+        }
+        if (rect.height > rect.width * 1.15) {
+          return true;
+        }
+      }
+    }
+
+    const reelContainers = safeQueryAll("[aria-label*='Reel' i]");
+    for (let i = 0; i < reelContainers.length; i += 1) {
+      const c = reelContainers[i];
+      if (c && c.querySelector && c.querySelector("video")) {
+        return true;
+      }
+    }
+
+    const videos = safeQueryAll("video");
+    for (let i = 0; i < videos.length; i += 1) {
+      const v = videos[i];
+      if (!v || !v.videoHeight || !v.videoWidth) continue;
+      if (v.videoHeight <= v.videoWidth) continue;
+      const rect = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
+      if (rect && rect.width > 0 && rect.height >= 240) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   function isShortFormRoute() {
     const path = String(window.location.pathname || "").toLowerCase();
     if (PLATFORM === "tiktok") return true;
     if (PLATFORM === "youtube_shorts") return /^\/shorts(\/|$)/.test(path);
     if (PLATFORM === "instagram_reels") return /^\/reels?(\/|$)/.test(path);
-    if (PLATFORM === "facebook_reels") return /^\/reels?(\/|$)/.test(path);
+    if (PLATFORM === "facebook_reels") {
+      if (/^\/reels?(\/|$)/.test(path) || /^\/share\/r(\/|$)/.test(path)) {
+        return true;
+      }
+      if (/^\/(watch|videos)(\/|$)/.test(path)) {
+        return isFacebookReelViewerActive();
+      }
+      return false;
+    }
     return false;
   }
 
@@ -4930,15 +4993,21 @@ def build_x_guard_shorts_regulator_js() -> str:
           hideElement(el);
         }
       });
-      safeQueryAll("[role='navigation'] a[href^='/reel'], [role='banner'] a[href^='/reel'], header a[href^='/reel']").forEach((a) => {
+      safeQueryAll(
+        "[role='navigation'] a[href^='/reel'], [role='banner'] a[href^='/reel'], header a[href^='/reel'], " +
+        "[role='navigation'] a[href^='/share/r/'], [role='banner'] a[href^='/share/r/'], header a[href^='/share/r/']"
+      ).forEach((a) => {
         hideElement(a);
       });
     }
   }
 
-  function saveUsageAndMaybeSync(forceSync) {
+  function flushUsageToStorage(forceSync) {
+    const snapshot = Object.assign({}, shortsUsage);
     try {
-      chrome.storage.local.set({ shortsUsage });
+      chrome.storage.local.set({ shortsUsage: snapshot });
+      unsavedTicks = 0;
+      lastFlushTs = Date.now();
     } catch (_err) {
       return;
     }
@@ -4948,12 +5017,16 @@ def build_x_guard_shorts_regulator_js() -> str:
       try {
         chrome.runtime.sendMessage({
           type: "miqat_shorts_usage_sync",
-          usage: Object.assign({}, shortsUsage),
+          usage: snapshot,
         });
       } catch (_err) {
         // Ignore if background service worker is asleep
       }
     }
+  }
+
+  function saveUsageAndMaybeSync(forceSync) {
+    flushUsageToStorage(forceSync);
   }
 
   function enforceState() {
@@ -5023,6 +5096,7 @@ def build_x_guard_shorts_regulator_js() -> str:
 
   function tickBudget() {
     if (!storageReady || isBlockedPage()) return;
+    handleUrlChange();
     if (document.visibilityState !== "visible") return;
     const curfewReason = getActiveCurfewReason();
     if (curfewReason) {
@@ -5031,14 +5105,20 @@ def build_x_guard_shorts_regulator_js() -> str:
     }
     const mode = shortsConfig[PLATFORM] || "hide";
     if (mode !== "budget") return;
-    if (!isShortFormRoute()) return;
+    if (!isShortFormRoute()) {
+      removePill();
+      setGrayscale(false);
+      return;
+    }
 
     const today = todayKey();
     if (shortsUsage.date !== today) {
       shortsUsage = normalizeUsage({ date: today });
+      unsavedTicks = 0;
     }
 
     shortsUsage[PLATFORM] = Math.max(0, Number(shortsUsage[PLATFORM] || 0)) + 1;
+    unsavedTicks += 1;
 
     const budgetSec = totalBudgetSec();
     const usedSec = totalUsedSec();
@@ -5046,7 +5126,7 @@ def build_x_guard_shorts_regulator_js() -> str:
     const usedRatio = budgetSec > 0 ? usedSec / budgetSec : 1;
 
     if (leftSec <= 0) {
-      saveUsageAndMaybeSync(true);
+      flushUsageToStorage(true);
       removePill();
       setGrayscale(true);
       redirectToBlocked("budget");
@@ -5055,7 +5135,9 @@ def build_x_guard_shorts_regulator_js() -> str:
 
     updatePill(leftSec, usedRatio);
     setGrayscale(usedRatio >= 0.8);
-    saveUsageAndMaybeSync(false);
+    if (lastFlushTs === 0 || unsavedTicks >= 5 || Date.now() - lastFlushTs >= 5000) {
+      flushUsageToStorage(false);
+    }
   }
 
   function scheduleScan() {
@@ -5094,7 +5176,20 @@ def build_x_guard_shorts_regulator_js() -> str:
           shortsConfig = normalizeConfig(changes.shortsConfig.newValue);
         }
         if (changes.shortsUsage) {
-          shortsUsage = normalizeUsage(changes.shortsUsage.newValue);
+          const incoming = normalizeUsage(changes.shortsUsage.newValue);
+          if (incoming.date === shortsUsage.date) {
+            shortsUsage = {
+              date: incoming.date,
+              youtube_shorts: Math.max(shortsUsage.youtube_shorts, incoming.youtube_shorts),
+              instagram_reels: Math.max(shortsUsage.instagram_reels, incoming.instagram_reels),
+              tiktok: Math.max(shortsUsage.tiktok, incoming.tiktok),
+              facebook_reels: Math.max(shortsUsage.facebook_reels, incoming.facebook_reels),
+              bonusMin: incoming.bonusMin,
+            };
+          } else {
+            shortsUsage = incoming;
+            unsavedTicks = 0;
+          }
         }
         if (changes.desktopStatus) {
           desktopStatus = changes.desktopStatus.newValue || null;
@@ -5109,8 +5204,11 @@ def build_x_guard_shorts_regulator_js() -> str:
 
   const observer = new MutationObserver(() => {
     if (!storageReady) return;
+    handleUrlChange();
     const mode = shortsConfig[PLATFORM] || "hide";
-    if (mode === "hide" || getActiveCurfewReason()) {
+    const path = String(window.location.pathname || "").toLowerCase();
+    const maybeWatchOverlay = PLATFORM === "facebook_reels" && /^\/(watch|videos)(\/|$)/.test(path);
+    if (mode === "hide" || getActiveCurfewReason() || (mode === "budget" && maybeWatchOverlay)) {
       scheduleScan();
     }
   });
@@ -5136,10 +5234,19 @@ def build_x_guard_shorts_regulator_js() -> str:
     enforceState();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") enforceState();
+    if (document.visibilityState === "visible") {
+      enforceState();
+    } else if (unsavedTicks > 0) {
+      flushUsageToStorage(true);
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    if (unsavedTicks > 0) {
+      flushUsageToStorage(true);
+    }
   });
 
-  setInterval(handleUrlChange, 500);
+  setInterval(handleUrlChange, 1000);
   if (!tickTimer) {
     tickTimer = setInterval(tickBudget, 1000);
   }

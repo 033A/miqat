@@ -984,6 +984,68 @@ class TestXGuardExtension(unittest.TestCase):
             self.assertTrue(cb.ensure_guard_config(cfg_data))
             self.assertEqual(cfg_data["content_guard"]["x_guard_mode"], "hide_post")
 
+    def test_shorts_regulator_fb_routes_and_storage_key_parity(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = Path(tmp) / "miqat-guard-extension"
+            cb.install_x_guard_extension(mode="hide_post", target_dir=ext_dir)
+            shorts_js = (ext_dir / "shorts_regulator.js").read_text(encoding="utf-8")
+            popup_js = (ext_dir / "popup.js").read_text(encoding="utf-8")
+            bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
+
+            # Exact storage key parity across shorts_regulator.js, popup.js, background.js
+            shared_keys = (
+                "shortsConfig",
+                "shortsUsage",
+                "date",
+                "youtube_shorts",
+                "instagram_reels",
+                "tiktok",
+                "facebook_reels",
+                "bonusMin",
+                "dailyBudgetMin",
+            )
+            for key in shared_keys:
+                self.assertIn(key, shorts_js, f"Missing key {key} in shorts_regulator.js")
+                self.assertIn(key, popup_js, f"Missing key {key} in popup.js")
+                self.assertIn(key, bg_js, f"Missing key {key} in background.js")
+
+            # Facebook Reels broadened detection + 5s / pagehide / visibilitychange flush
+            for token in (
+                "isFacebookReelViewerActive",
+                "/share/r",
+                "videoHeight > v.videoWidth",
+                "[aria-label*='Reel' i]",
+                "[role='dialog']",
+                "flushUsageToStorage",
+                "unsavedTicks >= 5",
+                "pagehide",
+                "visibilitychange",
+                "setInterval(handleUrlChange, 1000)",
+                "miqat_shorts_usage_sync",
+            ):
+                self.assertIn(token, shorts_js, f"Missing {token!r} in shorts_regulator.js")
+
+            node_bin = shutil.which("node")
+            if node_bin:
+                # Directly evaluate Facebook route regexes in Node
+                probe = r"""
+const directRe = /^\/reels?(\/|$)/;
+const shareRe = /^\/share\/r(\/|$)/;
+const isFbDirect = (p) => directRe.test(p) || shareRe.test(p);
+const mustMatch = ["/reel", "/reel/", "/reel/12345", "/reels", "/reels/", "/reels/abc", "/share/r/xyz123"];
+const mustNotMatch = ["/", "/messages/t/123", "/marketplace", "/groups/12345", "/watch", "/videos/999"];
+for (const p of mustMatch) {
+  if (!isFbDirect(p)) throw new Error("Expected match: " + p);
+}
+for (const p of mustNotMatch) {
+  if (isFbDirect(p)) throw new Error("Unexpected match: " + p);
+}
+"""
+                subprocess.run([node_bin, "-e", probe], check=True)
+
 
 class TestCalmGate(unittest.TestCase):
     @classmethod
