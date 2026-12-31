@@ -865,7 +865,8 @@ class TestXGuardExtension(unittest.TestCase):
             self.assertIn("storage", manifest["permissions"])
             self.assertIn("alarms", manifest["permissions"])
             self.assertIn("tabs", manifest["optional_permissions"])
-            self.assertIn("http://127.0.0.1:48731/*", manifest["optional_host_permissions"])
+            self.assertIn("http://127.0.0.1/*", manifest["optional_host_permissions"])
+            self.assertNotIn("http://127.0.0.1:48731/*", manifest["optional_host_permissions"])
             self.assertEqual(manifest["background"]["service_worker"], "background.js")
             self.assertEqual(manifest["background"]["scripts"], ["background.js"])
             matches = manifest["content_scripts"][0]["matches"]
@@ -914,6 +915,9 @@ class TestXGuardExtension(unittest.TestCase):
             self.assertIn("chrome.runtime.reload", bg_js)
             self.assertIn("isCalmGateOpen", bg_js)
             self.assertIn("miqat_calm_gate_closed", bg_js)
+            self.assertIn("BRIDGE_POLL_NOW", bg_js)
+            self.assertIn("http://127.0.0.1/*", bg_js)
+            self.assertIn("storedTok !== localTok", bg_js)
 
             popup_html = (ext_dir / "popup.html").read_text(encoding="utf-8")
             self.assertIn('id="updatePill"', popup_html)
@@ -924,6 +928,13 @@ class TestXGuardExtension(unittest.TestCase):
             self.assertIn("desktopStatus.extension_version", popup_js)
             self.assertIn("Reload Extension for v", popup_js)
             self.assertIn("chrome.runtime.reload", popup_js)
+            self.assertIn("http://127.0.0.1/*", popup_js)
+            self.assertIn("BRIDGE_POLL_NOW", popup_js)
+            self.assertIn("local_config.json", popup_js)
+            self.assertIn("Browser permission denied", popup_js)
+            self.assertIn("Invalid token (401)", popup_js)
+            self.assertIn("Blocked by CORS/Host (403)", popup_js)
+            self.assertIn("Cannot reach 127.0.0.1:", popup_js)
 
             import shutil
             import subprocess
@@ -1115,10 +1126,12 @@ class TestBridgeServer(unittest.TestCase):
             st, _, _ = req("GET", "/api/v1/status", {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.com", "X-Bridge-Token": token})
             self.assertEqual(st, 403)
 
-            # Extension Origin CORS preflight -> 204
+            # Extension Origin CORS preflight -> 204 (unauthenticated, PNA enabled)
             st, hdrs, _ = req("OPTIONS", "/api/v1/status", {"Host": f"127.0.0.1:{port}", "Origin": "chrome-extension://abcdef"})
             self.assertEqual(st, 204)
             self.assertEqual(hdrs.get("access-control-allow-origin"), "chrome-extension://abcdef")
+            self.assertEqual(hdrs.get("access-control-allow-headers"), "X-Bridge-Token, Content-Type")
+            self.assertEqual(hdrs.get("access-control-allow-private-network"), "true")
 
             # Valid GET /api/v1/status -> 200
             st, hdrs, raw = req("GET", "/api/v1/status", {"Host": f"127.0.0.1:{port}", "Origin": "moz-extension://xyz", "X-Bridge-Token": token})

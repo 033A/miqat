@@ -1061,7 +1061,7 @@ def build_x_guard_manifest() -> dict:
         "icons": dict(icons),
         "permissions": ["storage", "alarms"],
         "optional_permissions": ["tabs"],
-        "optional_host_permissions": ["http://127.0.0.1:48731/*"],
+        "optional_host_permissions": ["http://127.0.0.1/*"],
         "action": {
             "default_popup": "popup.html",
             "default_title": "Miqat Guard",
@@ -1179,29 +1179,31 @@ function ensureDefaultsAndResume() {{
       }}
     }};
 
-    if (!mergedToken) {{
-      loadLocalConfigIfPresent(updates, mergedPort, finalize);
-    }} else {{
-      finalize();
-    }}
+    loadLocalConfigIfPresent(updates, items, mergedPort, finalize);
   }});
 }}
 
-function loadLocalConfigIfPresent(updates, fallbackPort, done) {{
+function loadLocalConfigIfPresent(updates, items, fallbackPort, done) {{
   try {{
     const cfgUrl = chrome.runtime.getURL("local_config.json");
     fetch(cfgUrl)
       .then((res) => (res && res.ok ? res.json() : null))
       .then((cfg) => {{
         if (cfg && typeof cfg.bridge_token === "string" && cfg.bridge_token.trim()) {{
-          updates.bridgeToken = cfg.bridge_token.trim();
+          const localTok = cfg.bridge_token.trim();
           const p = Number(cfg.bridge_port || fallbackPort || 48731);
-          updates.bridgePort = p >= 1024 && p <= 65535 ? p : 48731;
-          updates.bridgeConnected = true;
+          const localPort = p >= 1024 && p <= 65535 ? p : 48731;
+          const storedTok = String((items && items.bridgeToken) || "").trim();
+          const storedPort = Number((items && items.bridgePort) || 0);
+          if (!storedTok || storedTok !== localTok || storedPort !== localPort) {{
+            updates.bridgeToken = localTok;
+            updates.bridgePort = localPort;
+            updates.bridgeConnected = true;
+          }}
         }}
       }})
       .catch(() => {{
-        // Absent in store builds — stay standalone silently
+        // Absent in store builds — preserve manual user token silently
       }})
       .finally(done);
   }} catch (_err) {{
@@ -1234,30 +1236,31 @@ function pollDesktopBridge() {{
   chrome.storage.local.get(
     ["bridgeConnected", "bridgeToken", "bridgePort", "desktopStatus"],
     (items) => {{
-      const connected = Boolean(items.bridgeConnected);
-      const token = String(items.bridgeToken || "").trim();
-      const port = Number(items.bridgePort || 48731) || 48731;
-      currentDesktopStatus = items.desktopStatus || null;
+      const connected = Boolean(items && items.bridgeConnected);
+      const token = String((items && items.bridgeToken) || "").trim();
+      const port = Number((items && items.bridgePort) || 48731) || 48731;
+      currentDesktopStatus = (items && items.desktopStatus) || null;
 
       if (!connected || !token) {{
-        if (items.desktopStatus !== null) {{
+        if (items && items.desktopStatus !== null) {{
           chrome.storage.local.set({{ desktopConnected: false }});
         }}
         return;
       }}
 
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
-      fetch("http://127.0.0.1:" + port + "/api/v1/status", {{
-        method: "GET",
-        headers: {{ "X-Bridge-Token": token }},
-        signal: controller.signal,
-      }})
-        .then((res) => {{
-          if (!res.ok) throw new Error("http_" + res.status);
-          return res.json();
+      const doFetch = () => {{
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 3500);
+        fetch("http://127.0.0.1:" + port + "/api/v1/status", {{
+          method: "GET",
+          headers: {{ "X-Bridge-Token": token }},
+          signal: controller.signal,
         }})
-        .then((data) => {{
+          .then((res) => {{
+            if (!res.ok) throw new Error("http_" + res.status);
+            return res.json();
+          }})
+          .then((data) => {{
           currentDesktopStatus = data;
           chrome.storage.local.set({{
             desktopStatus: data,
@@ -1276,6 +1279,27 @@ function pollDesktopBridge() {{
         .finally(() => {{
           clearTimeout(timeoutId);
         }});
+      }};
+
+      if (chrome.permissions && typeof chrome.permissions.contains === "function") {{
+        try {{
+          chrome.permissions.contains({{ origins: ["http://127.0.0.1/*"] }}, (granted) => {{
+            if (chrome.runtime && chrome.runtime.lastError) {{
+              chrome.storage.local.set({{ desktopConnected: false }});
+              return;
+            }}
+            if (!granted) {{
+              chrome.storage.local.set({{ desktopConnected: false }});
+              return;
+            }}
+            doFetch();
+          }});
+        }} catch (_err) {{
+          chrome.storage.local.set({{ desktopConnected: false }});
+        }}
+      }} else {{
+        doFetch();
+      }}
     }}
   );
 }}
@@ -1499,6 +1523,10 @@ if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {{
       setTimeout(() => maybeApplyPendingUpdate(true), 150);
     }} else if (msg.type === "miqat_shorts_usage_sync" && msg.usage) {{
       syncShortsUsageToDesktopBridge(msg.usage);
+    }} else if (msg.type === "BRIDGE_POLL_NOW") {{
+      ensureBridgeAlarm();
+      ensureTabListeners();
+      pollDesktopBridge();
     }}
   }});
 }}
@@ -1507,6 +1535,7 @@ if (chrome.permissions && chrome.permissions.onAdded && chrome.permissions.onAdd
   chrome.permissions.onAdded.addListener(() => {{
     ensureTabListeners();
     enforceFocusLockOnActiveTab();
+    pollDesktopBridge();
   }});
 }}
 
@@ -1916,9 +1945,9 @@ def build_x_guard_popup_html() -> str:
             <button id="connectBtn" class="btn btn-accent btn-sm" type="button">Connect</button>
             <button id="disconnectBtn" class="btn btn-muted btn-sm" type="button" hidden>Disconnect</button>
           </div>
-          <div id="bridgeMsg" class="bridge-msg" hidden></div>
         </div>
       </details>
+      <div id="bridgeMsg" class="bridge-msg" hidden></div>
     </section>
 
     <section class="card">
@@ -2718,10 +2747,13 @@ def build_x_guard_popup_js() -> str:
 
   function describeCurrentBlock(ds) {
     if (!ds) return "";
-    const blk = ds.current_block;
+    const blk = ds.now_block || ds.current_block;
     if (!blk) return "Block: Open / Free time";
     if (typeof blk === "string") return "Now: " + blk;
     const title = String(blk.title || blk.name || "Active block");
+    if (blk.ends_in_min !== undefined) {
+      return "Now: " + title + " (" + Math.max(0, Number(blk.ends_in_min)) + "m left)";
+    }
     if (blk.remaining_min !== undefined) {
       return "Now: " + title + " (" + Math.max(0, Number(blk.remaining_min)) + "m left)";
     }
@@ -2738,6 +2770,9 @@ def build_x_guard_popup_js() -> str:
     if (typeof np === "string") return "Next Prayer: " + np;
     const name = String(np.name || "Prayer");
     const tStr = np.time ? " (" + np.time + ")" : "";
+    if (np.in_min !== undefined) {
+      return "Next: " + name + " in " + Math.max(0, Number(np.in_min)) + "m" + tStr;
+    }
     if (np.eta_sec !== undefined) {
       return "Next: " + name + " in " + formatShortDuration(np.eta_sec) + tStr;
     }
@@ -2871,6 +2906,29 @@ def build_x_guard_popup_js() -> str:
     });
   }
 
+  function prefillFromLocalConfig() {
+    try {
+      const cfgUrl = chrome.runtime.getURL("local_config.json");
+      fetch(cfgUrl)
+        .then((res) => (res && res.ok ? res.json() : null))
+        .then((cfg) => {
+          if (!cfg || typeof cfg !== "object") return;
+          if (!String(bridgeTokenInput.value || "").trim() && typeof cfg.bridge_token === "string" && cfg.bridge_token.trim()) {
+            bridgeTokenInput.value = cfg.bridge_token.trim();
+          }
+          const p = Number(cfg.bridge_port || 0);
+          if (Number.isInteger(p) && p >= 1024 && p <= 65535) {
+            bridgePortInput.value = String(p);
+          }
+        })
+        .catch(() => {
+          // Absent in store builds — ignore silently
+        });
+    } catch (_err) {
+      // Ignore environments without local_config.json
+    }
+  }
+
   function verifyAndSaveBridge(token, port) {
     showBridgeMsg("Verifying desktop bridge...", false);
     connectBtn.disabled = true;
@@ -2882,11 +2940,21 @@ def build_x_guard_popup_js() -> str:
       signal: controller.signal,
     })
       .then((res) => {
-        if (res.status === 401) throw new Error("Invalid pairing token (401).");
-        if (!res.ok) throw new Error("Desktop bridge returned HTTP " + res.status + ".");
+        if (res.status === 401) throw new Error("Invalid token (401)");
+        if (res.status === 403) throw new Error("Blocked by CORS/Host (403)");
+        if (!res.ok) throw new Error("Desktop bridge returned HTTP " + res.status);
         return res.json();
       })
       .then((data) => {
+        state.bridgeConnected = true;
+        state.bridgeToken = token;
+        state.bridgePort = port;
+        state.desktopStatus = data;
+        state.desktopConnected = true;
+        pairDetails.open = false;
+        showBridgeMsg("Connected to Desktop App.", false);
+        render();
+
         chrome.storage.local.set(
           {
             bridgeConnected: true,
@@ -2896,16 +2964,27 @@ def build_x_guard_popup_js() -> str:
             desktopConnected: true,
           },
           () => {
-            showBridgeMsg("Connected to Desktop App.", false);
-            pairDetails.open = false;
-            loadState();
+            try {
+              if (chrome.runtime && chrome.runtime.sendMessage) {
+                chrome.runtime.sendMessage({ type: "BRIDGE_POLL_NOW" }, () => {
+                  void chrome.runtime.lastError;
+                });
+              }
+            } catch (_err) {
+              // Ignore messaging failures if worker is restarting
+            }
           }
         );
       })
       .catch((err) => {
-        const msg = err && err.name === "AbortError"
-          ? "Connection timed out. Is the Desktop App running?"
-          : String((err && err.message) || "Unable to reach desktop bridge.");
+        const rawMsg = String((err && err.message) || "");
+        const isHttpMsg =
+          rawMsg.indexOf("Invalid token (401)") !== -1 ||
+          rawMsg.indexOf("Blocked by CORS/Host (403)") !== -1 ||
+          rawMsg.indexOf("Desktop bridge returned HTTP ") !== -1;
+        const msg = isHttpMsg
+          ? rawMsg
+          : "Cannot reach 127.0.0.1:" + port + " — is Miqat running?";
         showBridgeMsg(msg, true);
       })
       .finally(() => {
@@ -2928,37 +3007,41 @@ def build_x_guard_popup_js() -> str:
 
     const reqPayload = {
       permissions: ["tabs"],
-      origins: ["http://127.0.0.1:48731/*"],
+      origins: ["http://127.0.0.1/*"],
     };
 
     if (chrome.permissions && typeof chrome.permissions.request === "function") {
+      let settled = false;
+      const finishPermission = (granted, errMsg) => {
+        if (settled) return;
+        settled = true;
+        if (errMsg) {
+          showBridgeMsg(errMsg, true);
+          return;
+        }
+        if (!granted) {
+          showBridgeMsg("Browser permission denied", true);
+          return;
+        }
+        verifyAndSaveBridge(token, port);
+      };
+
       try {
+        // Call synchronously inside click handler before any await/storage lookup to preserve user gesture.
         const maybePromise = chrome.permissions.request(reqPayload, (granted) => {
           if (chrome.runtime && chrome.runtime.lastError) {
-            showBridgeMsg(chrome.runtime.lastError.message || "Permission request failed.", true);
+            finishPermission(false, chrome.runtime.lastError.message || "Browser permission denied");
             return;
           }
-          if (!granted) {
-            showBridgeMsg("Permissions denied — staying in Standalone mode.", true);
-            return;
-          }
-          verifyAndSaveBridge(token, port);
+          finishPermission(Boolean(granted));
         });
         if (maybePromise && typeof maybePromise.then === "function") {
           maybePromise
-            .then((granted) => {
-              if (!granted) {
-                showBridgeMsg("Permissions denied — staying in Standalone mode.", true);
-                return;
-              }
-              verifyAndSaveBridge(token, port);
-            })
-            .catch(() => {
-              showBridgeMsg("Permission request failed.", true);
-            });
+            .then((granted) => finishPermission(Boolean(granted)))
+            .catch(() => finishPermission(false, "Browser permission denied"));
         }
       } catch (_err) {
-        verifyAndSaveBridge(token, port);
+        finishPermission(false, "Browser permission denied");
       }
     } else {
       verifyAndSaveBridge(token, port);
@@ -3137,6 +3220,7 @@ def build_x_guard_popup_js() -> str:
     loadState();
   });
 
+  prefillFromLocalConfig();
   loadState();
 })();
 """

@@ -317,6 +317,7 @@ class LocalBridgeServer(QObject):
                     self.send_header("Content-Length", "0")
                     self.send_header("Cache-Control", "no-store")
                     self._write_cors_headers(cors_origin)
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
                     self.end_headers()
                 except OSError:
                     self.close_connection = True
