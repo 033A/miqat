@@ -9,7 +9,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-BIN_DIR = Path("/home/a033/.local/bin")
+_HERE = Path(__file__).resolve().parent
+BIN_DIR = _HERE if (_HERE / "miqat.py").is_file() else (Path.home() / ".local" / "bin")
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
@@ -17,6 +18,7 @@ import bridge_server as bs
 import calm_gate as cg
 import content_blocker as cb
 import focus_lock as fl
+import game_guard as gg
 import i18n
 import location_prayer as lp
 import package_extension as pkg
@@ -567,10 +569,12 @@ class TestUpdater(unittest.TestCase):
                 tf.addfile(info, io.BytesIO(raw))
 
     def test_miqat_updater_constants(self):
-        self.assertEqual(upd.APP_VERSION, "2.0.0")
+        self.assertEqual(upd.APP_VERSION, "2.1.0")
         self.assertEqual(upd.DEFAULT_GITHUB_REPO, "033A/miqat")
+        self.assertEqual(len(upd.MANAGED_MODULES), 13)
         self.assertIn("miqat.py", upd.MANAGED_MODULES)
         self.assertIn("miqat-guard-helper.py", upd.MANAGED_MODULES)
+        self.assertIn("game_guard.py", upd.MANAGED_MODULES)
         self.assertIn("miqat.py", upd.EXECUTABLE_MODULES)
         self.assertIn("miqat-guard-helper.py", upd.EXECUTABLE_MODULES)
         self.assertNotIn("amman-schedule.py", upd.MANAGED_MODULES)
@@ -838,6 +842,10 @@ class TestXGuardExtension(unittest.TestCase):
                 "focus_blocked.html",
                 "focus_blocked.css",
                 "focus_blocked.js",
+                "shorts_regulator.js",
+                "shorts_blocked.html",
+                "shorts_blocked.css",
+                "shorts_blocked.js",
                 "icons/icon16.png",
                 "icons/icon48.png",
                 "icons/icon128.png",
@@ -850,7 +858,9 @@ class TestXGuardExtension(unittest.TestCase):
             manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["manifest_version"], 3)
             self.assertEqual(manifest["name"], "Miqat Guard — X Sensitive Media Blocker & Calm Gate")
-            self.assertEqual(manifest["version"], "2.0.0")
+            self.assertEqual(cb.X_GUARD_EXT_VERSION, "2.1.0")
+            self.assertEqual(manifest["version"], cb.X_GUARD_EXT_VERSION)
+            self.assertNotIn("update_url", manifest)
             self.assertEqual(manifest["action"]["default_popup"], "popup.html")
             self.assertIn("storage", manifest["permissions"])
             self.assertIn("alarms", manifest["permissions"])
@@ -861,10 +871,22 @@ class TestXGuardExtension(unittest.TestCase):
             matches = manifest["content_scripts"][0]["matches"]
             self.assertIn("https://x.com/*", matches)
             self.assertIn("https://twitter.com/*", matches)
+            shorts_matches = manifest["content_scripts"][1]["matches"]
+            for pat in (
+                "https://www.youtube.com/*",
+                "https://m.youtube.com/*",
+                "https://www.instagram.com/*",
+                "https://www.tiktok.com/*",
+                "https://m.tiktok.com/*",
+                "https://www.facebook.com/*",
+                "https://m.facebook.com/*",
+            ):
+                self.assertIn(pat, shorts_matches)
+            self.assertEqual(manifest["content_scripts"][1]["js"], ["shorts_regulator.js"])
             self.assertEqual(manifest["browser_specific_settings"]["gecko"]["id"], "miqat-guard@033a.github.io")
 
             # Strict MV3 CSP checks: zero inline <script> body & zero inline on*= handlers
-            for html_name in ("popup.html", "calm_gate.html", "focus_blocked.html"):
+            for html_name in ("popup.html", "calm_gate.html", "focus_blocked.html", "shorts_blocked.html"):
                 html = (ext_dir / html_name).read_text(encoding="utf-8")
                 self.assertIsNone(
                     re.search(r"\bon[a-z]+\s*=", html, re.IGNORECASE),
@@ -887,6 +909,36 @@ class TestXGuardExtension(unittest.TestCase):
             bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
             self.assertIn("resume_x_guard", bg_js)
             self.assertIn("chrome.alarms.onAlarm", bg_js)
+            self.assertIn("chrome.runtime.onUpdateAvailable", bg_js)
+            self.assertIn("pendingUpdateVersion", bg_js)
+            self.assertIn("chrome.runtime.reload", bg_js)
+            self.assertIn("isCalmGateOpen", bg_js)
+            self.assertIn("miqat_calm_gate_closed", bg_js)
+
+            popup_html = (ext_dir / "popup.html").read_text(encoding="utf-8")
+            self.assertIn('id="updatePill"', popup_html)
+            self.assertIn('id="updateBtn"', popup_html)
+
+            popup_js = (ext_dir / "popup.js").read_text(encoding="utf-8")
+            self.assertIn("pendingUpdateVersion", popup_js)
+            self.assertIn("desktopStatus.extension_version", popup_js)
+            self.assertIn("Reload Extension for v", popup_js)
+            self.assertIn("chrome.runtime.reload", popup_js)
+
+            import shutil
+            import subprocess
+            node_bin = shutil.which("node")
+            if node_bin:
+                for js_name in (
+                    "background.js",
+                    "content.js",
+                    "popup.js",
+                    "calm_gate.js",
+                    "focus_blocked.js",
+                    "shorts_regulator.js",
+                    "shorts_blocked.js",
+                ):
+                    subprocess.run([node_bin, "--check", str(ext_dir / js_name)], check=True)
 
             calm_js = (ext_dir / "calm_gate.js").read_text(encoding="utf-8")
             self.assertIn("AudioContext", calm_js)
@@ -1074,6 +1126,7 @@ class TestBridgeServer(unittest.TestCase):
             self.assertEqual(hdrs.get("access-control-allow-origin"), "moz-extension://xyz")
             payload = json.loads(raw)
             self.assertEqual(payload["city"], "Amman")
+            self.assertEqual(payload["extension_version"], cb.X_GUARD_EXT_VERSION)
             self.assertEqual(payload["guard"]["urges_defeated"], 0)
 
             # Valid POST /api/v1/urge-defeated -> 200 + increments counter
@@ -1107,8 +1160,8 @@ class TestPackageExtension(unittest.TestCase):
             )
             cr_zip = Path(result["chromium"])
             ff_zip = Path(result["firefox"])
-            self.assertEqual(cr_zip.name, "miqat-guard-chromium-v2.0.0.zip")
-            self.assertEqual(ff_zip.name, "miqat-guard-firefox-v2.0.0.zip")
+            self.assertEqual(cr_zip.name, "miqat-guard-chromium-v2.1.0.zip")
+            self.assertEqual(ff_zip.name, "miqat-guard-firefox-v2.1.0.zip")
             self.assertTrue(cr_zip.is_file())
             self.assertTrue(ff_zip.is_file())
 
@@ -1131,7 +1184,8 @@ class TestPackageExtension(unittest.TestCase):
                     mf = json.loads(zf.read("manifest.json").decode("utf-8"))
                     self.assertEqual(mf["manifest_version"], 3)
                     self.assertEqual(mf["name"], "Miqat Guard — X Sensitive Media Blocker & Calm Gate")
-                    self.assertEqual(mf["version"], "2.0.0")
+                    self.assertEqual(mf["version"], cb.X_GUARD_EXT_VERSION)
+                    self.assertNotIn("update_url", mf)
                     if label == "chromium":
                         self.assertEqual(mf["background"], {"service_worker": "background.js"})
                         self.assertNotIn("browser_specific_settings", mf)
@@ -1141,6 +1195,17 @@ class TestPackageExtension(unittest.TestCase):
                         self.assertEqual(gecko["id"], "miqat-guard@033a.github.io")
                         self.assertEqual(gecko["strict_min_version"], "121.0")
                         self.assertEqual(gecko["data_collection_permissions"]["required"], ["none"])
+                        self.assertNotIn("update_url", gecko)
+
+            # Custom update_url in manifest.json must fail store validation gate
+            bad_mf_path = src / "manifest.json"
+            bad_mf = json.loads(bad_mf_path.read_text(encoding="utf-8"))
+            bad_mf["update_url"] = "https://example.com/updates.xml"
+            bad_mf_path.write_text(json.dumps(bad_mf), encoding="utf-8")
+            (src / "local_config.json").unlink(missing_ok=True)
+            with self.assertRaises(RuntimeError) as ctx:
+                pkg.validate_extension_dir(src)
+            self.assertIn("update_url", str(ctx.exception))
 
             self.assertIn("bridge_server.py", upd.MANAGED_MODULES)
             self.assertIn("package_extension.py", upd.MANAGED_MODULES)
@@ -1201,8 +1266,10 @@ class TestOffscreenUISmoke(unittest.TestCase):
             orig_cache = MIQAT.CACHE_FILE
             orig_app_dir = MIQAT.APP_DIR
             orig_legacy = MIQAT.LEGACY_APP_DIR
+            orig_ext_dir = MIQAT.X_GUARD_EXT_DIR
             MIQAT.APP_DIR = tmp_dir
             MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.X_GUARD_EXT_DIR = tmp_dir / "miqat-guard-extension"
             MIQAT.DATA_FILE = tmp_dir / "data.json"
             MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
             # Seed legacy data.json to verify migration on startup
@@ -1223,6 +1290,7 @@ class TestOffscreenUISmoke(unittest.TestCase):
                 ):
                     win = MIQAT.MiqatApp()
                     self.assertEqual(win.tabs.count(), 6)
+                    self.assertEqual(win._build_bridge_status()["extension_version"], cb.X_GUARD_EXT_VERSION)
                     self.assertIsNotNone(win.update_banner)
                     self.assertIsNotNone(win.txt_update_repo)
                     self.assertEqual(win.txt_update_repo.text(), "033A/miqat")
@@ -1245,6 +1313,14 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     self.assertIsNotNone(win.guard_tab.btn_copy_token)
                     self.assertIsNotNone(win.guard_tab.btn_rotate_token)
                     self.assertIsNotNone(win.guard_tab.btn_package_zips)
+                    self.assertIsNotNone(win.guard_tab.chk_shorts_curfew)
+                    self.assertIsNotNone(win.guard_tab.lbl_shorts_usage)
+                    self.assertIsNotNone(win.game_guard)
+                    self.assertIsNotNone(win.game_guard_card)
+                    status_snap = win._build_bridge_status()
+                    self.assertIn("prayer_curfew_active", status_snap)
+                    self.assertIn("shorts_policy", status_snap)
+                    self.assertEqual(status_snap["extension_version"], "2.1.0")
 
                     # Dynamic city title & RTL switching
                     win._apply_new_location({
@@ -1288,6 +1364,7 @@ class TestOffscreenUISmoke(unittest.TestCase):
             finally:
                 if win is not None:
                     win.stop_background_threads()
+                    win.game_guard.shutdown()
                     win.bridge_server.stop()
                     win.guard_tab.shutdown()
                     win.tray.hide()
@@ -1297,6 +1374,79 @@ class TestOffscreenUISmoke(unittest.TestCase):
                 self.app.processEvents()
                 MIQAT.APP_DIR = orig_app_dir
                 MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.X_GUARD_EXT_DIR = orig_ext_dir
+                MIQAT.DATA_FILE = orig_data
+                MIQAT.CACHE_FILE = orig_cache
+
+    def test_auto_sync_local_extension_upgrades_and_preserves_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            orig_data = MIQAT.DATA_FILE
+            orig_cache = MIQAT.CACHE_FILE
+            orig_app_dir = MIQAT.APP_DIR
+            orig_legacy = MIQAT.LEGACY_APP_DIR
+            orig_ext_dir = MIQAT.X_GUARD_EXT_DIR
+            ext_dir = tmp_dir / "miqat-guard-extension"
+            MIQAT.APP_DIR = tmp_dir
+            MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.X_GUARD_EXT_DIR = ext_dir
+            MIQAT.DATA_FILE = tmp_dir / "data.json"
+            MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
+            MIQAT.DATA_FILE.write_text(
+                json.dumps({"days": {}, "settings": {"bridge_port": 0, "notifications": False}}),
+                encoding="utf-8",
+            )
+            win = None
+            try:
+                with (
+                    mock.patch.object(MIQAT.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(MIQAT.LocationAutoDetector, "start", lambda self: None),
+                    mock.patch.object(MIQAT.CitySearcher, "start", lambda self: None),
+                ):
+                    win = MIQAT.MiqatApp()
+
+                # Missing extension dir -> no-op
+                self.assertFalse(win._auto_sync_local_extension(ext_dir=ext_dir, notify=False))
+
+                # Seed older v1.2.0 extension + custom local_config.json token/port
+                ext_dir.mkdir(parents=True)
+                (ext_dir / "manifest.json").write_text(
+                    json.dumps({"manifest_version": 3, "version": "1.2.0", "name": "Old Guard"}),
+                    encoding="utf-8",
+                )
+                saved_token = "c0ffee01" * 4
+                (ext_dir / "local_config.json").write_text(
+                    json.dumps({"bridge_token": saved_token, "bridge_port": 49123}),
+                    encoding="utf-8",
+                )
+
+                self.assertTrue(win._auto_sync_local_extension(ext_dir=ext_dir, notify=False))
+                upgraded_mf = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(upgraded_mf["version"], cb.X_GUARD_EXT_VERSION)
+                preserved_cfg = json.loads((ext_dir / "local_config.json").read_text(encoding="utf-8"))
+                self.assertEqual(preserved_cfg["bridge_token"], saved_token)
+                self.assertEqual(preserved_cfg["bridge_port"], 49123)
+                self.assertIn(
+                    f"auto-updated to v{cb.X_GUARD_EXT_VERSION}",
+                    win.guard_tab.lbl_x_ext_status.text(),
+                )
+                # Repeat run is a no-op once versions match
+                self.assertFalse(win._auto_sync_local_extension(ext_dir=ext_dir, notify=False))
+            finally:
+                if win is not None:
+                    win.stop_background_threads()
+                    win.game_guard.shutdown()
+                    win.bridge_server.stop()
+                    win.guard_tab.shutdown()
+                    win.tray.hide()
+                    win._force_quit = True
+                    win.close()
+                    win.deleteLater()
+                self.app.processEvents()
+                MIQAT.APP_DIR = orig_app_dir
+                MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.X_GUARD_EXT_DIR = orig_ext_dir
                 MIQAT.DATA_FILE = orig_data
                 MIQAT.CACHE_FILE = orig_cache
 
@@ -1314,8 +1464,10 @@ class TestOffscreenUISmoke(unittest.TestCase):
             orig_cache = MIQAT.CACHE_FILE
             orig_app_dir = MIQAT.APP_DIR
             orig_legacy = MIQAT.LEGACY_APP_DIR
+            orig_ext_dir = MIQAT.X_GUARD_EXT_DIR
             MIQAT.APP_DIR = tmp_dir
             MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.X_GUARD_EXT_DIR = tmp_dir / "miqat-guard-extension"
             MIQAT.DATA_FILE = tmp_dir / "data.json"
             MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
             MIQAT.DATA_FILE.write_text(
@@ -1356,6 +1508,7 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     dummy.wait(1500)
                 if win is not None:
                     win.stop_background_threads()
+                    win.game_guard.shutdown()
                     win.bridge_server.stop()
                     win.guard_tab.shutdown()
                     win.tray.hide()
@@ -1365,8 +1518,270 @@ class TestOffscreenUISmoke(unittest.TestCase):
                 self.app.processEvents()
                 MIQAT.APP_DIR = orig_app_dir
                 MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.X_GUARD_EXT_DIR = orig_ext_dir
                 MIQAT.DATA_FILE = orig_data
                 MIQAT.CACHE_FILE = orig_cache
+
+
+class TestGameGuard(unittest.TestCase):
+    def test_process_classification_and_zero_false_positives(self):
+        data: dict = {}
+        self.assertTrue(gg.ensure_game_guard_config(data))
+        cfg = data["game_guard"]
+        cfg["block_steam"] = True
+        cfg["block_epic"] = True
+        cfg["custom_keywords"] = ["RocketLeague", "Fortnite"]
+
+        # Steam signatures
+        m_steam = gg.classify_process(1001, "steam", "/usr/bin/steam", cfg, self_pid=9999)
+        self.assertIsNotNone(m_steam)
+        self.assertEqual(m_steam["category"], "steam")
+        self.assertIsNone(m_steam["flatpak_id"])
+
+        m_reaper = gg.classify_process(1002, "reaper", "reaper SteamLaunch AppId=252950", cfg, self_pid=9999)
+        self.assertIsNotNone(m_reaper)
+        self.assertEqual(m_reaper["category"], "steam")
+
+        m_pv = gg.classify_process(1003, "pressure-vessel", "/home/u/.steam/pressure-vessel/bin/pv", cfg, self_pid=9999)
+        self.assertIsNotNone(m_pv)
+        self.assertEqual(m_pv["category"], "steam")
+
+        m_sflat = gg.classify_process(
+            1004, "bwrap", "flatpak run com.valvesoftware.Steam", cfg, self_pid=9999
+        )
+        self.assertIsNotNone(m_sflat)
+        self.assertEqual(m_sflat["flatpak_id"], gg.STEAM_FLATPAK_ID)
+
+        m_sgame = gg.classify_process(
+            1005, "wine64-preloader", "/home/u/.local/share/Steam/steamapps/common/Game/game.exe", cfg, self_pid=9999
+        )
+        self.assertIsNotNone(m_sgame)
+        self.assertEqual(m_sgame["category"], "steam")
+
+        # Epic signatures
+        m_heroic = gg.classify_process(2001, "heroic", "/opt/Heroic/heroic", cfg, self_pid=9999)
+        self.assertIsNotNone(m_heroic)
+        self.assertEqual(m_heroic["category"], "epic")
+
+        m_leg = gg.classify_process(2002, "legendary", "python3 /usr/bin/legendary launch Sugar", cfg, self_pid=9999)
+        self.assertIsNotNone(m_leg)
+        self.assertEqual(m_leg["category"], "epic")
+
+        m_egl = gg.classify_process(
+            2003, "EpicGamesLaunch", "C:\\Program Files\\Epic Games\\Launcher\\EpicGamesLauncher.exe", cfg, self_pid=9999
+        )
+        self.assertIsNotNone(m_egl)
+        self.assertEqual(m_egl["category"], "epic")
+
+        m_eflat = gg.classify_process(
+            2004, "bwrap", "flatpak run com.heroicgameslauncher.hgl", cfg, self_pid=9999
+        )
+        self.assertIsNotNone(m_eflat)
+        self.assertEqual(m_eflat["flatpak_id"], gg.HEROIC_FLATPAK_ID)
+
+        # Custom executable keyword
+        m_custom = gg.classify_process(3001, "RocketLeague", "Z:\\games\\RocketLeague.exe", cfg, self_pid=9999)
+        self.assertIsNotNone(m_custom)
+        self.assertEqual(m_custom["category"], "custom")
+
+        # False-positive allowlist (browsers, editors, terminals, Miqat itself, kernel/self)
+        self.assertIsNone(gg.classify_process(4001, "firefox", "/usr/lib/firefox/firefox https://store.steampowered.com", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(4002, "chromium-browse", "/usr/bin/chromium --app=https://epicgames.com", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(4003, "code", "/usr/share/code/code /home/u/steamapps/common/notes.md", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(4004, "kate", "/usr/bin/kate /home/u/Epic Games/todo.txt", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(4005, "konsole", "/usr/bin/konsole -e vim RocketLeague", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(4006, "bash", "/bin/bash -c echo steam heroic Fortnite", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(4007, "python3", "python3 /home/u/.local/bin/miqat.py", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(4008, "gnome-software", "/usr/bin/gnome-software --search rare", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(9999, "steam", "/usr/bin/steam", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(1, "steam", "/usr/bin/steam", cfg, self_pid=9999))
+        self.assertIsNone(gg.classify_process(5000, "steam", "", cfg, self_pid=9999))
+
+    def test_budget_midnight_reset_and_curfew_policy(self):
+        data: dict = {}
+        gg.ensure_game_guard_config(data)
+        cfg = data["game_guard"]
+        prayers = {"Fajr": 300, "Dhuhr": 750, "Asr": 930, "Maghrib": 1065, "Isha": 1150}
+
+        # Off mode never blocks
+        d_off = gg.evaluate_game_policy(cfg, now_dt=datetime(2026, 6, 1, 12, 0), prayers=prayers, focus_lock_active=True)
+        self.assertFalse(d_off.should_block)
+
+        # Hard block always blocks
+        cfg["mode"] = "hard_block"
+        d_hard = gg.evaluate_game_policy(cfg, now_dt=datetime(2026, 6, 1, 12, 0), prayers=prayers, focus_lock_active=False)
+        self.assertTrue(d_hard.should_block)
+        self.assertEqual(d_hard.reason, "hard_block")
+
+        # Schedule & budget mode
+        cfg["mode"] = "schedule_and_budget"
+        cfg["daily_budget_min"] = 30
+        cfg["usage_date"] = "2026-06-01"
+        cfg["used_seconds"] = 600
+        cfg["block_quiet_hours"] = True
+        cfg["quiet_start_min"] = 23 * 60
+        cfg["quiet_end_min"] = 5 * 60
+
+        # Open window with remaining budget
+        d_ok = gg.evaluate_game_policy(cfg, now_dt=datetime(2026, 6, 1, 14, 0), prayers=prayers, focus_lock_active=False)
+        self.assertFalse(d_ok.should_block)
+        self.assertEqual(d_ok.remaining_sec, 1200)
+
+        # Focus Lock blocks
+        d_focus = gg.evaluate_game_policy(cfg, now_dt=datetime(2026, 6, 1, 14, 0), prayers=prayers, focus_lock_active=True)
+        self.assertTrue(d_focus.should_block)
+        self.assertEqual(d_focus.reason, "focus_lock")
+
+        # Pre-prayer buffer (15m before Dhuhr 12:30 -> 12:15) blocks
+        d_prayer = gg.evaluate_game_policy(cfg, now_dt=datetime(2026, 6, 1, 12, 20), prayers=prayers, focus_lock_active=False)
+        self.assertTrue(d_prayer.should_block)
+        self.assertIn("prayer", d_prayer.reason)
+
+        # Overnight quiet hours wrap-around (01:00) blocks
+        self.assertTrue(gg.is_in_quiet_hours(60, 23 * 60, 5 * 60))
+        self.assertFalse(gg.is_in_quiet_hours(12 * 60, 23 * 60, 5 * 60))
+        d_quiet = gg.evaluate_game_policy(cfg, now_dt=datetime(2026, 6, 1, 1, 0), prayers=prayers, focus_lock_active=False)
+        self.assertTrue(d_quiet.should_block)
+        self.assertEqual(d_quiet.reason, "quiet_hours")
+
+        # Exhausted budget blocks
+        cfg["used_seconds"] = 1800
+        d_empty = gg.evaluate_game_policy(cfg, now_dt=datetime(2026, 6, 1, 14, 0), prayers=prayers, focus_lock_active=False)
+        self.assertTrue(d_empty.should_block)
+        self.assertEqual(d_empty.reason, "budget_exhausted")
+
+        # Midnight rollover resets used_seconds and bonus_minutes_today
+        cfg["bonus_minutes_today"] = 15
+        cfg["warned_5m_date"] = "2026-06-01"
+        cfg["warned_1m_date"] = "2026-06-01"
+        self.assertTrue(gg.reset_daily_usage_if_needed(cfg, "2026-06-02"))
+        self.assertEqual(cfg["used_seconds"], 0)
+        self.assertEqual(cfg["bonus_minutes_today"], 0)
+        self.assertEqual(cfg["warned_5m_date"], "")
+        self.assertEqual(cfg["warned_1m_date"], "")
+        self.assertFalse(gg.reset_daily_usage_if_needed(cfg, "2026-06-02"))
+
+    def test_terminate_game_processes_stubbed(self):
+        cmds: list[list[str]] = []
+        kills: list[tuple[int, int]] = []
+        scheduled: list[tuple[list[int], int]] = []
+
+        matches = [
+            {"pid": 111, "comm": "bwrap", "cmdline": "flatpak run com.valvesoftware.Steam", "category": "steam", "label": "Steam", "flatpak_id": gg.STEAM_FLATPAK_ID},
+            {"pid": 222, "comm": "steam", "cmdline": "/usr/bin/steam", "category": "steam", "label": "Steam", "flatpak_id": None},
+        ]
+        actions = gg.terminate_game_processes(
+            matches,
+            run_cmd=lambda c, **_kw: cmds.append(list(c)),
+            kill_fn=lambda pid, sig: kills.append((pid, sig)),
+            schedule_sigkill_fn=lambda pids, delay_ms: scheduled.append((list(pids), delay_ms)),
+        )
+        self.assertTrue(len(actions) >= 2)
+        self.assertIn(["flatpak", "kill", gg.STEAM_FLATPAK_ID], cmds)
+        self.assertEqual(len(kills), 2)
+        self.assertEqual(len(scheduled), 1)
+        self.assertEqual(scheduled[0][1], 3000)
+
+
+class TestBridgeShortsUsage(unittest.TestCase):
+    def test_shorts_usage_endpoint_auth_validation_and_sanitization(self):
+        import http.client
+
+        token = "b" * 32
+        received: list[dict] = []
+
+        def on_shorts(payload: dict) -> dict:
+            received.append(dict(payload))
+            return dict(payload)
+
+        srv = bs.LocalBridgeServer(
+            token=token,
+            status_provider=lambda: {
+                "app_version": upd.APP_VERSION,
+                "prayer_curfew_active": True,
+                "shorts_policy": {"block_during_focus": True, "block_before_prayer": True},
+            },
+            port=0,
+            on_shorts_usage=on_shorts,
+        )
+        self.assertTrue(srv.start(), f"Bridge failed to start: {srv.last_error}")
+        try:
+            port = srv.bound_port
+
+            def req(method, path, headers=None, body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8")
+                conn.close()
+                return resp.status, raw
+
+            # Missing/wrong token -> 401
+            st, _ = req("POST", "/api/v1/shorts-usage", {"Host": f"127.0.0.1:{port}"}, body="{}")
+            self.assertEqual(st, 401)
+            st, _ = req(
+                "POST",
+                "/api/v1/shorts-usage",
+                {"Host": f"127.0.0.1:{port}", "X-Bridge-Token": "wrong"},
+                body="{}",
+            )
+            self.assertEqual(st, 401)
+
+            # Malformed JSON / non-object JSON -> 400
+            for bad_body in ("not-json", "[1,2,3]", ""):
+                st, raw = req(
+                    "POST",
+                    "/api/v1/shorts-usage",
+                    {"Host": f"127.0.0.1:{port}", "X-Bridge-Token": token},
+                    body=bad_body,
+                )
+                self.assertEqual(st, 400)
+                self.assertEqual(json.loads(raw)["error"], "invalid_json")
+
+            # Valid payload sanitizes fields and triggers callback
+            st, raw = req(
+                "POST",
+                "/api/v1/shorts-usage",
+                {"Host": f"127.0.0.1:{port}", "X-Bridge-Token": token},
+                body=json.dumps({
+                    "date": "2026-12-31",
+                    "youtube_shorts": 125.9,
+                    "instagram_reels": True,
+                    "tiktok": -10,
+                    "facebook_reels": 999999,
+                }),
+            )
+            self.assertEqual(st, 200)
+            resp_json = json.loads(raw)
+            self.assertTrue(resp_json["ok"])
+            self.assertEqual(
+                resp_json["usage"],
+                {
+                    "date": "2026-12-31",
+                    "youtube_shorts": 125,
+                    "instagram_reels": 0,
+                    "tiktok": 0,
+                    "facebook_reels": 86400,
+                },
+            )
+            self.assertEqual(len(received), 1)
+
+            # GET /api/v1/status includes prayer_curfew_active, shorts_policy, extension_version
+            st, raw = req(
+                "GET",
+                "/api/v1/status",
+                {"Host": f"127.0.0.1:{port}", "X-Bridge-Token": token},
+            )
+            self.assertEqual(st, 200)
+            status = json.loads(raw)
+            self.assertTrue(status["prayer_curfew_active"])
+            self.assertEqual(
+                status["shorts_policy"],
+                {"block_during_focus": True, "block_before_prayer": True},
+            )
+            self.assertEqual(status["extension_version"], "2.1.0")
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":

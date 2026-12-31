@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 DEFAULT_GITHUB_REPO = "033A/miqat"
 
 APP_DIR = Path.home() / ".local" / "share" / "miqat"
@@ -56,6 +56,7 @@ MANAGED_MODULES: tuple[str, ...] = (
     "calm_gate.py",
     "bridge_server.py",
     "package_extension.py",
+    "game_guard.py",
 )
 EXECUTABLE_MODULES: frozenset[str] = frozenset({
     "miqat.py",

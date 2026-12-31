@@ -7,9 +7,11 @@ validation + CORS preflight handling, and constant-time ``X-Bridge-Token`` auth.
 
 from __future__ import annotations
 
+from datetime import date
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import secrets
 import threading
 from typing import Any, Callable
@@ -20,8 +22,25 @@ from PyQt6.QtCore import QObject, pyqtSignal
 DEFAULT_BRIDGE_PORT = 48731
 
 _MAX_BODY_BYTES = 16384
+_MAX_SHORTS_SECONDS = 86400
+_SHORTS_KEYS = (
+    "youtube_shorts",
+    "instagram_reels",
+    "tiktok",
+    "facebook_reels",
+)
 _HEX_CHARS = frozenset("0123456789abcdef")
 _ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
+
+
+def _get_extension_version() -> str:
+    """Return canonical extension version from ``content_blocker``."""
+    try:
+        from content_blocker import X_GUARD_EXT_VERSION  # noqa: PLC0415
+
+        return str(X_GUARD_EXT_VERSION)
+    except Exception:
+        return "2.1.0"
 
 
 def _is_valid_port(value: Any) -> bool:
@@ -92,6 +111,7 @@ class LocalBridgeServer(QObject):
     """Loopback-only HTTP bridge server emitting Qt signals on extension events."""
 
     urge_defeated_received = pyqtSignal(int)
+    shorts_usage_received = pyqtSignal(dict)
 
     def __init__(
         self,
@@ -99,6 +119,7 @@ class LocalBridgeServer(QObject):
         status_provider: Callable[[], dict],
         port: int = DEFAULT_BRIDGE_PORT,
         on_urge_defeated: Callable[[], int] | None = None,
+        on_shorts_usage: Callable[[dict], dict] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -107,8 +128,10 @@ class LocalBridgeServer(QObject):
         self._status_provider = status_provider
         self._requested_port = int(port)
         self._on_urge_defeated = on_urge_defeated
+        self._on_shorts_usage = on_shorts_usage
 
         self._urge_lock = threading.Lock()
+        self._shorts_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._server: _LoopbackHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -221,6 +244,7 @@ class LocalBridgeServer(QObject):
                         provided.encode("utf-8"), expected.encode("utf-8")
                     )
                 ):
+                    self.close_connection = True
                     self._send_json(401, {"error": "unauthorized"}, cors_origin)
                     return False
                 return True
@@ -247,6 +271,43 @@ class LocalBridgeServer(QObject):
                         break
                     remaining -= len(chunk)
 
+            def _read_json_body(self) -> tuple[bool, dict | None]:
+                len_values = self.headers.get_all("Content-Length") or []
+                if len(len_values) != 1:
+                    if len(len_values) > 1:
+                        self.close_connection = True
+                    return False, None
+                raw_len = len_values[0].strip()
+                if not raw_len:
+                    return False, None
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    self.close_connection = True
+                    return False, None
+                if length <= 0:
+                    return False, None
+                if length > _MAX_BODY_BYTES:
+                    self.rfile.read(_MAX_BODY_BYTES)
+                    self.close_connection = True
+                    return False, None
+                chunks: list[bytes] = []
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(remaining)
+                    if not chunk:
+                        self.close_connection = True
+                        return False, None
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                try:
+                    obj = json.loads(b"".join(chunks).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    return False, None
+                if not isinstance(obj, dict):
+                    return False, None
+                return True, obj
+
             def do_OPTIONS(self) -> None:  # noqa: N802
                 ok, cors_origin = self._check_host_and_origin()
                 if not ok:
@@ -270,7 +331,8 @@ class LocalBridgeServer(QObject):
                 path = urlsplit(self.path).path
                 if path == "/api/v1/status":
                     try:
-                        status = bridge._status_provider()
+                        status = dict(bridge._status_provider())
+                        status.setdefault("extension_version", _get_extension_version())
                         # Pre-serialize so non-JSON-serializable payloads map to 500 cleanly.
                         body = json.dumps(status, ensure_ascii=False).encode("utf-8")
                     except Exception:
@@ -315,6 +377,50 @@ class LocalBridgeServer(QObject):
                     self._send_json(
                         200,
                         {"ok": True, "urges_defeated": new_count},
+                        cors_origin,
+                    )
+                    return
+
+                if path == "/api/v1/shorts-usage":
+                    ok_body, body = self._read_json_body()
+                    if not ok_body or body is None:
+                        self._send_json(400, {"error": "invalid_json"}, cors_origin)
+                        return
+                    raw_date = body.get("date")
+                    clean_date = raw_date.strip()[:32] if isinstance(raw_date, str) else ""
+                    if not clean_date:
+                        clean_date = date.today().isoformat()
+                    sanitized: dict[str, Any] = {"date": clean_date}
+                    for key in _SHORTS_KEYS:
+                        val = body.get(key, 0)
+                        if (
+                            isinstance(val, bool)
+                            or not isinstance(val, (int, float))
+                            or not math.isfinite(val)
+                        ):
+                            sanitized[key] = 0
+                        else:
+                            sanitized[key] = max(0, min(_MAX_SHORTS_SECONDS, int(val)))
+                    try:
+                        with bridge._shorts_lock:
+                            if bridge._on_shorts_usage is not None:
+                                cb_result = bridge._on_shorts_usage(sanitized)
+                                result = (
+                                    dict(cb_result)
+                                    if cb_result is not None
+                                    else sanitized
+                                )
+                            else:
+                                result = sanitized
+                    except Exception:
+                        self._send_json(
+                            500, {"error": "shorts_usage_error"}, cors_origin
+                        )
+                        return
+                    bridge.shorts_usage_received.emit(result)
+                    self._send_json(
+                        200,
+                        {"ok": True, "usage": result},
                         cors_origin,
                     )
                     return

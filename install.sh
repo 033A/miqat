@@ -18,6 +18,7 @@ MODULES=(
   "calm_gate.py"
   "bridge_server.py"
   "package_extension.py"
+  "game_guard.py"
 )
 EXECUTABLES=("miqat.py" "miqat-guard-helper.py" "package_extension.py")
 

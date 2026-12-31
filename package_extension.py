@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 DIST_DIR = Path.home() / ".local" / "share" / "miqat" / "dist"
-MIRROR_DIST_DIR = Path.home() / "projects" / "amman-schedule" / "dist"
+MIRROR_DIST_DIR = Path.home() / "projects" / "miqat" / "dist"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 _FIXED_ZIP_DATE_TIME = (2026, 1, 1, 0, 0, 0)
@@ -44,18 +44,19 @@ _FORBIDDEN_CDN_SUBSTRINGS = (
 _INLINE_EVENT_RE = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
 
 
-def _import_content_blocker() -> tuple[Any, Any, Any]:
+def _import_content_blocker() -> tuple[Any, Any, Any, str]:
     """Lazily import extension helpers from ``content_blocker``."""
     script_dir = str(Path(__file__).resolve().parent)
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
     from content_blocker import (  # noqa: PLC0415
+        X_GUARD_EXT_VERSION,
         X_GUARD_REQUIRED_FILES,
         build_x_guard_manifest,
         install_x_guard_extension,
     )
 
-    return install_x_guard_extension, build_x_guard_manifest, X_GUARD_REQUIRED_FILES
+    return install_x_guard_extension, build_x_guard_manifest, X_GUARD_REQUIRED_FILES, X_GUARD_EXT_VERSION
 
 
 class _StrictMV3HTMLParser(HTMLParser):
@@ -124,6 +125,7 @@ def build_store_manifest(base_manifest: dict, target: str) -> dict:
         target: Either ``"chromium"`` or ``"firefox"``.
     """
     manifest = copy.deepcopy(base_manifest)
+    manifest.pop("update_url", None)
 
     if target == "chromium":
         manifest["background"] = {"service_worker": "background.js"}
@@ -252,10 +254,22 @@ def validate_extension_dir(
         else:
             if not isinstance(manifest_data, dict):
                 errors.append("manifest.json root value must be a JSON object")
-            elif manifest_data.get("manifest_version") != 3:
-                errors.append(
-                    f"manifest.json must have manifest_version == 3, got {manifest_data.get('manifest_version')!r}"
+            else:
+                if manifest_data.get("manifest_version") != 3:
+                    errors.append(
+                        f"manifest.json must have manifest_version == 3, got {manifest_data.get('manifest_version')!r}"
+                    )
+                if "update_url" in manifest_data:
+                    errors.append("Forbidden custom 'update_url' found in manifest.json")
+                gecko_cfg = (
+                    manifest_data.get("browser_specific_settings", {}).get("gecko", {})
+                    if isinstance(manifest_data.get("browser_specific_settings"), dict)
+                    else {}
                 )
+                if isinstance(gecko_cfg, dict) and "update_url" in gecko_cfg:
+                    errors.append(
+                        "Forbidden custom 'update_url' found in browser_specific_settings.gecko"
+                    )
 
     if errors:
         joined = "\n- ".join(errors)
@@ -330,16 +344,22 @@ def package_all_stores(
         stage_dir = Path(tmp_dir) / "stage"
         stage_dir.mkdir(parents=True, exist_ok=True)
 
+        ext_version_fallback = "2.1.0"
         if source_dir is not None and Path(source_dir).is_dir():
             _copy_clean_tree(Path(source_dir), stage_dir)
         else:
-            install_x_guard_extension, _build_x_guard_manifest, _required_files = _import_content_blocker()
+            (
+                install_x_guard_extension,
+                _build_x_guard_manifest,
+                _required_files,
+                ext_version_fallback,
+            ) = _import_content_blocker()
             install_x_guard_extension(mode=mode, target_dir=stage_dir, local_bridge_token=None)
 
         validate_extension_dir(stage_dir, forbidden_tokens=forbidden_tokens)
 
         base_manifest = json.loads((stage_dir / "manifest.json").read_text(encoding="utf-8"))
-        version = str(base_manifest.get("version") or "1.0.0").strip() or "1.0.0"
+        version = str(base_manifest.get("version") or ext_version_fallback).strip() or ext_version_fallback
         if "/" in version or "\\" in version or ".." in version:
             raise RuntimeError(f"Invalid extension version string: {version!r}")
 

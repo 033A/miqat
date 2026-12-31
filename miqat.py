@@ -13,9 +13,21 @@ import wave
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from bridge_server import DEFAULT_BRIDGE_PORT, LocalBridgeServer, ensure_bridge_config
-from content_blocker import ContentGuardTab, ensure_guard_config, is_strict_locked
+from content_blocker import (
+    ContentGuardTab,
+    X_GUARD_EXT_DIR,
+    X_GUARD_EXT_VERSION,
+    ensure_guard_config,
+    install_x_guard_extension,
+    is_strict_locked,
+)
+from game_guard import (
+    GameGuardCard,
+    GameGuardController,
+    ensure_game_guard_config,
+)
 from focus_lock import (
     FocusHudPill,
     KWinFocusManager,
@@ -74,6 +86,7 @@ from updater import (
     UpdateChecker,
     UpdateInstaller,
     has_backup,
+    is_newer_version,
     rollback_last_update,
     should_auto_check,
 )
@@ -544,12 +557,13 @@ class MiqatApp(QMainWindow):
         ensure_workspace_config(self.data)
         migrated_tasks = ensure_tasks_config(self.data)
         migrated_guard = ensure_guard_config(self.data)
+        migrated_game = ensure_game_guard_config(self.data)
         migrated_loc = ensure_location_config(self.data)
         migrated_bridge = ensure_bridge_config(self.data)
         if "language" not in self.data["settings"]:
             self.data["settings"]["language"] = "en"
             migrated_loc = True
-        if migrated_tasks or migrated_guard or migrated_loc or migrated_bridge:
+        if migrated_tasks or migrated_guard or migrated_game or migrated_loc or migrated_bridge:
             self._save_data()
 
         lang = set_language(str(self.data["settings"].get("language", "en")))
@@ -589,13 +603,25 @@ class MiqatApp(QMainWindow):
             status_provider=self._build_bridge_status,
             port=int(self.data["settings"].get("bridge_port", DEFAULT_BRIDGE_PORT)),
             on_urge_defeated=self._increment_urge_from_bridge,
+            on_shorts_usage=self._record_shorts_usage_from_bridge,
             parent=self,
         )
         self.bridge_server.urge_defeated_received.connect(self._on_bridge_urge_defeated)
+        self.bridge_server.shorts_usage_received.connect(self._on_bridge_shorts_usage)
         self.bridge_server.start()
 
         self._setup_tray()
+        self.game_guard = GameGuardController(
+            self.data,
+            on_save=self._save_data,
+            context_provider=self._game_guard_context,
+            notify_fn=lambda title, body: send_desktop_notification(
+                title, body, tray=getattr(self, "tray", None)
+            ),
+            parent=self,
+        )
         self._build_ui()
+        self._auto_sync_local_extension()
         self._load_date(self.selected_date)
         self._refresh_today_prayers()
 
@@ -890,6 +916,12 @@ class MiqatApp(QMainWindow):
             bridge_server=self.bridge_server,
             parent=self,
         )
+        self.game_guard_card = GameGuardCard(
+            self.game_guard,
+            confirm_weaken_fn=self.guard_tab.confirm_weaken,
+            parent=self.guard_tab,
+        )
+        self.guard_tab.set_game_guard_widget(self.game_guard_card)
         self.tabs.addTab(self.guard_tab, tr("tab_guard"))
         self.tabs.currentChanged.connect(self._on_tab_changed)
         main.addWidget(self.tabs, 1)
@@ -1417,6 +1449,8 @@ class MiqatApp(QMainWindow):
     def _prepare_clean_restart(self):
         self.stop_background_threads()
         self._release_focus_lock()
+        if hasattr(self, "game_guard"):
+            self.game_guard.shutdown()
         if hasattr(self, "bridge_server"):
             self.bridge_server.stop()
         if hasattr(self, "guard_tab"):
@@ -1441,6 +1475,8 @@ class MiqatApp(QMainWindow):
                 )
         else:
             self.stop_background_threads()
+            if hasattr(self, "game_guard"):
+                self.game_guard.shutdown()
             self.tray.hide()
             event.accept()
 
@@ -1622,6 +1658,70 @@ class MiqatApp(QMainWindow):
         self._locked_titles = []
         self._locked_title_rules = []
 
+    def _auto_sync_local_extension(
+        self,
+        ext_dir: Path | None = None,
+        notify: bool = True,
+    ) -> bool:
+        """Auto-upgrade an existing local unpacked Miqat Guard extension on version bump."""
+        target = Path(ext_dir) if ext_dir is not None else X_GUARD_EXT_DIR
+        manifest_path = target / "manifest.json"
+        if not manifest_path.is_file():
+            return False
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        installed_ver = str(manifest_data.get("version") or "0.0.0").strip()
+        if not is_newer_version(X_GUARD_EXT_VERSION, installed_ver):
+            return False
+
+        settings = self.data.get("settings", {})
+        cfg = self.data.get("content_guard") or {}
+        tok = str(settings.get("bridge_token") or "").strip()
+        port = int(settings.get("bridge_port", DEFAULT_BRIDGE_PORT))
+
+        local_cfg_path = target / "local_config.json"
+        if local_cfg_path.is_file():
+            try:
+                local_cfg = json.loads(local_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(local_cfg, dict):
+                    saved_tok = str(local_cfg.get("bridge_token") or "").strip()
+                    if saved_tok:
+                        tok = saved_tok
+                    saved_port = local_cfg.get("bridge_port")
+                    if isinstance(saved_port, int) and not isinstance(saved_port, bool):
+                        port = saved_port
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        try:
+            install_x_guard_extension(
+                mode=str(cfg.get("x_guard_mode", "hide_post")),
+                target_dir=target,
+                calm_levels=int(cfg.get("calm_gate_levels", 5)),
+                local_bridge_token=tok or None,
+                bridge_port=port,
+            )
+        except Exception:
+            return False
+
+        msg = (
+            f"Miqat Guard extension auto-updated to v{X_GUARD_EXT_VERSION} "
+            "— click Reload in popup."
+        )
+        if hasattr(self, "guard_tab"):
+            self.guard_tab.refresh_status()
+            self.guard_tab.lbl_x_ext_status.setText(msg)
+            self.guard_tab.lbl_x_ext_status.setStyleSheet("color: #10b981; font-size: 12px;")
+        if notify and settings.get("notifications", True):
+            send_desktop_notification(
+                "Miqat Guard Updated",
+                msg,
+                tray=getattr(self, "tray", None),
+            )
+        return True
+
     def _build_bridge_status(self) -> dict:
         """Thread-safe status snapshot served to the paired browser extension."""
         now = datetime.now()
@@ -1653,11 +1753,30 @@ class MiqatApp(QMainWindow):
         locked, rem_sec = is_strict_locked(cfg)
         until_epoch = int(datetime.now(timezone.utc).timestamp() + rem_sec) if locked else 0
 
+        block_during_focus = bool(cfg.get("shorts_block_during_focus", True))
+        block_before_prayer = bool(cfg.get("shorts_block_before_prayer", True))
+        prayer_curfew_active = False
+        if block_before_prayer:
+            for p_name in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"):
+                pt = prayers_copy.get(p_name)
+                if pt is None:
+                    continue
+                delta_sec = int(pt) * 60 - now_sec
+                if 0 < delta_sec <= 15 * 60:
+                    prayer_curfew_active = True
+                    break
+
         return {
             "app_version": APP_VERSION,
+            "extension_version": X_GUARD_EXT_VERSION,
             "city": str(loc.get("city") or "Amman"),
             "now_block": now_block,
             "next_prayer": next_prayer,
+            "prayer_curfew_active": bool(prayer_curfew_active),
+            "shorts_policy": {
+                "block_during_focus": block_during_focus,
+                "block_before_prayer": block_before_prayer,
+            },
             "focus_lock": {
                 "active": bool(self.focus_lock.is_locked),
                 "labels": list(self._locked_titles),
@@ -1671,6 +1790,34 @@ class MiqatApp(QMainWindow):
                 "urges_defeated": int(cfg.get("urges_defeated", 0)),
             },
         }
+
+    def _game_guard_context(self) -> dict:
+        """Supply live prayers and Focus Lock state to GameGuardController."""
+        return {
+            "prayers": dict(self.today_prayers),
+            "focus_lock_active": bool(self.focus_lock.is_locked),
+        }
+
+    def _record_shorts_usage_from_bridge(self, usage: dict) -> dict:
+        """Persist sanitized short-form video watch seconds thread-safely."""
+        with self._bridge_lock:
+            cfg = self.data.setdefault("content_guard", {})
+            stored = {
+                "date": str(usage.get("date") or date.today().isoformat()),
+                "youtube_shorts": max(0, int(usage.get("youtube_shorts", 0) or 0)),
+                "instagram_reels": max(0, int(usage.get("instagram_reels", 0) or 0)),
+                "tiktok": max(0, int(usage.get("tiktok", 0) or 0)),
+                "facebook_reels": max(0, int(usage.get("facebook_reels", 0) or 0)),
+            }
+            cfg["shorts_usage_today"] = stored
+            return dict(stored)
+
+    @pyqtSlot(dict)
+    def _on_bridge_shorts_usage(self, usage: dict):
+        """Main-thread Qt slot saving synced Shorts/Reels usage and refreshing UI."""
+        self._save_data()
+        if hasattr(self, "guard_tab"):
+            self.guard_tab.update_shorts_usage(usage)
 
     def _increment_urge_from_bridge(self) -> int:
         """Increment urges_defeated thread-safely when reported by the browser extension."""

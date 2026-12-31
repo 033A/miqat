@@ -55,7 +55,14 @@ from calm_gate import CalmGateDialog, RESULT_KEPT_GUARD, RESULT_UNLOCK
 APP_DIR = Path.home() / ".local" / "share" / "miqat"
 HELPER_PATH = Path(__file__).resolve().parent / "miqat-guard-helper.py"
 X_GUARD_EXT_DIR = APP_DIR / "miqat-guard-extension"
+X_GUARD_EXT_VERSION = "2.1.0"
 X_GUARD_MODES: tuple[str, ...] = ("hide_post", "replace_badge")
+SHORTS_PLATFORMS: tuple[str, ...] = (
+    "youtube_shorts",
+    "instagram_reels",
+    "tiktok",
+    "facebook_reels",
+)
 
 HOSTS_START_MARKER = "# MIQAT-BLOCK-START"
 HOSTS_END_MARKER = "# MIQAT-BLOCK-END"
@@ -292,10 +299,24 @@ def ensure_guard_config(data: dict) -> bool:
         "calm_gate_enabled": True,
         "calm_gate_levels": 5,
         "urges_defeated": 0,
+        "shorts_block_during_focus": True,
+        "shorts_block_before_prayer": True,
+        "shorts_usage_today": {
+            "date": "",
+            "youtube_shorts": 0,
+            "instagram_reels": 0,
+            "tiktok": 0,
+            "facebook_reels": 0,
+        },
     }
     for key, val in defaults.items():
         if key not in cfg:
-            cfg[key] = list(val) if isinstance(val, list) else val
+            if isinstance(val, list):
+                cfg[key] = list(val)
+            elif isinstance(val, dict):
+                cfg[key] = dict(val)
+            else:
+                cfg[key] = val
             modified = True
 
     legacy_guard = data.get("guard")
@@ -320,10 +341,38 @@ def ensure_guard_config(data: dict) -> bool:
         if not isinstance(cfg.get(list_key), list):
             cfg[list_key] = []
             modified = True
-    for bool_key in ("hosts_enabled", "kwin_guard_enabled", "doh_warn_enabled", "calm_gate_enabled"):
+    for bool_key in (
+        "hosts_enabled",
+        "kwin_guard_enabled",
+        "doh_warn_enabled",
+        "calm_gate_enabled",
+        "shorts_block_during_focus",
+        "shorts_block_before_prayer",
+    ):
         if not isinstance(cfg.get(bool_key), bool):
             cfg[bool_key] = bool(defaults[bool_key])
             modified = True
+    usage_today = cfg.get("shorts_usage_today")
+    if not isinstance(usage_today, dict):
+        cfg["shorts_usage_today"] = dict(defaults["shorts_usage_today"])
+        modified = True
+    else:
+        raw_date = usage_today.get("date")
+        if not isinstance(raw_date, str):
+            usage_today["date"] = ""
+            modified = True
+        for plat in SHORTS_PLATFORMS:
+            raw_val = usage_today.get(plat, 0)
+            if isinstance(raw_val, bool):
+                sec_val = 0
+            else:
+                try:
+                    sec_val = max(0, int(raw_val))
+                except (TypeError, ValueError):
+                    sec_val = 0
+            if usage_today.get(plat) != sec_val or isinstance(raw_val, bool):
+                usage_today[plat] = sec_val
+                modified = True
     try:
         lvl = int(cfg.get("calm_gate_levels", 5))
     except (TypeError, ValueError):
@@ -973,6 +1022,7 @@ X_GUARD_REQUIRED_FILES: tuple[str, ...] = (
     "manifest.json",
     "background.js",
     "content.js",
+    "shorts_regulator.js",
     "popup.html",
     "popup.css",
     "popup.js",
@@ -982,6 +1032,9 @@ X_GUARD_REQUIRED_FILES: tuple[str, ...] = (
     "focus_blocked.html",
     "focus_blocked.css",
     "focus_blocked.js",
+    "shorts_blocked.html",
+    "shorts_blocked.css",
+    "shorts_blocked.js",
     "icons/icon16.png",
     "icons/icon48.png",
     "icons/icon128.png",
@@ -998,7 +1051,7 @@ def build_x_guard_manifest() -> dict:
     return {
         "manifest_version": 3,
         "name": "Miqat Guard — X Sensitive Media Blocker & Calm Gate",
-        "version": "2.0.0",
+        "version": X_GUARD_EXT_VERSION,
         "description": (
             "Blocks sensitive/adult media warnings and 'Show' buttons on X (Twitter), "
             "adds a toolbar popup and Web Audio Calm Gate cool-down challenge before "
@@ -1024,7 +1077,21 @@ def build_x_guard_manifest() -> dict:
                 "js": ["content.js"],
                 "run_at": "document_start",
                 "all_frames": False,
-            }
+            },
+            {
+                "matches": [
+                    "https://www.youtube.com/*",
+                    "https://m.youtube.com/*",
+                    "https://www.instagram.com/*",
+                    "https://www.tiktok.com/*",
+                    "https://m.tiktok.com/*",
+                    "https://www.facebook.com/*",
+                    "https://m.facebook.com/*",
+                ],
+                "js": ["shorts_regulator.js"],
+                "run_at": "document_start",
+                "all_frames": False,
+            },
         ],
         "browser_specific_settings": {
             "gecko": {
@@ -1054,6 +1121,22 @@ const DEFAULT_STATE = {{
   bridgePort: 48731,
   desktopStatus: null,
   desktopConnected: false,
+  pendingUpdateVersion: "",
+  shortsConfig: {{
+    youtube_shorts: "hide",
+    instagram_reels: "hide",
+    tiktok: "hide",
+    facebook_reels: "hide",
+    dailyBudgetMin: 15,
+  }},
+  shortsUsage: {{
+    date: "",
+    youtube_shorts: 0,
+    instagram_reels: 0,
+    tiktok: 0,
+    facebook_reels: 0,
+    bonusMin: 0,
+  }},
 }};
 
 const RESUME_ALARM = "resume_x_guard";
@@ -1061,6 +1144,8 @@ const BRIDGE_ALARM = "bridge_poll_x_guard";
 let pollTimer = null;
 let tabListenersAttached = false;
 let currentDesktopStatus = null;
+let lastShortsSyncTs = 0;
+let shortsSyncInFlight = false;
 
 function ensureDefaultsAndResume() {{
   chrome.storage.local.get(Object.keys(DEFAULT_STATE), (items) => {{
@@ -1218,6 +1303,7 @@ function isIgnoredSpecialUrl(rawUrl) {{
     low.startsWith("edge:") ||
     low.indexOf("newtab") !== -1 ||
     low.indexOf("focus_blocked.html") !== -1 ||
+    low.indexOf("shorts_blocked.html") !== -1 ||
     low.indexOf("calm_gate.html") !== -1
   ) {{
     return true;
@@ -1306,7 +1392,114 @@ function ensureTabListeners() {{
     if (chrome.tabs.onActivated && chrome.tabs.onActivated.addListener) {{
       chrome.tabs.onActivated.addListener(handleTabActivated);
     }}
+    if (chrome.tabs.onRemoved && chrome.tabs.onRemoved.addListener) {{
+      chrome.tabs.onRemoved.addListener(() => maybeApplyPendingUpdate(false));
+    }}
     tabListenersAttached = true;
+  }});
+}}
+
+function isCalmGateOpen(callback) {{
+  if (!chrome.permissions || !chrome.permissions.contains || !chrome.tabs || !chrome.tabs.query) {{
+    callback(null);
+    return;
+  }}
+  chrome.permissions.contains({{ permissions: ["tabs"] }}, (granted) => {{
+    if (!granted) {{
+      callback(null);
+      return;
+    }}
+    try {{
+      const pattern = chrome.runtime.getURL("calm_gate.html*");
+      chrome.tabs.query({{ url: pattern }}, (tabs) => {{
+        if (chrome.runtime.lastError) {{
+          callback(null);
+          return;
+        }}
+        callback(Array.isArray(tabs) && tabs.length > 0);
+      }});
+    }} catch (_err) {{
+      callback(null);
+    }}
+  }});
+}}
+
+function maybeApplyPendingUpdate(forceCheckWithoutTabs) {{
+  chrome.storage.local.get(["pendingUpdateVersion"], (items) => {{
+    const pending = String((items && items.pendingUpdateVersion) || "").trim();
+    if (!pending) return;
+    isCalmGateOpen((openState) => {{
+      if (openState === false || (forceCheckWithoutTabs && openState !== true)) {{
+        chrome.storage.local.set({{ pendingUpdateVersion: "" }}, () => {{
+          if (chrome.runtime && chrome.runtime.reload) {{
+            chrome.runtime.reload();
+          }}
+        }});
+      }}
+    }});
+  }});
+}}
+
+if (chrome.runtime.onUpdateAvailable && chrome.runtime.onUpdateAvailable.addListener) {{
+  chrome.runtime.onUpdateAvailable.addListener((details) => {{
+    const nextVer = String((details && details.version) || "").trim();
+    chrome.storage.local.set({{ pendingUpdateVersion: nextVer }}, () => {{
+      maybeApplyPendingUpdate(false);
+    }});
+  }});
+}}
+
+function syncShortsUsageToDesktopBridge(usage) {{
+  if (!usage || typeof usage !== "object") return;
+  const now = Date.now();
+  if (shortsSyncInFlight || now < lastShortsSyncTs + 5000) return;
+
+  chrome.storage.local.get(["bridgeConnected", "bridgeToken", "bridgePort"], (items) => {{
+    const connected = Boolean(items && items.bridgeConnected);
+    const token = String((items && items.bridgeToken) || "").trim();
+    const port = Number((items && items.bridgePort) || 48731) || 48731;
+    if (!connected || !token) return;
+
+    const payload = {{
+      date: String(usage.date || "").slice(0, 32),
+      youtube_shorts: Math.max(0, Math.floor(Number(usage.youtube_shorts || 0) || 0)),
+      instagram_reels: Math.max(0, Math.floor(Number(usage.instagram_reels || 0) || 0)),
+      tiktok: Math.max(0, Math.floor(Number(usage.tiktok || 0) || 0)),
+      facebook_reels: Math.max(0, Math.floor(Number(usage.facebook_reels || 0) || 0)),
+    }};
+
+    lastShortsSyncTs = Date.now();
+    shortsSyncInFlight = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
+    fetch("http://127.0.0.1:" + port + "/api/v1/shorts-usage", {{
+      method: "POST",
+      headers: {{
+        "X-Bridge-Token": token,
+        "Content-Type": "application/json",
+      }},
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    }})
+      .catch(() => {{
+        // Back off silently on error so offline desktop never spams
+        lastShortsSyncTs = Date.now() + 20000;
+      }})
+      .finally(() => {{
+        clearTimeout(timeoutId);
+        shortsSyncInFlight = false;
+      }});
+  }});
+}}
+
+if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {{
+  chrome.runtime.onMessage.addListener((msg) => {{
+    if (!msg) return;
+    if (msg.type === "miqat_calm_gate_closed") {{
+      setTimeout(() => maybeApplyPendingUpdate(true), 150);
+    }} else if (msg.type === "miqat_shorts_usage_sync" && msg.usage) {{
+      syncShortsUsageToDesktopBridge(msg.usage);
+    }}
   }});
 }}
 
@@ -1329,6 +1522,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {{
 }});
 
 chrome.runtime.onInstalled.addListener(() => {{
+  chrome.storage.local.set({{ pendingUpdateVersion: "" }});
   ensureDefaultsAndResume();
   ensureBridgeAlarm();
 }});
@@ -1689,6 +1883,11 @@ def build_x_guard_popup_html() -> str:
       <span id="urgesBadge" class="badge">Urges: 0</span>
     </header>
 
+    <div id="updatePill" class="update-pill" hidden>
+      <span id="updateText" class="update-text"></span>
+      <button id="updateBtn" class="btn-update" type="button">↻ Apply Update</button>
+    </div>
+
     <section id="statusCard" class="card status-active">
       <div id="statusLabel" class="status-title">Protection Active</div>
       <div id="statusSub" class="status-sub">Sensitive media warnings are locked</div>
@@ -1737,6 +1936,59 @@ def build_x_guard_popup_html() -> str:
         <option value="6">6 Levels</option>
         <option value="7">7 Levels (Deep Reset)</option>
       </select>
+    </section>
+
+    <section class="card shorts-card">
+      <div class="shorts-hdr">
+        <span class="shorts-title">Short-Form Regulator</span>
+        <span id="shortsUsageBadge" class="shorts-badge">00:00 / 15:00</span>
+      </div>
+      <div class="shorts-row shorts-row-budget">
+        <label class="shorts-lbl" for="shortsBudgetSelect">Daily Budget</label>
+        <select id="shortsBudgetSelect" class="control control-sm">
+          <option value="5">5 min</option>
+          <option value="10">10 min</option>
+          <option value="15">15 min</option>
+          <option value="20">20 min</option>
+          <option value="30">30 min</option>
+          <option value="45">45 min</option>
+          <option value="60">60 min</option>
+        </select>
+      </div>
+      <div class="shorts-grid">
+        <div class="shorts-row">
+          <label class="shorts-lbl" for="shortsYtSelect">YouTube Shorts</label>
+          <select id="shortsYtSelect" class="control control-sm">
+            <option value="hide">Hide</option>
+            <option value="budget">Budget</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <div class="shorts-row">
+          <label class="shorts-lbl" for="shortsIgSelect">Instagram Reels</label>
+          <select id="shortsIgSelect" class="control control-sm">
+            <option value="hide">Hide</option>
+            <option value="budget">Budget</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <div class="shorts-row">
+          <label class="shorts-lbl" for="shortsTtSelect">TikTok</label>
+          <select id="shortsTtSelect" class="control control-sm">
+            <option value="hide">Hide</option>
+            <option value="budget">Budget</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <div class="shorts-row">
+          <label class="shorts-lbl" for="shortsFbSelect">Facebook Reels</label>
+          <select id="shortsFbSelect" class="control control-sm">
+            <option value="hide">Hide</option>
+            <option value="budget">Budget</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+      </div>
     </section>
 
     <div class="actions">
@@ -1802,6 +2054,43 @@ body {
   padding: 2px 8px;
   font-size: 11px;
   font-weight: 700;
+}
+
+.update-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #0c2c38;
+  border: 1px solid #14b8a6;
+  border-radius: 9px;
+  padding: 6px 9px;
+}
+
+.update-pill[hidden] {
+  display: none;
+}
+
+.update-text {
+  font-size: 11px;
+  font-weight: 700;
+  color: #99f6e4;
+}
+
+.btn-update {
+  background: #14b8a6;
+  color: #062229;
+  border: none;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-update:hover {
+  background: #2dd4bf;
 }
 
 .card {
@@ -1988,6 +2277,73 @@ body {
   border-color: #38bdf8;
 }
 
+.control-sm {
+  width: 96px;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.shorts-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shorts-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shorts-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #cbd5e1;
+}
+
+.shorts-badge {
+  background: #102a36;
+  color: #99f6e4;
+  border: 1px solid #14b8a6;
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.shorts-badge.warn {
+  background: #332109;
+  color: #fde68a;
+  border-color: #f59e0b;
+}
+
+.shorts-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.shorts-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shorts-row-budget {
+  padding-bottom: 5px;
+  border-bottom: 1px solid #223047;
+}
+
+.shorts-lbl {
+  font-size: 11.5px;
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
 .actions {
   display: flex;
   flex-direction: column;
@@ -2099,6 +2455,9 @@ def build_x_guard_popup_js() -> str:
   const statusLabel = document.getElementById("statusLabel");
   const statusSub = document.getElementById("statusSub");
   const urgesBadge = document.getElementById("urgesBadge");
+  const updatePill = document.getElementById("updatePill");
+  const updateText = document.getElementById("updateText");
+  const updateBtn = document.getElementById("updateBtn");
   const strictBanner = document.getElementById("strictBanner");
   const bridgeBadge = document.getElementById("bridgeBadge");
   const syncLive = document.getElementById("syncLive");
@@ -2113,9 +2472,40 @@ def build_x_guard_popup_js() -> str:
   const bridgeMsg = document.getElementById("bridgeMsg");
   const modeSelect = document.getElementById("modeSelect");
   const levelsSelect = document.getElementById("levelsSelect");
+  const shortsUsageBadge = document.getElementById("shortsUsageBadge");
+  const shortsBudgetSelect = document.getElementById("shortsBudgetSelect");
+  const shortsSelects = {
+    youtube_shorts: document.getElementById("shortsYtSelect"),
+    instagram_reels: document.getElementById("shortsIgSelect"),
+    tiktok: document.getElementById("shortsTtSelect"),
+    facebook_reels: document.getElementById("shortsFbSelect"),
+  };
   const toggleBtn = document.getElementById("toggleBtn");
   const previewBtn = document.getElementById("previewBtn");
   const notice = document.getElementById("notice");
+
+  const SHORTS_PLATFORM_LABELS = {
+    youtube_shorts: "YouTube Shorts",
+    instagram_reels: "Instagram Reels",
+    tiktok: "TikTok",
+    facebook_reels: "Facebook Reels",
+  };
+  const SHORTS_MODE_RANK = { off: 0, budget: 1, hide: 2 };
+  const DEFAULT_SHORTS_CONFIG = {
+    youtube_shorts: "hide",
+    instagram_reels: "hide",
+    tiktok: "hide",
+    facebook_reels: "hide",
+    dailyBudgetMin: 15,
+  };
+  const DEFAULT_SHORTS_USAGE = {
+    date: "",
+    youtube_shorts: 0,
+    instagram_reels: 0,
+    tiktok: 0,
+    facebook_reels: 0,
+    bonusMin: 0,
+  };
 
   const STORAGE_KEYS = [
     "enabled",
@@ -2128,6 +2518,9 @@ def build_x_guard_popup_js() -> str:
     "bridgePort",
     "desktopStatus",
     "desktopConnected",
+    "pendingUpdateVersion",
+    "shortsConfig",
+    "shortsUsage",
   ];
 
   let state = {
@@ -2141,7 +2534,134 @@ def build_x_guard_popup_js() -> str:
     bridgePort: 48731,
     desktopStatus: null,
     desktopConnected: false,
+    pendingUpdateVersion: "",
+    shortsConfig: Object.assign({}, DEFAULT_SHORTS_CONFIG),
+    shortsUsage: Object.assign({}, DEFAULT_SHORTS_USAGE),
   };
+
+  function todayKey() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + day;
+  }
+
+  function normalizeShortsConfig(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const out = Object.assign({}, DEFAULT_SHORTS_CONFIG);
+    Object.keys(SHORTS_PLATFORM_LABELS).forEach((k) => {
+      const v = src[k];
+      if (v === "hide" || v === "budget" || v === "off") out[k] = v;
+    });
+    const b = Number(src.dailyBudgetMin);
+    out.dailyBudgetMin = Number.isFinite(b) && b >= 5 && b <= 60 ? Math.round(b) : 15;
+    return out;
+  }
+
+  function normalizeShortsUsage(raw) {
+    const today = todayKey();
+    const src = raw && typeof raw === "object" ? raw : {};
+    if (src.date !== today) {
+      return Object.assign({}, DEFAULT_SHORTS_USAGE, { date: today });
+    }
+    return {
+      date: today,
+      youtube_shorts: Math.max(0, Math.floor(Number(src.youtube_shorts || 0) || 0)),
+      instagram_reels: Math.max(0, Math.floor(Number(src.instagram_reels || 0) || 0)),
+      tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
+      facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
+      bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
+    };
+  }
+
+  function formatMMSS(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const mm = String(Math.floor(s / 60)).padStart(2, "0");
+    const ss = String(s % 60).padStart(2, "0");
+    return mm + ":" + ss;
+  }
+
+  function renderShortsSection(lock) {
+    if (!shortsBudgetSelect || !shortsUsageBadge) return;
+    const sc = normalizeShortsConfig(state.shortsConfig);
+    const su = normalizeShortsUsage(state.shortsUsage);
+    const usedSec = su.youtube_shorts + su.instagram_reels + su.tiktok + su.facebook_reels;
+    const totalBudgetSec = (sc.dailyBudgetMin + su.bonusMin) * 60;
+    const leftSec = Math.max(0, totalBudgetSec - usedSec);
+
+    shortsUsageBadge.textContent = formatMMSS(usedSec) + " used • " + formatMMSS(leftSec) + " left";
+    if (totalBudgetSec > 0 && usedSec / totalBudgetSec >= 0.8) {
+      shortsUsageBadge.className = "shorts-badge warn";
+    } else {
+      shortsUsageBadge.className = "shorts-badge";
+    }
+
+    shortsBudgetSelect.value = String(sc.dailyBudgetMin);
+    Array.from(shortsBudgetSelect.options).forEach((opt) => {
+      const val = Number(opt.value || 15);
+      opt.disabled = lock.locked && val > sc.dailyBudgetMin;
+    });
+
+    Object.keys(shortsSelects).forEach((key) => {
+      const sel = shortsSelects[key];
+      if (!sel) return;
+      const cur = sc[key] || "hide";
+      sel.value = cur;
+      const curRank = SHORTS_MODE_RANK[cur] !== undefined ? SHORTS_MODE_RANK[cur] : 2;
+      Array.from(sel.options).forEach((opt) => {
+        const optRank = SHORTS_MODE_RANK[opt.value] !== undefined ? SHORTS_MODE_RANK[opt.value] : 2;
+        opt.disabled = lock.locked && optRank < curRank;
+      });
+    });
+  }
+
+  function parseSemverParts(ver) {
+    const clean = String(ver || "").trim().replace(/^v/i, "").split("-", 1)[0];
+    if (!clean) return [0, 0, 0];
+    const parts = clean.split(".").map((p) => {
+      const n = parseInt(p, 10);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    });
+    while (parts.length < 3) parts.push(0);
+    return parts;
+  }
+
+  function isNewerVersion(candidate, current) {
+    const a = parseSemverParts(candidate);
+    const b = parseSemverParts(current);
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i += 1) {
+      const av = a[i] || 0;
+      const bv = b[i] || 0;
+      if (av !== bv) return av > bv;
+    }
+    return false;
+  }
+
+  function renderUpdatePill() {
+    if (!updatePill || !updateText || !updateBtn) return;
+    const manifest = chrome.runtime && chrome.runtime.getManifest ? chrome.runtime.getManifest() : null;
+    const currentVer = String((manifest && manifest.version) || "0.0.0").trim();
+    const pendingVer = String(state.pendingUpdateVersion || "").trim();
+    const desktopExtVer = String(
+      (state.bridgeConnected && state.desktopConnected && state.desktopStatus && state.desktopStatus.extension_version) || ""
+    ).trim();
+
+    if (pendingVer) {
+      updateText.textContent = "Update ready";
+      updateBtn.textContent = "↻ Apply v" + pendingVer + " Update";
+      updatePill.hidden = false;
+      return;
+    }
+    if (desktopExtVer && isNewerVersion(desktopExtVer, currentVer)) {
+      updateText.textContent = "Desktop synced v" + desktopExtVer;
+      updateBtn.textContent = "↻ Reload Extension for v" + desktopExtVer;
+      updatePill.hidden = false;
+      return;
+    }
+    updatePill.hidden = true;
+  }
 
   function isActiveNow() {
     if (state.pausedUntil > 0 && Date.now() >= state.pausedUntil) {
@@ -2318,6 +2838,8 @@ def build_x_guard_popup_js() -> str:
       toggleBtn.disabled = false;
     }
 
+    renderShortsSection(lock);
+    renderUpdatePill();
     renderDesktopSync();
   }
 
@@ -2341,6 +2863,9 @@ def build_x_guard_popup_js() -> str:
         bridgePort: Number(items.bridgePort || 48731) || 48731,
         desktopStatus: items.desktopStatus || null,
         desktopConnected: Boolean(items.desktopConnected),
+        pendingUpdateVersion: String(items.pendingUpdateVersion || "").trim(),
+        shortsConfig: normalizeShortsConfig(items.shortsConfig),
+        shortsUsage: normalizeShortsUsage(items.shortsUsage),
       };
       render();
     });
@@ -2508,6 +3033,71 @@ def build_x_guard_popup_js() -> str:
     openCalmGate({ action: "levels", value: String(nextLevels) });
   });
 
+  if (shortsBudgetSelect) {
+    shortsBudgetSelect.addEventListener("change", () => {
+      const sc = normalizeShortsConfig(state.shortsConfig);
+      const nextBudget = Math.max(5, Math.min(60, Number(shortsBudgetSelect.value || 15)));
+      if (nextBudget === sc.dailyBudgetMin) return;
+
+      // Lowering daily budget tightens protection immediately
+      if (nextBudget < sc.dailyBudgetMin) {
+        sc.dailyBudgetMin = nextBudget;
+        state.shortsConfig = sc;
+        chrome.storage.local.set({ shortsConfig: sc }, () => {
+          render();
+          showNotice("Short-form daily budget set to " + nextBudget + " min.");
+        });
+        return;
+      }
+
+      const lock = getStrictLock();
+      if (lock.locked) {
+        shortsBudgetSelect.value = String(sc.dailyBudgetMin);
+        showNotice(strictLockMessage(lock.untilEpoch));
+        return;
+      }
+
+      shortsBudgetSelect.value = String(sc.dailyBudgetMin);
+      openCalmGate({ action: "shorts_budget", value: String(nextBudget) });
+    });
+  }
+
+  Object.keys(shortsSelects).forEach((platformKey) => {
+    const sel = shortsSelects[platformKey];
+    if (!sel) return;
+    sel.addEventListener("change", () => {
+      const sc = normalizeShortsConfig(state.shortsConfig);
+      const curMode = sc[platformKey] || "hide";
+      const nextMode = sel.value;
+      if (nextMode === curMode) return;
+      if (nextMode !== "hide" && nextMode !== "budget" && nextMode !== "off") return;
+
+      const curRank = SHORTS_MODE_RANK[curMode] !== undefined ? SHORTS_MODE_RANK[curMode] : 2;
+      const nextRank = SHORTS_MODE_RANK[nextMode] !== undefined ? SHORTS_MODE_RANK[nextMode] : 2;
+
+      // Tightening (off -> budget -> hide) applies immediately
+      if (nextRank > curRank) {
+        sc[platformKey] = nextMode;
+        state.shortsConfig = sc;
+        chrome.storage.local.set({ shortsConfig: sc }, () => {
+          render();
+          showNotice((SHORTS_PLATFORM_LABELS[platformKey] || platformKey) + " set to " + nextMode + ".");
+        });
+        return;
+      }
+
+      const lock = getStrictLock();
+      if (lock.locked) {
+        sel.value = curMode;
+        showNotice(strictLockMessage(lock.untilEpoch));
+        return;
+      }
+
+      sel.value = curMode;
+      openCalmGate({ action: "shorts_mode", platform: platformKey, value: nextMode });
+    });
+  });
+
   toggleBtn.addEventListener("click", () => {
     if (!isActiveNow()) {
       chrome.alarms.clear("resume_x_guard");
@@ -2526,6 +3116,17 @@ def build_x_guard_popup_js() -> str:
     }
     openCalmGate({ action: "pause" });
   });
+
+  if (updateBtn) {
+    updateBtn.addEventListener("click", () => {
+      updateBtn.disabled = true;
+      chrome.storage.local.set({ pendingUpdateVersion: "" }, () => {
+        if (chrome.runtime && chrome.runtime.reload) {
+          chrome.runtime.reload();
+        }
+      });
+    });
+  }
 
   previewBtn.addEventListener("click", () => {
     openCalmGate({ action: "preview" });
@@ -2916,6 +3517,83 @@ def build_x_guard_calm_gate_js() -> str:
   const params = new URLSearchParams(window.location.search);
   const ACTION = params.get("action") || "pause";
   const VALUE = params.get("value") || "";
+  const PLATFORM = params.get("platform") || "";
+  const MINUTES = Math.max(1, Math.min(60, Math.floor(Number(params.get("minutes") || 10) || 10)));
+
+  const SHORTS_PLATFORM_LABELS = {
+    youtube_shorts: "YouTube Shorts",
+    instagram_reels: "Instagram Reels",
+    tiktok: "TikTok",
+    facebook_reels: "Facebook Reels",
+  };
+  const SHORTS_MODE_LABELS = {
+    hide: "Hide",
+    budget: "Budget",
+    off: "Off",
+  };
+  const DEFAULT_SHORTS_CONFIG = {
+    youtube_shorts: "hide",
+    instagram_reels: "hide",
+    tiktok: "hide",
+    facebook_reels: "hide",
+    dailyBudgetMin: 15,
+  };
+  const DEFAULT_SHORTS_USAGE = {
+    date: "",
+    youtube_shorts: 0,
+    instagram_reels: 0,
+    tiktok: 0,
+    facebook_reels: 0,
+    bonusMin: 0,
+  };
+
+  function isShortsAction() {
+    return ACTION === "shorts_mode" || ACTION === "shorts_budget" || ACTION === "shorts_extend";
+  }
+
+  function isChangeAction() {
+    return ACTION === "mode" || ACTION === "levels" || isShortsAction();
+  }
+
+  function todayKey() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + day;
+  }
+
+  function isCurfewBlockingExtend() {
+    if (ACTION !== "shorts_extend" || !desktopStatus) return false;
+    const sp = desktopStatus.shorts_policy || {};
+    const focusCurfew = Boolean(
+      desktopStatus.focus_lock &&
+        desktopStatus.focus_lock.active === true &&
+        sp.block_during_focus !== false
+    );
+    const prayerCurfew = Boolean(
+      desktopStatus.prayer_curfew_active === true &&
+        sp.block_before_prayer !== false
+    );
+    return focusCurfew || prayerCurfew;
+  }
+
+  function getApplyActionLabel() {
+    if (ACTION === "mode") return "Apply Shield Badge Mode";
+    if (ACTION === "levels") return "Set Calm Gate to " + VALUE + " Levels";
+    if (ACTION === "shorts_mode") {
+      const pName = SHORTS_PLATFORM_LABELS[PLATFORM] || PLATFORM || "Platform";
+      const mName = SHORTS_MODE_LABELS[VALUE] || VALUE || "Budget";
+      return "Set " + pName + " to " + mName;
+    }
+    if (ACTION === "shorts_budget") {
+      return "Set Daily Budget to " + VALUE + " min";
+    }
+    if (ACTION === "shorts_extend") {
+      return "Add +" + MINUTES + " min Extension";
+    }
+    return "Apply Requested Change";
+  }
 
   const PAD_FREQS = [261.63, 293.66, 329.63, 392.00, 440.00];
   const INHALE_SEC = 4.0;
@@ -3257,24 +3935,28 @@ def build_x_guard_calm_gate_js() -> str:
 
   function updateStrictBannerAndButtons() {
     const lock = getStrictLock();
-    if (lock.locked && ACTION !== "preview") {
-      const msg = "🔒 Locked by Desktop Strict Cooldown until " + formatHHMM(lock.untilEpoch);
+    const curfewBlocked = isCurfewBlockingExtend();
+    if ((lock.locked || curfewBlocked) && ACTION !== "preview") {
+      const msg = lock.locked
+        ? "🔒 Locked by Desktop Strict Cooldown until " + formatHHMM(lock.untilEpoch)
+        : "🔒 Short-form extensions are disabled during active Focus or Pre-Prayer curfew.";
       if (strictBanner) {
         strictBanner.textContent = msg;
         strictBanner.hidden = false;
       }
       if (currentStage === "done") {
+        const lockLabel = lock.locked ? "🔒 Locked (Strict Cooldown)" : "🔒 Locked (Curfew Active)";
         unlockPauseBtn.disabled = true;
-        unlockPauseBtn.textContent = "🔒 Locked (Strict Cooldown)";
+        unlockPauseBtn.textContent = lockLabel;
         if (!applyChangeBtn.hidden) {
           applyChangeBtn.disabled = true;
-          applyChangeBtn.textContent = "🔒 Locked (Strict Cooldown)";
+          applyChangeBtn.textContent = lockLabel;
         }
       }
     } else if (strictBanner) {
       strictBanner.hidden = true;
     }
-    return lock;
+    return { locked: lock.locked || curfewBlocked, untilEpoch: lock.untilEpoch };
   }
 
   // Stage 3: Self-Control Checkpoint
@@ -3286,27 +3968,36 @@ def build_x_guard_calm_gate_js() -> str:
     const lock = updateStrictBannerAndButtons();
     if (lock.locked && ACTION !== "preview") {
       clearInterval(checkpointTimer);
-      applyChangeBtn.hidden = ACTION !== "mode" && ACTION !== "levels";
+      const showApply = isChangeAction();
+      applyChangeBtn.hidden = !showApply;
+      unlockPauseBtn.hidden = isShortsAction();
       unlockPauseBtn.disabled = true;
       applyChangeBtn.disabled = true;
-      unlockPauseBtn.textContent = "🔒 Locked (Strict Cooldown)";
+      const lockLabel = isCurfewBlockingExtend()
+        ? "🔒 Locked (Curfew Active)"
+        : "🔒 Locked (Strict Cooldown)";
+      unlockPauseBtn.textContent = lockLabel;
       if (!applyChangeBtn.hidden) {
-        applyChangeBtn.textContent = "🔒 Locked (Strict Cooldown)";
+        applyChangeBtn.textContent = lockLabel;
       }
       return;
     }
 
     if (ACTION === "preview") {
+      unlockPauseBtn.hidden = false;
       unlockPauseBtn.textContent = "Close Preview (" + checkpointLeft + "s)";
       applyChangeBtn.hidden = true;
-    } else if (ACTION === "mode" || ACTION === "levels") {
+    } else if (isShortsAction()) {
+      unlockPauseBtn.hidden = true;
+      applyChangeBtn.hidden = false;
+      applyChangeBtn.textContent = getApplyActionLabel() + " (" + checkpointLeft + "s)";
+    } else if (isChangeAction()) {
+      unlockPauseBtn.hidden = false;
       unlockPauseBtn.textContent = "Pause Guard for 15 min (" + checkpointLeft + "s)";
       applyChangeBtn.hidden = false;
-      applyChangeBtn.textContent =
-        ACTION === "mode"
-          ? "Apply Shield Badge Mode (" + checkpointLeft + "s)"
-          : "Set Calm Gate to " + VALUE + " Levels (" + checkpointLeft + "s)";
+      applyChangeBtn.textContent = getApplyActionLabel() + " (" + checkpointLeft + "s)";
     } else {
+      unlockPauseBtn.hidden = false;
       unlockPauseBtn.textContent = "Pause Guard for 15 min (" + checkpointLeft + "s)";
       applyChangeBtn.hidden = true;
     }
@@ -3329,27 +4020,51 @@ def build_x_guard_calm_gate_js() -> str:
         applyChangeBtn.disabled = false;
         unlockPauseBtn.textContent =
           ACTION === "preview" ? "Close Preview" : "Pause Guard for 15 min";
-        applyChangeBtn.textContent =
-          ACTION === "mode"
-            ? "Apply Shield Badge Mode"
-            : "Set Calm Gate to " + VALUE + " Levels";
+        applyChangeBtn.textContent = getApplyActionLabel();
       } else if (ACTION === "preview") {
         unlockPauseBtn.textContent = "Close Preview (" + checkpointLeft + "s)";
       } else {
         unlockPauseBtn.textContent = "Pause Guard for 15 min (" + checkpointLeft + "s)";
         if (!applyChangeBtn.hidden) {
-          applyChangeBtn.textContent =
-            ACTION === "mode"
-              ? "Apply Shield Badge Mode (" + checkpointLeft + "s)"
-              : "Set Calm Gate to " + VALUE + " Levels (" + checkpointLeft + "s)";
+          applyChangeBtn.textContent = getApplyActionLabel() + " (" + checkpointLeft + "s)";
         }
       }
     }, 1000);
   }
 
-  function closeTab() {
-    window.close();
+  function notifyCalmGateClosed() {
+    try {
+      if (chrome.runtime && chrome.runtime.sendMessage) {
+        chrome.runtime.sendMessage({ type: "miqat_calm_gate_closed" });
+      }
+    } catch (_err) {
+      // Ignore if background worker is unavailable
+    }
   }
+
+  function closeTab() {
+    notifyCalmGateClosed();
+    try {
+      chrome.storage.local.get(["pendingUpdateVersion"], (items) => {
+        const pending = String((items && items.pendingUpdateVersion) || "").trim();
+        if (pending) {
+          chrome.storage.local.set({ pendingUpdateVersion: "" }, () => {
+            if (chrome.runtime && chrome.runtime.reload) {
+              chrome.runtime.reload();
+            } else {
+              window.close();
+            }
+          });
+          return;
+        }
+        window.close();
+      });
+    } catch (_err) {
+      window.close();
+    }
+  }
+
+  window.addEventListener("pagehide", notifyCalmGateClosed);
 
   function reportUrgeToDesktopBridge() {
     if (!bridgeConnected || !bridgeToken) {
@@ -3413,6 +4128,33 @@ def build_x_guard_calm_gate_js() -> str:
     } else if (ACTION === "levels") {
       const lvl = Math.max(3, Math.min(7, Number(VALUE || 5)));
       chrome.storage.local.set({ calmLevels: lvl }, closeTab);
+    } else if (
+      ACTION === "shorts_mode" &&
+      Object.prototype.hasOwnProperty.call(SHORTS_PLATFORM_LABELS, PLATFORM) &&
+      (VALUE === "hide" || VALUE === "budget" || VALUE === "off")
+    ) {
+      chrome.storage.local.get(["shortsConfig"], (items) => {
+        const cur = Object.assign({}, DEFAULT_SHORTS_CONFIG, items.shortsConfig || {});
+        cur[PLATFORM] = VALUE;
+        chrome.storage.local.set({ shortsConfig: cur }, closeTab);
+      });
+    } else if (ACTION === "shorts_budget") {
+      const budgetMin = Math.max(5, Math.min(60, Math.round(Number(VALUE || 15) || 15)));
+      chrome.storage.local.get(["shortsConfig"], (items) => {
+        const cur = Object.assign({}, DEFAULT_SHORTS_CONFIG, items.shortsConfig || {});
+        cur.dailyBudgetMin = budgetMin;
+        chrome.storage.local.set({ shortsConfig: cur }, closeTab);
+      });
+    } else if (ACTION === "shorts_extend") {
+      const today = todayKey();
+      chrome.storage.local.get(["shortsUsage"], (items) => {
+        const raw = items.shortsUsage && typeof items.shortsUsage === "object" ? items.shortsUsage : {};
+        const cur = raw.date === today
+          ? Object.assign({}, DEFAULT_SHORTS_USAGE, raw, { date: today })
+          : Object.assign({}, DEFAULT_SHORTS_USAGE, { date: today });
+        cur.bonusMin = Math.max(0, Math.floor(Number(cur.bonusMin || 0) || 0)) + MINUTES;
+        chrome.storage.local.set({ shortsUsage: cur }, closeTab);
+      });
     } else {
       closeTab();
     }
@@ -3437,6 +4179,14 @@ def build_x_guard_calm_gate_js() -> str:
     introDesc.textContent = "Before switching to Shield Badge mode, take two calm breaths and complete the color-and-sound echo.";
   } else if (ACTION === "levels") {
     introDesc.textContent = "Before lowering Calm Gate levels, take two calm breaths and complete the current echo.";
+  } else if (ACTION === "shorts_mode") {
+    const pName = SHORTS_PLATFORM_LABELS[PLATFORM] || PLATFORM || "Short-form video";
+    const mName = SHORTS_MODE_LABELS[VALUE] || VALUE || "Budget";
+    introDesc.textContent = "Before switching " + pName + " to " + mName + " mode, take two calm breaths and complete the echo.";
+  } else if (ACTION === "shorts_budget") {
+    introDesc.textContent = "Before raising your daily short-form budget to " + VALUE + " min, take two calm breaths and complete the echo.";
+  } else if (ACTION === "shorts_extend") {
+    introDesc.textContent = "Before adding a +" + MINUTES + " min short-form extension today, take two calm breaths and complete the echo.";
   } else if (ACTION === "preview") {
     introDesc.textContent = "Preview mode: experience the breathing anchor and color-and-sound echo without changing protection.";
   }
@@ -3820,6 +4570,901 @@ def build_x_guard_focus_blocked_js() -> str:
 """
 
 
+def build_x_guard_shorts_regulator_js() -> str:
+    """Return zero-dependency MV3 content script regulating Shorts, Reels, and TikTok."""
+    return r"""// Generated by Miqat Guard (Miqat Layer 3 — Short-Form Regulator)
+(function () {
+  "use strict";
+
+  const HOST = String(window.location.hostname || "").toLowerCase();
+  let PLATFORM = "";
+  if (HOST === "www.youtube.com" || HOST === "m.youtube.com" || HOST.endsWith(".youtube.com")) {
+    PLATFORM = "youtube_shorts";
+  } else if (HOST === "www.instagram.com" || HOST.endsWith(".instagram.com")) {
+    PLATFORM = "instagram_reels";
+  } else if (HOST === "www.tiktok.com" || HOST === "m.tiktok.com" || HOST.endsWith(".tiktok.com")) {
+    PLATFORM = "tiktok";
+  } else if (HOST === "www.facebook.com" || HOST === "m.facebook.com" || HOST.endsWith(".facebook.com")) {
+    PLATFORM = "facebook_reels";
+  }
+  if (!PLATFORM) return;
+
+  const DEFAULT_SHORTS_CONFIG = {
+    youtube_shorts: "hide",
+    instagram_reels: "hide",
+    tiktok: "hide",
+    facebook_reels: "hide",
+    dailyBudgetMin: 15,
+  };
+  const DEFAULT_SHORTS_USAGE = {
+    date: "",
+    youtube_shorts: 0,
+    instagram_reels: 0,
+    tiktok: 0,
+    facebook_reels: 0,
+    bonusMin: 0,
+  };
+  const HIDDEN_ATTR = "data-miqat-shorts-hidden";
+  const PREV_DISPLAY_ATTR = "data-miqat-prev-display";
+  const PILL_ID = "miqat-shorts-pill";
+
+  let shortsConfig = Object.assign({}, DEFAULT_SHORTS_CONFIG);
+  let shortsUsage = Object.assign({}, DEFAULT_SHORTS_USAGE);
+  let desktopStatus = null;
+  let storageReady = false;
+  let grayscaleApplied = false;
+  let redirecting = false;
+  let lastUrl = window.location.href;
+  let lastSyncSentTs = 0;
+  let tickTimer = null;
+  let scanScheduled = false;
+
+  function todayKey() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + day;
+  }
+
+  function normalizeConfig(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const out = Object.assign({}, DEFAULT_SHORTS_CONFIG);
+    ["youtube_shorts", "instagram_reels", "tiktok", "facebook_reels"].forEach((k) => {
+      if (src[k] === "hide" || src[k] === "budget" || src[k] === "off") out[k] = src[k];
+    });
+    const b = Number(src.dailyBudgetMin);
+    out.dailyBudgetMin = Number.isFinite(b) && b >= 5 && b <= 60 ? Math.round(b) : 15;
+    return out;
+  }
+
+  function normalizeUsage(raw) {
+    const today = todayKey();
+    const src = raw && typeof raw === "object" ? raw : {};
+    if (src.date !== today) {
+      return Object.assign({}, DEFAULT_SHORTS_USAGE, { date: today });
+    }
+    return {
+      date: today,
+      youtube_shorts: Math.max(0, Math.floor(Number(src.youtube_shorts || 0) || 0)),
+      instagram_reels: Math.max(0, Math.floor(Number(src.instagram_reels || 0) || 0)),
+      tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
+      facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
+      bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
+    };
+  }
+
+  function isBlockedPage() {
+    return String(window.location.href || "").indexOf("shorts_blocked.html") !== -1;
+  }
+
+  function isShortFormRoute() {
+    const path = String(window.location.pathname || "").toLowerCase();
+    if (PLATFORM === "tiktok") return true;
+    if (PLATFORM === "youtube_shorts") return /^\/shorts(\/|$)/.test(path);
+    if (PLATFORM === "instagram_reels") return /^\/reels?(\/|$)/.test(path);
+    if (PLATFORM === "facebook_reels") return /^\/reels?(\/|$)/.test(path);
+    return false;
+  }
+
+  function getActiveCurfewReason() {
+    if (!desktopStatus || typeof desktopStatus !== "object") return "";
+    const policy = desktopStatus.shorts_policy || {};
+    const focusActive =
+      desktopStatus.focus_lock && desktopStatus.focus_lock.active === true;
+    if (focusActive && policy.block_during_focus !== false) {
+      return "focus";
+    }
+    if (desktopStatus.prayer_curfew_active === true && policy.block_before_prayer !== false) {
+      return "prayer";
+    }
+    return "";
+  }
+
+  function totalUsedSec() {
+    return (
+      shortsUsage.youtube_shorts +
+      shortsUsage.instagram_reels +
+      shortsUsage.tiktok +
+      shortsUsage.facebook_reels
+    );
+  }
+
+  function totalBudgetSec() {
+    return (shortsConfig.dailyBudgetMin + shortsUsage.bonusMin) * 60;
+  }
+
+  function formatMMSS(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const mm = String(Math.floor(s / 60)).padStart(2, "0");
+    const ss = String(s % 60).padStart(2, "0");
+    return mm + ":" + ss;
+  }
+
+  function redirectToBlocked(reason) {
+    if (redirecting || isBlockedPage()) return;
+    redirecting = true;
+    try {
+      const url = chrome.runtime.getURL(
+        "shorts_blocked.html?platform=" +
+          encodeURIComponent(PLATFORM) +
+          "&reason=" +
+          encodeURIComponent(reason)
+      );
+      window.location.replace(url);
+    } catch (_err) {
+      redirecting = false;
+    }
+  }
+
+  function setGrayscale(on) {
+    const root = document.documentElement;
+    if (!root) return;
+    if (on) {
+      root.style.filter = "grayscale(85%)";
+      grayscaleApplied = true;
+    } else if (grayscaleApplied) {
+      root.style.removeProperty("filter");
+      grayscaleApplied = false;
+    }
+  }
+
+  function removePill() {
+    const existing = document.getElementById(PILL_ID);
+    if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+  }
+
+  function updatePill(leftSec, usedRatio) {
+    const root = document.body || document.documentElement;
+    if (!root) return;
+    let pill = document.getElementById(PILL_ID);
+    if (!pill) {
+      pill = document.createElement("div");
+      pill.id = PILL_ID;
+      pill.style.cssText = [
+        "position: fixed",
+        "right: 16px",
+        "bottom: 16px",
+        "z-index: 2147483647",
+        "padding: 6px 11px",
+        "border-radius: 999px",
+        "font-family: system-ui, -apple-system, sans-serif",
+        "font-size: 12px",
+        "font-weight: 700",
+        "font-variant-numeric: tabular-nums",
+        "pointer-events: none",
+        "user-select: none",
+        "box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35)",
+      ].join("; ");
+      root.appendChild(pill);
+    }
+    if (usedRatio >= 0.8) {
+      pill.style.background = "rgba(51, 33, 9, 0.94)";
+      pill.style.border = "1px solid #f59e0b";
+      pill.style.color = "#fde68a";
+    } else {
+      pill.style.background = "rgba(14, 19, 27, 0.92)";
+      pill.style.border = "1px solid #14b8a6";
+      pill.style.color = "#99f6e4";
+    }
+    pill.textContent = "⏱ " + formatMMSS(leftSec) + " left";
+  }
+
+  function hideElement(el) {
+    if (!el || el.nodeType !== 1 || el.getAttribute(HIDDEN_ATTR) === "1") return;
+    el.setAttribute(PREV_DISPLAY_ATTR, el.style.display || "");
+    el.setAttribute(HIDDEN_ATTR, "1");
+    el.style.setProperty("display", "none", "important");
+  }
+
+  function restoreHiddenElements() {
+    const nodes = document.querySelectorAll("[" + HIDDEN_ATTR + "='1']");
+    nodes.forEach((el) => {
+      const prev = el.getAttribute(PREV_DISPLAY_ATTR) || "";
+      if (prev) {
+        el.style.display = prev;
+      } else {
+        el.style.removeProperty("display");
+      }
+      el.removeAttribute(HIDDEN_ATTR);
+      el.removeAttribute(PREV_DISPLAY_ATTR);
+    });
+  }
+
+  function safeQueryAll(selector) {
+    try {
+      return document.querySelectorAll(selector);
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  function hideShortFormDom() {
+    if (PLATFORM === "youtube_shorts") {
+      const directSelectors = [
+        "ytd-reel-shelf-renderer",
+        "ytm-reel-shelf-renderer",
+        "ytd-rich-shelf-renderer[is-shorts]",
+        "ytd-rich-section-renderer:has(ytd-rich-shelf-renderer[is-shorts])",
+        "ytd-rich-section-renderer:has(ytd-reel-shelf-renderer)",
+        "ytd-guide-entry-renderer:has(a[title='Shorts'])",
+        "ytd-guide-entry-renderer:has(a[href^='/shorts'])",
+        "ytd-mini-guide-entry-renderer:has(a[href^='/shorts'])",
+        "ytm-pivot-bar-item-renderer:has(a[href^='/shorts'])",
+        "ytd-rich-item-renderer:has(a[href^='/shorts/'])",
+        "ytd-video-renderer:has(a[href^='/shorts/'])",
+        "ytd-grid-video-renderer:has(a[href^='/shorts/'])",
+        "ytm-video-with-context-renderer:has(a[href^='/shorts/'])",
+      ];
+      directSelectors.forEach((sel) => {
+        safeQueryAll(sel).forEach(hideElement);
+      });
+      safeQueryAll("a[href^='/shorts']").forEach((a) => {
+        const nav = a.closest(
+          "ytd-guide-entry-renderer, ytd-mini-guide-entry-renderer, ytm-pivot-bar-item-renderer"
+        );
+        if (nav) {
+          hideElement(nav);
+        }
+      });
+      safeQueryAll("yt-chip-cloud-chip-renderer").forEach((chip) => {
+        if (String(chip.textContent || "").trim().toLowerCase() === "shorts") {
+          hideElement(chip);
+        }
+      });
+    } else if (PLATFORM === "instagram_reels") {
+      safeQueryAll("a[href='/reels/'], a[href='/reels'], a[href^='/reels/']").forEach((a) => {
+        hideElement(a);
+      });
+      safeQueryAll("nav a[href^='/reel/'], [role='navigation'] a[href^='/reel/']").forEach((a) => {
+        hideElement(a);
+      });
+    } else if (PLATFORM === "facebook_reels") {
+      safeQueryAll(
+        "div[data-pagelet*='Reels' i], div[data-pagelet*='reel' i], div[aria-label*='Reels' i]"
+      ).forEach((el) => {
+        if (el.tagName !== "MAIN" && el.getAttribute("role") !== "main") {
+          hideElement(el);
+        }
+      });
+      safeQueryAll("[role='navigation'] a[href^='/reel'], [role='banner'] a[href^='/reel'], header a[href^='/reel']").forEach((a) => {
+        hideElement(a);
+      });
+    }
+  }
+
+  function saveUsageAndMaybeSync(forceSync) {
+    try {
+      chrome.storage.local.set({ shortsUsage });
+    } catch (_err) {
+      return;
+    }
+    const now = Date.now();
+    if (forceSync || now - lastSyncSentTs >= 10000) {
+      lastSyncSentTs = now;
+      try {
+        chrome.runtime.sendMessage({
+          type: "miqat_shorts_usage_sync",
+          usage: Object.assign({}, shortsUsage),
+        });
+      } catch (_err) {
+        // Ignore if background service worker is asleep
+      }
+    }
+  }
+
+  function enforceState() {
+    if (!storageReady || isBlockedPage()) return;
+
+    const today = todayKey();
+    if (shortsUsage.date !== today) {
+      shortsUsage = normalizeUsage({ date: today });
+      saveUsageAndMaybeSync(true);
+    }
+
+    const curfewReason = getActiveCurfewReason();
+    const mode = shortsConfig[PLATFORM] || "hide";
+    const onShortRoute = isShortFormRoute();
+
+    if (curfewReason) {
+      removePill();
+      setGrayscale(false);
+      hideShortFormDom();
+      if (onShortRoute) {
+        redirectToBlocked(curfewReason);
+      }
+      return;
+    }
+
+    if (mode === "hide") {
+      removePill();
+      setGrayscale(false);
+      hideShortFormDom();
+      if (onShortRoute) {
+        redirectToBlocked("hard_block");
+      }
+      return;
+    }
+
+    // In "budget" or "off" mode, restore previously hidden shelves/tabs
+    restoreHiddenElements();
+
+    if (mode === "off") {
+      removePill();
+      setGrayscale(false);
+      return;
+    }
+
+    // "budget" mode
+    const budgetSec = totalBudgetSec();
+    const usedSec = totalUsedSec();
+    const leftSec = Math.max(0, budgetSec - usedSec);
+    const usedRatio = budgetSec > 0 ? usedSec / budgetSec : 1;
+
+    if (!onShortRoute) {
+      removePill();
+      setGrayscale(false);
+      return;
+    }
+
+    if (leftSec <= 0) {
+      removePill();
+      setGrayscale(true);
+      redirectToBlocked("budget");
+      return;
+    }
+
+    updatePill(leftSec, usedRatio);
+    setGrayscale(usedRatio >= 0.8);
+  }
+
+  function tickBudget() {
+    if (!storageReady || isBlockedPage()) return;
+    if (document.visibilityState !== "visible") return;
+    const curfewReason = getActiveCurfewReason();
+    if (curfewReason) {
+      enforceState();
+      return;
+    }
+    const mode = shortsConfig[PLATFORM] || "hide";
+    if (mode !== "budget") return;
+    if (!isShortFormRoute()) return;
+
+    const today = todayKey();
+    if (shortsUsage.date !== today) {
+      shortsUsage = normalizeUsage({ date: today });
+    }
+
+    shortsUsage[PLATFORM] = Math.max(0, Number(shortsUsage[PLATFORM] || 0)) + 1;
+
+    const budgetSec = totalBudgetSec();
+    const usedSec = totalUsedSec();
+    const leftSec = Math.max(0, budgetSec - usedSec);
+    const usedRatio = budgetSec > 0 ? usedSec / budgetSec : 1;
+
+    if (leftSec <= 0) {
+      saveUsageAndMaybeSync(true);
+      removePill();
+      setGrayscale(true);
+      redirectToBlocked("budget");
+      return;
+    }
+
+    updatePill(leftSec, usedRatio);
+    setGrayscale(usedRatio >= 0.8);
+    saveUsageAndMaybeSync(false);
+  }
+
+  function scheduleScan() {
+    if (scanScheduled) return;
+    scanScheduled = true;
+    requestAnimationFrame(() => {
+      scanScheduled = false;
+      enforceState();
+    });
+  }
+
+  function handleUrlChange() {
+    if (window.location.href !== lastUrl) {
+      lastUrl = window.location.href;
+      redirecting = false;
+      enforceState();
+    }
+  }
+
+  function loadStorageAndStart() {
+    if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) {
+      return;
+    }
+    try {
+      chrome.storage.local.get(["shortsConfig", "shortsUsage", "desktopStatus"], (items) => {
+        shortsConfig = normalizeConfig(items && items.shortsConfig);
+        shortsUsage = normalizeUsage(items && items.shortsUsage);
+        desktopStatus = (items && items.desktopStatus) || null;
+        storageReady = true;
+        enforceState();
+      });
+
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName !== "local") return;
+        if (changes.shortsConfig) {
+          shortsConfig = normalizeConfig(changes.shortsConfig.newValue);
+        }
+        if (changes.shortsUsage) {
+          shortsUsage = normalizeUsage(changes.shortsUsage.newValue);
+        }
+        if (changes.desktopStatus) {
+          desktopStatus = changes.desktopStatus.newValue || null;
+        }
+        redirecting = false;
+        enforceState();
+      });
+    } catch (_err) {
+      // Extension context may be invalidated during reload
+    }
+  }
+
+  const observer = new MutationObserver(() => {
+    if (!storageReady) return;
+    const mode = shortsConfig[PLATFORM] || "hide";
+    if (mode === "hide" || getActiveCurfewReason()) {
+      scheduleScan();
+    }
+  });
+
+  function startObserver() {
+    const target = document.documentElement || document.body;
+    if (target) {
+      observer.observe(target, { childList: true, subtree: true });
+    }
+  }
+
+  loadStorageAndStart();
+  if (document.documentElement) {
+    startObserver();
+  } else {
+    document.addEventListener("DOMContentLoaded", startObserver, { once: true });
+  }
+
+  window.addEventListener("popstate", handleUrlChange);
+  window.addEventListener("yt-navigate-finish", () => {
+    redirecting = false;
+    lastUrl = window.location.href;
+    enforceState();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") enforceState();
+  });
+
+  setInterval(handleUrlChange, 500);
+  if (!tickTimer) {
+    tickTimer = setInterval(tickBudget, 1000);
+  }
+})();
+"""
+
+
+def build_x_guard_shorts_blocked_html() -> str:
+    """Return strict MV3 CSP-compliant Short-Form Regulator interstitial HTML."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Short-Form Video Paused — Miqat Guard</title>
+  <link rel="stylesheet" href="shorts_blocked.css">
+</head>
+<body>
+  <main class="shell">
+    <section class="card">
+      <div id="reasonBadge" class="badge">Short-Form Guard</div>
+      <h1 id="platformHeading">Short-Form Video Paused</h1>
+      <p id="reasonDesc" class="subtitle">
+        This short-form video feed is currently paused to protect your attention.
+      </p>
+
+      <div class="usage-grid">
+        <div class="stat-box">
+          <div class="stat-label">Used Today</div>
+          <div id="usedVal" class="stat-val">00:00</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Remaining</div>
+          <div id="remainingVal" class="stat-val">00:00</div>
+        </div>
+      </div>
+
+      <div id="statusMsg" class="status-msg"></div>
+
+      <div class="actions">
+        <button id="backBtn" class="btn btn-secondary" type="button">Go Back</button>
+        <button id="extendBtn" class="btn btn-primary" type="button">+10 min Extension</button>
+      </div>
+    </section>
+  </main>
+  <script src="shorts_blocked.js"></script>
+</body>
+</html>
+"""
+
+
+def build_x_guard_shorts_blocked_css() -> str:
+    """Return calm dark-slate stylesheet for the Short-Form Regulator interstitial."""
+    return """* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  min-height: 100vh;
+  background: radial-gradient(circle at top, #122634 0%, #0e131b 65%);
+  color: #e5e9f0;
+  font-family: "Noto Sans", "Inter", system-ui, -apple-system, sans-serif;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.shell {
+  width: 100%;
+  max-width: 520px;
+}
+
+.card {
+  background: #141c28;
+  border: 1px solid #1e3a4c;
+  border-radius: 16px;
+  padding: 32px 26px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.38);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.badge {
+  align-self: center;
+  background: #0d2f3a;
+  color: #5eead4;
+  border: 1px solid #14b8a6;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.badge.warn {
+  background: #332109;
+  color: #fde68a;
+  border-color: #f59e0b;
+}
+
+h1 {
+  font-size: 24px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.subtitle {
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.usage-grid {
+  display: flex;
+  gap: 12px;
+}
+
+.stat-box {
+  flex: 1;
+  background: #0e1622;
+  border: 1px solid #26384e;
+  border-radius: 12px;
+  padding: 14px 12px;
+}
+
+.stat-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #64748b;
+}
+
+.stat-val {
+  font-size: 28px;
+  font-weight: 800;
+  color: #2dd4bf;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-msg {
+  font-size: 12.5px;
+  color: #fbbf24;
+  min-height: 18px;
+  line-height: 1.4;
+}
+
+.actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.btn {
+  border-radius: 9px;
+  padding: 10px 18px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid #334155;
+}
+
+.btn-secondary {
+  background: #1b2434;
+  color: #cbd5e1;
+}
+
+.btn-secondary:hover {
+  background: #243146;
+}
+
+.btn-primary {
+  background: #132c3d;
+  border-color: #38bdf8;
+  color: #bae6fd;
+}
+
+.btn-primary:hover:enabled {
+  filter: brightness(1.08);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+"""
+
+
+def build_x_guard_shorts_blocked_js() -> str:
+    """Return strict MV3 CSP-compliant controller for Short-Form Regulator interstitial."""
+    return """// Generated by Miqat Guard (Miqat Layer 3 — Short-Form Regulator)
+(function () {
+  "use strict";
+
+  const params = new URLSearchParams(window.location.search);
+  const PLATFORM = params.get("platform") || "youtube_shorts";
+  const REASON = params.get("reason") || "hard_block";
+
+  const PLATFORM_NAMES = {
+    youtube_shorts: "YouTube Shorts",
+    instagram_reels: "Instagram Reels",
+    tiktok: "TikTok",
+    facebook_reels: "Facebook Reels",
+  };
+
+  const REASON_META = {
+    hard_block: {
+      badge: "Hard Block",
+      warn: false,
+      desc: "This platform is set to Hide mode in your Short-Form Regulator.",
+    },
+    budget: {
+      badge: "Daily Budget Used",
+      warn: true,
+      desc: "You have used your short-form video budget for today. Take a restful break.",
+    },
+    focus: {
+      badge: "Focus Lock Curfew",
+      warn: true,
+      desc: "Short-form video is locked during your active Focus session.",
+    },
+    prayer: {
+      badge: "Pre-Prayer Curfew",
+      warn: true,
+      desc: "Short-form video is paused as the next prayer approaches.",
+    },
+  };
+
+  const DEFAULT_SHORTS_CONFIG = {
+    youtube_shorts: "hide",
+    instagram_reels: "hide",
+    tiktok: "hide",
+    facebook_reels: "hide",
+    dailyBudgetMin: 15,
+  };
+  const DEFAULT_SHORTS_USAGE = {
+    date: "",
+    youtube_shorts: 0,
+    instagram_reels: 0,
+    tiktok: 0,
+    facebook_reels: 0,
+    bonusMin: 0,
+  };
+
+  const reasonBadge = document.getElementById("reasonBadge");
+  const platformHeading = document.getElementById("platformHeading");
+  const reasonDesc = document.getElementById("reasonDesc");
+  const usedVal = document.getElementById("usedVal");
+  const remainingVal = document.getElementById("remainingVal");
+  const statusMsg = document.getElementById("statusMsg");
+  const backBtn = document.getElementById("backBtn");
+  const extendBtn = document.getElementById("extendBtn");
+
+  let shortsConfig = Object.assign({}, DEFAULT_SHORTS_CONFIG);
+  let shortsUsage = Object.assign({}, DEFAULT_SHORTS_USAGE);
+  let desktopStatus = null;
+
+  function todayKey() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + day;
+  }
+
+  function normalizeUsage(raw) {
+    const today = todayKey();
+    const src = raw && typeof raw === "object" ? raw : {};
+    if (src.date !== today) {
+      return Object.assign({}, DEFAULT_SHORTS_USAGE, { date: today });
+    }
+    return {
+      date: today,
+      youtube_shorts: Math.max(0, Math.floor(Number(src.youtube_shorts || 0) || 0)),
+      instagram_reels: Math.max(0, Math.floor(Number(src.instagram_reels || 0) || 0)),
+      tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
+      facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
+      bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
+    };
+  }
+
+  function formatMMSS(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const mm = String(Math.floor(s / 60)).padStart(2, "0");
+    const ss = String(s % 60).padStart(2, "0");
+    return mm + ":" + ss;
+  }
+
+  function isCurfewLocked() {
+    if (REASON === "focus" || REASON === "prayer") return true;
+    if (!desktopStatus || typeof desktopStatus !== "object") return false;
+    const sp = desktopStatus.shorts_policy || {};
+    const focusCurfew = Boolean(
+      desktopStatus.focus_lock &&
+        desktopStatus.focus_lock.active === true &&
+        sp.block_during_focus !== false
+    );
+    const prayerCurfew = Boolean(
+      desktopStatus.prayer_curfew_active === true &&
+        sp.block_before_prayer !== false
+    );
+    return focusCurfew || prayerCurfew;
+  }
+
+  function isStrictCooldownLocked() {
+    const g = desktopStatus && desktopStatus.guard;
+    const untilEpoch = Number(g && g.strict_until_epoch ? g.strict_until_epoch : 0);
+    return Boolean(g && g.strict_locked && untilEpoch > Date.now() / 1000);
+  }
+
+  function render() {
+    const pName = PLATFORM_NAMES[PLATFORM] || "Short-Form Video";
+    const meta = REASON_META[REASON] || REASON_META.hard_block;
+
+    platformHeading.textContent = pName + " Paused";
+    reasonBadge.textContent = meta.badge;
+    reasonBadge.className = meta.warn ? "badge warn" : "badge";
+    reasonDesc.textContent = meta.desc;
+
+    const usage = normalizeUsage(shortsUsage);
+    const budgetMin = Math.max(5, Math.min(60, Number(shortsConfig.dailyBudgetMin || 15) || 15));
+    const usedSec = usage.youtube_shorts + usage.instagram_reels + usage.tiktok + usage.facebook_reels;
+    const totalBudgetSec = (budgetMin + usage.bonusMin) * 60;
+    const leftSec = Math.max(0, totalBudgetSec - usedSec);
+
+    usedVal.textContent = formatMMSS(usedSec);
+    remainingVal.textContent = formatMMSS(leftSec);
+
+    const curfew = isCurfewLocked();
+    const strict = isStrictCooldownLocked();
+    if (curfew) {
+      extendBtn.disabled = true;
+      statusMsg.textContent = "Extensions are disabled during an active Focus or Pre-Prayer curfew.";
+    } else if (strict) {
+      extendBtn.disabled = true;
+      statusMsg.textContent = "Extensions are locked by Desktop Strict Cooldown.";
+    } else if (REASON === "hard_block") {
+      extendBtn.disabled = false;
+      statusMsg.textContent = "Tip: switch this platform to Budget mode in the popup to use extensions.";
+    } else {
+      extendBtn.disabled = false;
+      statusMsg.textContent = "";
+    }
+  }
+
+  backBtn.addEventListener("click", () => {
+    if (window.history.length > 1) {
+      window.history.back();
+    } else {
+      window.close();
+    }
+  });
+
+  extendBtn.addEventListener("click", () => {
+    if (isCurfewLocked() || isStrictCooldownLocked()) {
+      render();
+      return;
+    }
+    const query = new URLSearchParams({
+      action: "shorts_extend",
+      platform: PLATFORM,
+      minutes: "10",
+    }).toString();
+    const url = chrome.runtime.getURL("calm_gate.html?" + query);
+    if (chrome.tabs && typeof chrome.tabs.create === "function") {
+      chrome.tabs.create({ url });
+    } else {
+      window.location.href = url;
+    }
+  });
+
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+    chrome.storage.local.get(["shortsConfig", "shortsUsage", "desktopStatus"], (items) => {
+      if (items.shortsConfig && typeof items.shortsConfig === "object") {
+        shortsConfig = Object.assign({}, DEFAULT_SHORTS_CONFIG, items.shortsConfig);
+      }
+      shortsUsage = normalizeUsage(items.shortsUsage);
+      desktopStatus = items.desktopStatus || null;
+      render();
+    });
+
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== "local") return;
+      if (changes.shortsConfig && changes.shortsConfig.newValue) {
+        shortsConfig = Object.assign({}, DEFAULT_SHORTS_CONFIG, changes.shortsConfig.newValue);
+      }
+      if (changes.shortsUsage) {
+        shortsUsage = normalizeUsage(changes.shortsUsage.newValue);
+      }
+      if (changes.desktopStatus) {
+        desktopStatus = changes.desktopStatus.newValue || null;
+      }
+      render();
+    });
+  } else {
+    render();
+  }
+})();
+"""
+
+
 def install_x_guard_extension(
     mode: str = "hide_post",
     target_dir: Path | None = None,
@@ -3839,6 +5484,7 @@ def install_x_guard_extension(
         "manifest.json": json.dumps(build_x_guard_manifest(), indent=2, ensure_ascii=False) + "\n",
         "background.js": build_x_guard_background_js(default_mode=mode, calm_levels=calm_levels),
         "content.js": build_x_guard_content_js(mode),
+        "shorts_regulator.js": build_x_guard_shorts_regulator_js(),
         "popup.html": build_x_guard_popup_html(),
         "popup.css": build_x_guard_popup_css(),
         "popup.js": build_x_guard_popup_js(),
@@ -3848,6 +5494,9 @@ def install_x_guard_extension(
         "focus_blocked.html": build_x_guard_focus_blocked_html(),
         "focus_blocked.css": build_x_guard_focus_blocked_css(),
         "focus_blocked.js": build_x_guard_focus_blocked_js(),
+        "shorts_blocked.html": build_x_guard_shorts_blocked_html(),
+        "shorts_blocked.css": build_x_guard_shorts_blocked_css(),
+        "shorts_blocked.js": build_x_guard_shorts_blocked_js(),
     }
     for rel, content in text_files.items():
         (out_dir / rel).write_text(content, encoding="utf-8")
@@ -4426,6 +6075,73 @@ class ContentGuardTab(QWidget):
         dlg = StrictDisableDialog(self._cfg, action_label=action_label, parent=self)
         return dlg.exec() == QDialog.DialogCode.Accepted
 
+    def confirm_weaken(self, action_label: str) -> bool:
+        """Run Calm Gate / Strict Disable confirmation before weakening a guard control."""
+        return self._confirm_disable(action_label)
+
+    def set_game_guard_widget(self, widget: QWidget) -> None:
+        """Mount the Game Guard card into the dedicated slot below Layer 3."""
+        while self._game_guard_slot.count():
+            item = self._game_guard_slot.takeAt(0)
+            old = item.widget() if item is not None else None
+            if old is not None:
+                old.setParent(None)
+        if widget is not None:
+            self._game_guard_slot.addWidget(widget)
+
+    @staticmethod
+    def _fmt_short_watch(seconds: int) -> str:
+        s = max(0, int(seconds))
+        mins, rem = divmod(s, 60)
+        hrs, mins = divmod(mins, 60)
+        if hrs:
+            return f"{hrs}h {mins}m"
+        if mins:
+            return f"{mins}m {rem}s" if rem else f"{mins}m"
+        return f"{rem}s"
+
+    def update_shorts_usage(self, usage: dict) -> None:
+        """Update synced today's short-form watch time summary and persist reference."""
+        src = usage if isinstance(usage, dict) else {}
+        clean: dict = {"date": str(src.get("date", "") or "")[:32]}
+        for plat in SHORTS_PLATFORMS:
+            raw = src.get(plat, 0)
+            if isinstance(raw, bool):
+                val = 0
+            else:
+                try:
+                    val = max(0, int(raw))
+                except (TypeError, ValueError):
+                    val = 0
+            clean[plat] = val
+        self._cfg["shorts_usage_today"] = clean
+        if hasattr(self, "lbl_shorts_usage"):
+            yt = clean["youtube_shorts"]
+            ig = clean["instagram_reels"]
+            tt = clean["tiktok"]
+            fb = clean["facebook_reels"]
+            total = yt + ig + tt + fb
+            self.lbl_shorts_usage.setText(
+                f"Today: {self._fmt_short_watch(total)} "
+                f"(YT {self._fmt_short_watch(yt)} • IG {self._fmt_short_watch(ig)} • "
+                f"TT {self._fmt_short_watch(tt)} • FB {self._fmt_short_watch(fb)})"
+            )
+
+    def _on_shorts_curfew_toggled(self, checked: bool) -> None:
+        prev = bool(
+            self._cfg.get("shorts_block_during_focus", True)
+            and self._cfg.get("shorts_block_before_prayer", True)
+        )
+        if not checked and prev:
+            if not self._confirm_disable("allow Shorts/Reels during Focus & Pre-Prayer"):
+                self.chk_shorts_curfew.blockSignals(True)
+                self.chk_shorts_curfew.setChecked(True)
+                self.chk_shorts_curfew.blockSignals(False)
+                return
+        self._cfg["shorts_block_during_focus"] = bool(checked)
+        self._cfg["shorts_block_before_prayer"] = bool(checked)
+        self.on_save()
+
     def _make_status_card(self, title: str) -> tuple[QFrame, QLabel, QLabel]:
         card = QFrame()
         card.setObjectName("card")
@@ -4714,7 +6430,39 @@ class ContentGuardTab(QWidget):
         bridge_btns.addWidget(self.btn_package_zips)
         bridge_btns.addStretch()
         l3.addLayout(bridge_btns)
+
+        shorts_sep = QFrame()
+        shorts_sep.setFrameShape(QFrame.Shape.HLine)
+        shorts_sep.setStyleSheet("color: #253042; background-color: #253042; max-height: 1px;")
+        l3.addWidget(shorts_sep)
+
+        shorts_hdr = QLabel("📱 Short-Form Regulator")
+        shorts_hdr.setStyleSheet("font-weight: 700; color: #94a3b8; font-size: 12px;")
+        l3.addWidget(shorts_hdr)
+
+        shorts_row = QHBoxLayout()
+        shorts_row.setSpacing(10)
+        self.lbl_shorts_usage = QLabel("Today: 0s (YT 0s • IG 0s • TT 0s • FB 0s)")
+        self.lbl_shorts_usage.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        self.lbl_shorts_usage.setWordWrap(True)
+        self.chk_shorts_curfew = QCheckBox("Block Shorts/Reels during Focus & Pre-Prayer")
+        self.chk_shorts_curfew.setChecked(
+            bool(
+                self._cfg.get("shorts_block_during_focus", True)
+                and self._cfg.get("shorts_block_before_prayer", True)
+            )
+        )
+        self.chk_shorts_curfew.toggled.connect(self._on_shorts_curfew_toggled)
+        shorts_row.addWidget(self.lbl_shorts_usage, 1)
+        shorts_row.addWidget(self.chk_shorts_curfew)
+        l3.addLayout(shorts_row)
+        self.update_shorts_usage(self._cfg.get("shorts_usage_today", {}))
+
         lay.addWidget(l3_card)
+
+        # Slot for Game Guard card mounted by main app
+        self._game_guard_slot = QVBoxLayout()
+        lay.addLayout(self._game_guard_slot)
 
         # 5. Custom Blocked Domains
         dom_card = QFrame()
