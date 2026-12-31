@@ -34,6 +34,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from i18n import get_anchor_mode, tr, tr_anchor
+from ui_theme import get_theme
 
 # ---------------------------------------------------------------------------
 # Constants & Signatures
@@ -697,7 +699,9 @@ def _format_reason_text(reason: str) -> str:
         return "Daily gaming budget exhausted"
     if reason.startswith("prayer_buffer:"):
         prayer_name = reason.split(":", 1)[1]
-        return f"Prayer buffer active ({prayer_name})"
+        if get_anchor_mode() == "prayer":
+            return f"Prayer buffer active ({prayer_name})"
+        return tr("gg_reason_anchor_buffer", anchor=tr_anchor(prayer_name))
     if reason == "off":
         return "Off"
     return "Allowed"
@@ -1032,24 +1036,31 @@ class GameGuardController(QObject):
 # 5. UI Card Widget
 # ---------------------------------------------------------------------------
 
-_BADGE_STYLES: dict[str, str] = {
-    "muted": (
-        "background-color: #212A3C; color: #94A3B8; border: 1px solid rgba(255, 255, 255, 0.10); "
+def _badge_style(tone: str, theme_id: str | None = None) -> str:
+    t = get_theme(theme_id)
+    if tone == "ok":
+        return (
+            f"background-color: {t['floating_bg']}; color: {t['ok_text']}; "
+            f"border: 1px solid {t['accent_border']}; "
+            "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
+        )
+    if tone == "warn":
+        return (
+            f"background-color: {t['warning_soft']}; color: {t['warning_text']}; "
+            f"border: 1px solid {t['warning']}; "
+            "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
+        )
+    if tone == "danger":
+        return (
+            f"background-color: {t['danger_soft']}; color: {t['danger_text']}; "
+            f"border: 1px solid {t['danger']}; "
+            "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
+        )
+    return (
+        f"background-color: {t['surface']}; color: {t['text_secondary']}; "
+        f"border: 1px solid {t['border']}; "
         "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
-    ),
-    "ok": (
-        "background-color: #124E35; color: #00E599; border: 1px solid rgba(0, 229, 153, 0.55); "
-        "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
-    ),
-    "warn": (
-        "background-color: rgba(245, 158, 11, 0.12); color: #FCD34D; border: 1px solid #F59E0B; "
-        "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
-    ),
-    "danger": (
-        "background-color: rgba(239, 68, 68, 0.14); color: #FCA5A5; border: 1px solid #EF4444; "
-        "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
-    ),
-}
+    )
 
 
 class GameGuardCard(QFrame):
@@ -1081,39 +1092,39 @@ class GameGuardCard(QFrame):
         # Header row
         header = QHBoxLayout()
         header.setSpacing(8)
-        title = QLabel("🎮 Game Guard — Steam & Epic Games Blocker / Regulator")
-        title.setStyleSheet("font-weight: 800; color: #E6C252; font-size: 14px;")
-        header.addWidget(title, 1)
+        self._lbl_title = QLabel(tr("gg_card_title"))
+        self._lbl_title.setStyleSheet("font-weight: 800; color: #E6C252; font-size: 14px;")
+        header.addWidget(self._lbl_title, 1)
 
-        self.lbl_status_badge = QLabel("Off")
-        self.lbl_status_badge.setStyleSheet(_BADGE_STYLES["muted"])
+        self.lbl_status_badge = QLabel(tr("gg_badge_off"))
+        self.lbl_status_badge.setStyleSheet(_badge_style("muted"))
         header.addWidget(self.lbl_status_badge)
         lay.addLayout(header)
 
-        subtitle = QLabel(
-            "Monitors running game launchers and titles via /proc (browsers, editors, terminals, and Miqat are always allowlisted)."
-        )
-        subtitle.setWordWrap(True)
-        subtitle.setStyleSheet("color: #94a3b8; font-size: 12px;")
-        lay.addWidget(subtitle)
+        self._lbl_subtitle = QLabel(tr("gg_subtitle"))
+        self._lbl_subtitle.setWordWrap(True)
+        self._lbl_subtitle.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        lay.addWidget(self._lbl_subtitle)
 
         # Mode & budget row
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(8)
 
-        grid.addWidget(QLabel("Enforcement Mode:"), 0, 0)
+        self._lbl_mode = QLabel(tr("gg_lbl_mode"))
+        grid.addWidget(self._lbl_mode, 0, 0)
         self.cmb_mode = QComboBox()
-        self.cmb_mode.addItem("Off", "off")
-        self.cmb_mode.addItem("Hard Block", "hard_block")
-        self.cmb_mode.addItem("Daily Budget & Schedule", "schedule_and_budget")
+        self.cmb_mode.addItem(tr("gg_mode_off"), "off")
+        self.cmb_mode.addItem(tr("gg_mode_hard"), "hard_block")
+        self.cmb_mode.addItem(tr("gg_mode_budget"), "schedule_and_budget")
         self.cmb_mode.currentIndexChanged.connect(self._on_mode_changed)
         grid.addWidget(self.cmb_mode, 0, 1)
 
-        grid.addWidget(QLabel("Daily Budget:"), 0, 2)
+        self._lbl_budget = QLabel(tr("gg_lbl_budget"))
+        grid.addWidget(self._lbl_budget, 0, 2)
         self.sp_budget = QSpinBox()
         self.sp_budget.setRange(0, 480)
-        self.sp_budget.setSuffix(" min")
+        self.sp_budget.setSuffix(tr("min_suffix"))
         self.sp_budget.valueChanged.connect(self._on_budget_changed)
         grid.addWidget(self.sp_budget, 0, 3)
 
@@ -1122,13 +1133,13 @@ class GameGuardCard(QFrame):
         # Launcher toggles
         launchers_row = QHBoxLayout()
         launchers_row.setSpacing(16)
-        self.chk_steam = QCheckBox("Block Steam (steam, steamwebhelper, reaper, pressure-vessel)")
+        self.chk_steam = QCheckBox(tr("gg_chk_steam"))
         self.chk_steam.toggled.connect(
             lambda checked: self._on_guard_checkbox_toggled(
                 self.chk_steam, "block_steam", checked, "Disable Steam blocking"
             )
         )
-        self.chk_epic = QCheckBox("Block Epic / Heroic / Legendary / Rare")
+        self.chk_epic = QCheckBox(tr("gg_chk_epic"))
         self.chk_epic.toggled.connect(
             lambda checked: self._on_guard_checkbox_toggled(
                 self.chk_epic, "block_epic", checked, "Disable Epic/Heroic blocking"
@@ -1142,19 +1153,21 @@ class GameGuardCard(QFrame):
         # Schedule rules
         rules_row = QHBoxLayout()
         rules_row.setSpacing(16)
-        self.chk_focus = QCheckBox("Block during Focus Lock")
+        self.chk_focus = QCheckBox(tr("gg_chk_focus"))
         self.chk_focus.toggled.connect(
             lambda checked: self._on_guard_checkbox_toggled(
                 self.chk_focus, "block_during_focus", checked, "Allow games during Focus Lock"
             )
         )
-        self.chk_prayer = QCheckBox("Block 15 min before Prayers")
+        self.chk_prayer = QCheckBox(
+            tr("gg_chk_prayer") if get_anchor_mode() == "prayer" else tr("gg_chk_anchor_buffer")
+        )
         self.chk_prayer.toggled.connect(
             lambda checked: self._on_guard_checkbox_toggled(
                 self.chk_prayer, "block_prayer_buffer", checked, "Disable Prayer Buffer game blocking"
             )
         )
-        self.chk_quiet = QCheckBox("Block during Quiet Hours")
+        self.chk_quiet = QCheckBox(tr("gg_chk_quiet"))
         self.chk_quiet.toggled.connect(
             lambda checked: self._on_guard_checkbox_toggled(
                 self.chk_quiet, "block_quiet_hours", checked, "Disable Quiet Hours game blocking"
@@ -1167,16 +1180,16 @@ class GameGuardCard(QFrame):
         lay.addLayout(rules_row)
 
         # Custom keywords
-        custom_lbl = QLabel("Custom game process keywords (comma-separated):")
-        custom_lbl.setStyleSheet("color: #cbd5e1; font-size: 12px;")
-        lay.addWidget(custom_lbl)
+        self._lbl_custom = QLabel(tr("gg_lbl_keywords"))
+        self._lbl_custom.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        lay.addWidget(self._lbl_custom)
 
         custom_row = QHBoxLayout()
         custom_row.setSpacing(8)
         self.txt_custom_games = QLineEdit()
-        self.txt_custom_games.setPlaceholderText("e.g. minecraft, factorio, lutris, bottles")
+        self.txt_custom_games.setPlaceholderText(tr("gg_ph_keywords"))
         self.txt_custom_games.returnPressed.connect(self._on_save_custom_clicked)
-        self.btn_save_custom = QPushButton("Save Keywords")
+        self.btn_save_custom = QPushButton(tr("gg_btn_save_kw"))
         self.btn_save_custom.clicked.connect(self._on_save_custom_clicked)
         custom_row.addWidget(self.txt_custom_games, 1)
         custom_row.addWidget(self.btn_save_custom)
@@ -1190,11 +1203,11 @@ class GameGuardCard(QFrame):
         # Action buttons
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        self.btn_dry_run = QPushButton("Test Detection")
+        self.btn_dry_run = QPushButton(tr("gg_btn_dry_run"))
         self.btn_dry_run.clicked.connect(self._on_dry_run_clicked)
-        self.btn_extend_15m = QPushButton("+15 min Extension")
+        self.btn_extend_15m = QPushButton(tr("btn_extend_15m"))
         self.btn_extend_15m.clicked.connect(self._on_extend_clicked)
-        self.btn_reset_usage = QPushButton("Reset Today")
+        self.btn_reset_usage = QPushButton(tr("btn_reset_today"))
         self.btn_reset_usage.clicked.connect(self._on_reset_clicked)
         btn_row.addWidget(self.btn_dry_run)
         btn_row.addWidget(self.btn_extend_15m)
@@ -1220,6 +1233,23 @@ class GameGuardCard(QFrame):
         dr_lay.addWidget(self.lbl_dry_run)
         self.dry_run_banner.setVisible(False)
         lay.addWidget(self.dry_run_banner)
+
+        self.apply_theme()
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self._lbl_title.setStyleSheet(f"font-weight: 800; color: {t['primary']}; font-size: 14px;")
+        self._lbl_subtitle.setStyleSheet(f"color: {t['text_secondary']}; font-size: 12px;")
+        self._lbl_custom.setStyleSheet(f"color: {t['text_secondary']}; font-size: 12px;")
+        self.lbl_usage_detail.setStyleSheet(f"color: {t['text_secondary']}; font-size: 12px;")
+        self.dry_run_banner.setStyleSheet(
+            f"QFrame#gameGuardDryRunBanner {{ background-color: {t['surface']}; "
+            f"border: 1px solid {t['border']}; border-radius: 10px; }}"
+        )
+        self.lbl_dry_run.setStyleSheet(
+            f"color: {t['text']}; font-size: 12px; border: none; background: transparent;"
+        )
+        self._update_status_badge(self._controller.last_status)
 
     def sync_from_config(self) -> None:
         cfg = self._controller.cfg
@@ -1326,48 +1356,75 @@ class GameGuardCard(QFrame):
         matches = self._controller.dry_run_scan()
         self.dry_run_banner.setVisible(True)
         if not matches:
-            self.lbl_dry_run.setText(
-                "Test Detection (dry run): No matching Steam, Epic, or custom game processes found."
-            )
+            self.lbl_dry_run.setText(tr("gg_dry_run_none"))
             return
-        lines = [f"Test Detection (dry run) — {len(matches)} match(es), nothing terminated:"]
+        lines = []
         for match in matches:
             fp = f" [flatpak: {match['flatpak_id']}]" if match.get("flatpak_id") else ""
             lines.append(
                 f"• PID {match['pid']} — {match['label']} ({match['category']}){fp} — comm={match['comm']}"
             )
-        self.lbl_dry_run.setText("\n".join(lines))
+        self.lbl_dry_run.setText(tr("gg_dry_run_found", count=len(matches), lines="\n".join(lines)))
 
     def _on_extend_clicked(self) -> None:
-        if not self._confirm_weaken("Grant +15 min gaming budget extension today"):
+        if not self._confirm_weaken(tr("btn_extend_15m")):
             return
         self._controller.add_bonus_minutes(15)
 
     def _on_reset_clicked(self) -> None:
-        if not self._confirm_weaken("Reset today's tracked gaming usage"):
+        if not self._confirm_weaken(tr("btn_reset_today")):
             return
         self._controller.reset_today_usage()
+
+    def retranslate(self) -> None:
+        self._lbl_title.setText(tr("gg_card_title"))
+        self._lbl_subtitle.setText(tr("gg_subtitle"))
+        self._lbl_mode.setText(tr("gg_lbl_mode"))
+        self._lbl_budget.setText(tr("gg_lbl_budget"))
+        self.sp_budget.setSuffix(tr("min_suffix"))
+        self.cmb_mode.blockSignals(True)
+        for i, key in enumerate(("gg_mode_off", "gg_mode_hard", "gg_mode_budget")):
+            self.cmb_mode.setItemText(i, tr(key))
+        self.cmb_mode.blockSignals(False)
+        self.chk_steam.setText(tr("gg_chk_steam"))
+        self.chk_epic.setText(tr("gg_chk_epic"))
+        self.chk_focus.setText(tr("gg_chk_focus"))
+        self.chk_prayer.setText(
+            tr("gg_chk_prayer") if get_anchor_mode() == "prayer" else tr("gg_chk_anchor_buffer")
+        )
+        self.chk_quiet.setText(tr("gg_chk_quiet"))
+        self._lbl_custom.setText(tr("gg_lbl_keywords"))
+        self.txt_custom_games.setPlaceholderText(tr("gg_ph_keywords"))
+        self.btn_save_custom.setText(tr("gg_btn_save_kw"))
+        self.btn_dry_run.setText(tr("gg_btn_dry_run"))
+        self.btn_extend_15m.setText(tr("btn_extend_15m"))
+        self.btn_reset_usage.setText(tr("btn_reset_today"))
+        self._update_status_badge(self._controller.last_status)
 
     def _update_status_badge(self, status: dict) -> None:
         if not status:
             return
         tone = str(status.get("badge_tone", "muted"))
-        text = str(status.get("badge_text", "Off"))
-        self.lbl_status_badge.setText(text)
-        self.lbl_status_badge.setStyleSheet(_BADGE_STYLES.get(tone, _BADGE_STYLES["muted"]))
-
         mode = str(status.get("mode", "off"))
         used_sec = int(status.get("used_seconds", 0))
         budget_sec = int(status.get("budget_sec", 0))
         remaining_sec = int(status.get("remaining_sec", 0))
-        bonus_min = int(status.get("bonus_minutes_today", 0))
         if mode == "off":
-            self.lbl_usage_detail.setText("Game Guard is paused (no /proc polling).")
-        elif mode == "hard_block":
-            self.lbl_usage_detail.setText("Hard Block active — matched games are terminated automatically.")
+            badge_txt = tr("gg_badge_off")
+        elif status.get("should_block"):
+            badge_txt = tr("gg_badge_blocked")
+        elif status.get("active_matches"):
+            badge_txt = tr("gg_badge_running", count=len(status["active_matches"]))
         else:
-            bonus_txt = f" (+{bonus_min} min extension)" if bonus_min > 0 else ""
+            badge_txt = tr("gg_badge_active", used=used_sec // 60, budget=budget_sec // 60)
+        self.lbl_status_badge.setText(badge_txt)
+        self.lbl_status_badge.setStyleSheet(_badge_style(tone))
+
+        if mode == "off":
+            self.lbl_usage_detail.setText(tr("bento_gg_paused"))
+        elif mode == "hard_block":
+            self.lbl_usage_detail.setText(tr("bento_gg_hard"))
+        else:
             self.lbl_usage_detail.setText(
-                f"Today: {_fmt_mm_ss(used_sec)} used / {budget_sec // 60} min budget{bonus_txt} "
-                f"• {_fmt_mm_ss(remaining_sec)} left • Status: {status.get('reason_text', 'Allowed')}"
+                tr("gg_usage_detail", used=used_sec // 60, budget=budget_sec // 60, rem=remaining_sec // 60)
             )

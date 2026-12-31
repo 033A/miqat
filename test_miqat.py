@@ -587,7 +587,7 @@ class TestUpdater(unittest.TestCase):
                 tf.addfile(info, io.BytesIO(raw))
 
     def test_miqat_updater_constants(self):
-        self.assertEqual(upd.APP_VERSION, "2.2.0")
+        self.assertEqual(upd.APP_VERSION, "2.3.0")
         self.assertEqual(upd.DEFAULT_GITHUB_REPO, "033A/miqat")
         self.assertEqual(len(upd.MANAGED_MODULES), 14)
         self.assertIn("miqat.py", upd.MANAGED_MODULES)
@@ -810,19 +810,52 @@ class TestI18n(unittest.TestCase):
         i18n.set_language("en")
 
     def test_all_7_languages_complete_and_rtl(self):
+        import string
+
         codes = [c for c, _name, _rtl in i18n.SUPPORTED_LANGUAGES]
         self.assertEqual(set(codes), {"en", "ar", "de", "tr", "fr", "id", "ur"})
-        en_keys = set(i18n.TRANSLATIONS["en"].keys())
-        self.assertGreater(len(en_keys), 80)
+        en_dict = i18n.TRANSLATIONS["en"]
+        en_keys = set(en_dict.keys())
+        self.assertGreater(len(en_keys), 400)
+
+        fmt = string.Formatter()
+        def _placeholders(text: str) -> set[str]:
+            return {fname for _lit, fname, _spec, _conv in fmt.parse(text) if fname is not None}
 
         for code in codes:
             self.assertIn(code, i18n.TRANSLATIONS)
             lang_dict = i18n.TRANSLATIONS[code]
             missing = en_keys - set(lang_dict.keys())
+            extra = set(lang_dict.keys()) - en_keys
             self.assertEqual(missing, set(), f"Language '{code}' missing keys: {missing}")
+            self.assertEqual(extra, set(), f"Language '{code}' extra keys: {extra}")
             self.assertEqual(lang_dict["app_title"], "{city} — Miqat")
             for k, v in lang_dict.items():
                 self.assertTrue(isinstance(v, str) and v.strip(), f"Empty translation {code}.{k}")
+                self.assertEqual(
+                    _placeholders(v),
+                    _placeholders(en_dict[k]),
+                    f"Placeholder mismatch {code}.{k}: {v!r} vs {en_dict[k]!r}",
+                )
+
+        # Ensure non-English dicts do not accidentally copy English core UI/bento/preset strings
+        core_keys = (
+            "nav_timeline",
+            "day_work",
+            "bento_calm_title",
+            "preset_balanced_name",
+            "welcome_title",
+            "btn_add_task",
+            "cg_keep_guard",
+        )
+        for code in ("ar", "de", "tr", "fr", "id", "ur"):
+            lang_dict = i18n.TRANSLATIONS[code]
+            for k in core_keys:
+                self.assertNotEqual(
+                    lang_dict[k],
+                    en_dict[k],
+                    f"{code}.{k} must be translated, not copied from English",
+                )
 
         self.assertTrue(i18n.is_rtl("ar"))
         self.assertTrue(i18n.is_rtl("ur"))
@@ -833,6 +866,28 @@ class TestI18n(unittest.TestCase):
         i18n.set_language("ar")
         self.assertEqual(i18n.tr_prayer("Fajr"), i18n.TRANSLATIONS["ar"]["prayer_Fajr"])
         self.assertEqual(i18n.tr("nonexistent_key_xyz"), "nonexistent_key_xyz")
+
+        # Starter presets localize cleanly while custom user tasks stay untouched
+        en_balanced = None
+        i18n.set_language("en")
+        en_balanced = se.get_starter_preset("balanced")
+        self.assertIsNotNone(en_balanced)
+        en_first_title = en_balanced["day_profiles"]["work_day"][0]["title"]
+
+        i18n.set_language("ar")
+        ar_balanced = se.get_starter_preset("balanced")
+        self.assertIsNotNone(ar_balanced)
+        ar_first_title = ar_balanced["day_profiles"]["work_day"][0]["title"]
+        self.assertNotEqual(ar_first_title, en_first_title)
+
+        i18n.set_language("de")
+        de_balanced = se.get_starter_preset("balanced")
+        self.assertIsNotNone(de_balanced)
+        de_first_title = de_balanced["day_profiles"]["work_day"][0]["title"]
+        self.assertNotEqual(de_first_title, en_first_title)
+
+        custom_task = {"id": "custom_1", "title": "My Personal Goal", "desc": "Keep exact"}
+        self.assertEqual(se.localize_task(custom_task)["title"], "My Personal Goal")
 
         # Confirm new modules are registered for auto-update
         self.assertIn("location_prayer.py", upd.MANAGED_MODULES)
@@ -877,7 +932,7 @@ class TestXGuardExtension(unittest.TestCase):
             manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["manifest_version"], 3)
             self.assertEqual(manifest["name"], "Miqat Guard — X Sensitive Media Blocker & Calm Gate")
-            self.assertEqual(cb.X_GUARD_EXT_VERSION, "2.2.0")
+            self.assertEqual(cb.X_GUARD_EXT_VERSION, "2.3.0")
             self.assertEqual(manifest["version"], cb.X_GUARD_EXT_VERSION)
             self.assertNotIn("update_url", manifest)
             self.assertEqual(manifest["action"]["default_popup"], "popup.html")
@@ -899,7 +954,7 @@ class TestXGuardExtension(unittest.TestCase):
                 "https://*.facebook.com/*",
             ):
                 self.assertIn(pat, shorts_matches)
-            self.assertEqual(manifest["content_scripts"][1]["js"], ["shorts_regulator.js"])
+            self.assertEqual(manifest["content_scripts"][1]["js"], ["ext_i18n.js", "shorts_regulator.js"])
             shorts_js = (ext_dir / "shorts_regulator.js").read_text(encoding="utf-8")
             for dom in ("youtube.com", "instagram.com", "tiktok.com", "facebook.com"):
                 self.assertIn(f'HOST.endsWith(".{dom}")', shorts_js)
@@ -944,24 +999,31 @@ class TestXGuardExtension(unittest.TestCase):
             self.assertIn('id="updatePill"', popup_html)
             self.assertIn('id="updateBtn"', popup_html)
 
+            ext_i18n_js_chk = (ext_dir / "ext_i18n.js").read_text(encoding="utf-8")
             popup_js = (ext_dir / "popup.js").read_text(encoding="utf-8")
             self.assertIn("pendingUpdateVersion", popup_js)
             self.assertIn("desktopStatus.extension_version", popup_js)
-            self.assertIn("Reload Extension for v", popup_js)
+            self.assertIn("update_reload", popup_js)
+            self.assertIn("Reload Extension for v", ext_i18n_js_chk)
             self.assertIn("chrome.runtime.reload", popup_js)
             self.assertIn("http://127.0.0.1/*", popup_js)
             self.assertIn("BRIDGE_POLL_NOW", popup_js)
             self.assertIn("local_config.json", popup_js)
-            self.assertIn("Browser permission denied", popup_js)
-            self.assertIn("Invalid token (401)", popup_js)
-            self.assertIn("Blocked by CORS/Host (403)", popup_js)
-            self.assertIn("Cannot reach 127.0.0.1:", popup_js)
+            self.assertIn("sync_err_perm", popup_js)
+            self.assertIn("sync_err_401", popup_js)
+            self.assertIn("sync_err_403", popup_js)
+            self.assertIn("sync_err_reach", popup_js)
+            self.assertIn("Browser permission denied", ext_i18n_js_chk)
+            self.assertIn("Invalid token (401)", ext_i18n_js_chk)
+            self.assertIn("Blocked by CORS/Host (403)", ext_i18n_js_chk)
+            self.assertIn("Cannot reach 127.0.0.1:", ext_i18n_js_chk)
 
             import shutil
             import subprocess
             node_bin = shutil.which("node")
             if node_bin:
                 for js_name in (
+                    "ext_i18n.js",
                     "background.js",
                     "content.js",
                     "popup.js",
@@ -975,7 +1037,8 @@ class TestXGuardExtension(unittest.TestCase):
             calm_js = (ext_dir / "calm_gate.js").read_text(encoding="utf-8")
             self.assertIn("AudioContext", calm_js)
             self.assertIn("visibilitychange", calm_js)
-            self.assertIn("Take a breath", calm_js)
+            self.assertIn("cg_try_again", calm_js)
+            self.assertIn("Take a breath", ext_i18n_js_chk)
 
             status_hide = cb.get_x_guard_status(ext_dir)
             self.assertTrue(status_hide["installed"])
@@ -1061,13 +1124,26 @@ class TestXGuardExtension(unittest.TestCase):
             ):
                 self.assertIn(token, shorts_js, f"Missing {token!r} in shorts_regulator.js")
 
-            # web_accessible_resources exposes shorts_blocked assets for all 4 wildcard origins
+            # ext_i18n.js included in required files, manifest, and defines all 7 languages + RTL
             manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("ext_i18n.js", cb.X_GUARD_REQUIRED_FILES)
+            ext_i18n_path = ext_dir / "ext_i18n.js"
+            self.assertTrue(ext_i18n_path.is_file())
+            ext_i18n_js = ext_i18n_path.read_text(encoding="utf-8")
+            for code in ('"en"', '"ar"', '"de"', '"tr"', '"fr"', '"id"', '"ur"'):
+                self.assertIn(code, ext_i18n_js)
+            self.assertIn("Hide Active • {count} blocked", ext_i18n_js)
+            self.assertIn("{used} used • {left} left", ext_i18n_js)
+            self.assertIn('document.documentElement.dir = RTL[next] ? "rtl" : "ltr"', ext_i18n_js)
+            for cs in manifest.get("content_scripts", []):
+                self.assertEqual(cs["js"][0], "ext_i18n.js")
+
+            # web_accessible_resources exposes ext_i18n.js + shorts_blocked assets for all 4 wildcard origins
             war = manifest.get("web_accessible_resources")
             self.assertIsInstance(war, list)
             self.assertGreaterEqual(len(war), 1)
             war_entry = war[0]
-            for res in ("shorts_blocked.html", "shorts_blocked.css", "shorts_blocked.js"):
+            for res in ("ext_i18n.js", "shorts_blocked.html", "shorts_blocked.css", "shorts_blocked.js"):
                 self.assertIn(res, war_entry["resources"])
             for pat in (
                 "https://*.youtube.com/*",
@@ -1085,10 +1161,10 @@ class TestXGuardExtension(unittest.TestCase):
             self.assertIn("SPA_URL_CHANGED", bg_js)
             self.assertIn("chrome.tabs.update(tabId,", bg_js)
 
-            # popup.js unambiguous status pill for Hide vs Budget modes
-            self.assertIn("Hide Active • ", popup_js)
+            # popup.js uses localized templates + blockedToday counter
+            self.assertIn("shorts_hide_active", popup_js)
             self.assertIn("blockedToday", popup_js)
-            self.assertIn(" used • ", popup_js)
+            self.assertIn("shorts_budget_pill", popup_js)
 
             # Default shortsConfig values match identically across all 3 scripts
             for snippet in (
@@ -1292,6 +1368,11 @@ class TestBridgeServer(unittest.TestCase):
             payload = json.loads(raw)
             self.assertEqual(payload["city"], "Amman")
             self.assertEqual(payload["extension_version"], cb.X_GUARD_EXT_VERSION)
+            self.assertIn("lang", payload)
+            self.assertIn("theme", payload)
+            self.assertIn(payload["theme"], ut.THEMES)
+            self.assertIn("anchor_mode", payload)
+            self.assertIn(payload["anchor_mode"], lp.ANCHOR_MODES)
             self.assertEqual(payload["guard"]["urges_defeated"], 0)
 
             # Valid POST /api/v1/urge-defeated -> 200 + increments counter
@@ -1325,8 +1406,8 @@ class TestPackageExtension(unittest.TestCase):
             )
             cr_zip = Path(result["chromium"])
             ff_zip = Path(result["firefox"])
-            self.assertEqual(cr_zip.name, "miqat-guard-chromium-v2.2.0.zip")
-            self.assertEqual(ff_zip.name, "miqat-guard-firefox-v2.2.0.zip")
+            self.assertEqual(cr_zip.name, "miqat-guard-chromium-v2.3.0.zip")
+            self.assertEqual(ff_zip.name, "miqat-guard-firefox-v2.3.0.zip")
             self.assertTrue(cr_zip.is_file())
             self.assertTrue(ff_zip.is_file())
 
@@ -1494,7 +1575,7 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     status_snap = win._build_bridge_status()
                     self.assertIn("prayer_curfew_active", status_snap)
                     self.assertIn("shorts_policy", status_snap)
-                    self.assertEqual(status_snap["extension_version"], "2.2.0")
+                    self.assertEqual(status_snap["extension_version"], "2.3.0")
 
                     # Dynamic city title & RTL switching
                     win._apply_new_location({
@@ -1563,6 +1644,68 @@ class TestOffscreenUISmoke(unittest.TestCase):
                     self.assertIn("2026-12-20", saved["days"])
                     self.assertEqual(saved["settings"]["update_repo"], "033A/miqat")
             finally:
+                if win is not None:
+                    win.stop_background_threads()
+                    win.game_guard.shutdown()
+                    win.bridge_server.stop()
+                    win.guard_tab.shutdown()
+                    win.tray.hide()
+                    win._force_quit = True
+                    win.close()
+                    win.deleteLater()
+                self.app.processEvents()
+                MIQAT.APP_DIR = orig_app_dir
+                MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.X_GUARD_EXT_DIR = orig_ext_dir
+                MIQAT.DATA_FILE = orig_data
+                MIQAT.CACHE_FILE = orig_cache
+
+    def test_live_language_switching_and_rtl(self):
+        from PyQt6.QtCore import Qt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            orig_data = MIQAT.DATA_FILE
+            orig_cache = MIQAT.CACHE_FILE
+            orig_app_dir = MIQAT.APP_DIR
+            orig_legacy = MIQAT.LEGACY_APP_DIR
+            orig_ext_dir = MIQAT.X_GUARD_EXT_DIR
+            MIQAT.APP_DIR = tmp_dir
+            MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.X_GUARD_EXT_DIR = tmp_dir / "miqat-guard-extension"
+            MIQAT.DATA_FILE = tmp_dir / "data.json"
+            MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
+            MIQAT.DATA_FILE.write_text(
+                json.dumps({"first_run_complete": True, "settings": {"bridge_port": 0, "language": "en"}}),
+                encoding="utf-8",
+            )
+            win = None
+            try:
+                with (
+                    mock.patch.object(MIQAT.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(MIQAT.LocationAutoDetector, "start", lambda self: None),
+                ):
+                    win = MIQAT.MiqatApp()
+                    win.set_app_language("ar", save=False)
+                    self.assertEqual(win.layoutDirection(), Qt.LayoutDirection.RightToLeft)
+                    self.assertIn(i18n.TRANSLATIONS["ar"]["nav_timeline"], win._nav_buttons[0].text())
+                    self.assertIn(i18n.TRANSLATIONS["ar"]["day_work"], win.day_type_bar._buttons["work_day"].text())
+                    self.assertEqual(win.bento_calm_gate._lbl_title.text(), i18n.TRANSLATIONS["ar"]["bento_calm_title"])
+                    self.assertEqual(win._build_bridge_status()["lang"], "ar")
+
+                    win.set_app_language("de", save=False)
+                    self.assertEqual(win.layoutDirection(), Qt.LayoutDirection.LeftToRight)
+                    self.assertIn(i18n.TRANSLATIONS["de"]["nav_timeline"], win._nav_buttons[0].text())
+                    self.assertIn(i18n.TRANSLATIONS["de"]["day_work"], win.day_type_bar._buttons["work_day"].text())
+                    self.assertEqual(win.bento_calm_gate._lbl_title.text(), i18n.TRANSLATIONS["de"]["bento_calm_title"])
+                    self.assertEqual(win._build_bridge_status()["lang"], "de")
+
+                    win.set_app_language("en", save=False)
+                    self.assertEqual(win.layoutDirection(), Qt.LayoutDirection.LeftToRight)
+                    self.assertEqual(win._build_bridge_status()["lang"], "en")
+            finally:
+                i18n.set_language("en")
                 if win is not None:
                     win.stop_background_threads()
                     win.game_guard.shutdown()
@@ -1994,7 +2137,7 @@ class TestBridgeShortsUsage(unittest.TestCase):
                 status["shorts_policy"],
                 {"block_during_focus": True, "block_before_prayer": True},
             )
-            self.assertEqual(status["extension_version"], "2.2.0")
+            self.assertEqual(status["extension_version"], "2.3.0")
         finally:
             srv.stop()
 
@@ -2097,6 +2240,132 @@ class TestMiqatDesignSystem(unittest.TestCase):
         for w in (arc, calm, gg_card, shorts_card):
             w.deleteLater()
         self.app.processEvents()
+
+    def test_six_themes_registry_qss_and_icons(self):
+        required_keys = {
+            "id", "name_key", "sidebar", "sidebar_active", "sidebar_text",
+            "bg", "card", "surface", "border", "primary", "accent",
+            "floating_bg", "floating_border", "danger", "warning",
+            "text", "text_secondary", "text_muted", "is_light",
+        }
+        self.assertEqual(len(ut.THEME_ORDER), 6)
+        self.assertEqual(len(ut.THEMES), 6)
+        self.assertEqual(ut.resolve_theme_id("nonexistent_theme"), "nocturnal_emerald")
+        self.assertEqual(ut.resolve_theme_id(None), "nocturnal_emerald")
+
+        orig_tid = ut.get_active_theme_id()
+        try:
+            for tid in ut.THEME_ORDER:
+                pal = ut.get_theme(tid)
+                self.assertTrue(required_keys.issubset(pal.keys()), f"Missing keys in {tid}")
+                qss = ut.build_qss(tid).upper()
+                self.assertTrue(len(qss) > 500)
+                self.assertIn(pal["bg"].upper(), qss, f"bg missing in QSS for {tid}")
+                self.assertIn(pal["primary"].upper(), qss, f"primary missing in QSS for {tid}")
+                ic = ut.get_icon("timeline", size=18, theme_id=tid)
+                self.assertFalse(ic.isNull(), f"Null icon for {tid}")
+                svg = ut.build_app_icon_svg(tid)
+                self.assertIn("<svg", svg)
+                self.assertIn(pal["primary"], svg)
+        finally:
+            ut.set_active_theme(orig_tid)
+
+    def test_extension_six_theme_css_and_theme_helper(self):
+        for css_name, css_fn in (
+            ("popup.css", cb.build_x_guard_popup_css),
+            ("calm_gate.css", cb.build_x_guard_calm_gate_css),
+            ("focus_blocked.css", cb.build_x_guard_focus_blocked_css),
+            ("shorts_blocked.css", cb.build_x_guard_shorts_blocked_css),
+        ):
+            css_text = css_fn()
+            for tid in ut.THEME_ORDER:
+                self.assertIn(f'[data-theme="{tid}"]', css_text, f"Missing {tid} in {css_name}")
+
+        popup_html = cb.build_x_guard_popup_html()
+        self.assertIn('id="themeSelect"', popup_html)
+        for tid in ut.THEME_ORDER:
+            self.assertIn(f'value="{tid}"', popup_html)
+
+        ext_js = cb.build_x_guard_ext_i18n_js()
+        self.assertIn("global.MiqatTheme", ext_js)
+        self.assertIn("getPillStyle", ext_js)
+        self.assertIn("resolveTheme", ext_js)
+        self.assertIn("applyTheme", ext_js)
+
+        import re
+        m = re.search(r"const DICTS = (\{.*?\n\});", ext_js, re.S)
+        self.assertIsNotNone(m, "DICTS block not found in ext_i18n.js")
+        dicts = json.loads(m.group(1))
+        self.assertEqual(set(dicts.keys()), {"en", "ar", "de", "tr", "fr", "id", "ur"})
+        en_keys = set(dicts["en"].keys())
+        theme_keys = {
+            "theme_lbl",
+            "theme_nocturnal_emerald",
+            "theme_warm_daylight",
+            "theme_frosted_aurora",
+            "theme_desert_dusk",
+            "theme_andalusian_cobalt",
+            "theme_oled_stealth",
+        }
+        self.assertTrue(theme_keys.issubset(en_keys))
+        for lang, d in dicts.items():
+            self.assertEqual(set(d.keys()), en_keys, f"Key mismatch in ext_i18n {lang}")
+
+    def test_live_apply_theme_all_six_themes_offscreen(self):
+        from unittest import mock
+
+        orig_app_dir = MIQAT.APP_DIR
+        orig_legacy = MIQAT.LEGACY_APP_DIR
+        orig_ext_dir = MIQAT.X_GUARD_EXT_DIR
+        orig_data = MIQAT.DATA_FILE
+        orig_cache = MIQAT.CACHE_FILE
+        orig_tid = ut.get_active_theme_id()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            MIQAT.APP_DIR = tmp_dir
+            MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.X_GUARD_EXT_DIR = tmp_dir / "no_ext"
+            MIQAT.DATA_FILE = tmp_dir / "data.json"
+            MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
+            MIQAT.DATA_FILE.write_text(
+                json.dumps({"days": {}, "settings": {"bridge_port": 0, "notifications": False}}),
+                encoding="utf-8",
+            )
+            win = None
+            try:
+                with (
+                    mock.patch.object(MIQAT.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(MIQAT.LocationAutoDetector, "start", lambda self: None),
+                    mock.patch.object(MIQAT.CitySearcher, "start", lambda self: None),
+                ):
+                    win = MIQAT.MiqatApp()
+                    for tid in ut.THEME_ORDER:
+                        applied = win.apply_theme(tid, save=True)
+                        self.assertEqual(applied, tid)
+                        self.assertEqual(win.data["theme"], tid)
+                        self.assertEqual(ut.get_active_theme_id(), tid)
+                        saved = json.loads(MIQAT.DATA_FILE.read_text(encoding="utf-8"))
+                        self.assertEqual(saved["theme"], tid)
+                        self.assertEqual(win._build_bridge_status()["theme"], tid)
+                    win.apply_theme("nocturnal_emerald", save=True)
+            finally:
+                if win is not None:
+                    win.stop_background_threads()
+                    win.game_guard.shutdown()
+                    win.bridge_server.stop()
+                    win.guard_tab.shutdown()
+                    win.tray.hide()
+                    win._force_quit = True
+                    win.close()
+                    win.deleteLater()
+                ut.set_active_theme(orig_tid)
+                self.app.processEvents()
+                MIQAT.APP_DIR = orig_app_dir
+                MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.X_GUARD_EXT_DIR = orig_ext_dir
+                MIQAT.DATA_FILE = orig_data
+                MIQAT.CACHE_FILE = orig_cache
 
 
 class TestThreeDayTypesAndPresets(unittest.TestCase):
@@ -2225,6 +2494,187 @@ class TestRepoLegalDocs(unittest.TestCase):
         readme = readme_path.read_text(encoding="utf-8")
         self.assertIn("GPL", readme)
         self.assertIn("CONTRIBUTING.md", readme)
+
+
+class TestAnchorModes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PyQt6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def tearDown(self):
+        i18n.set_anchor_mode("prayer")
+        i18n.set_language("en")
+
+    def test_circadian_five_anchors_strict_chronological_order(self):
+        cases = [
+            ("Amman", 31.9539, 35.9106, "Asia/Amman", date(2026, 6, 21)),
+            ("Amman", 31.9539, 35.9106, "Asia/Amman", date(2026, 12, 21)),
+            ("London", 51.5074, -0.1278, "Europe/London", date(2026, 6, 21)),
+            ("Oslo", 59.9139, 10.7522, "Europe/Oslo", date(2026, 6, 21)),
+            ("Oslo", 59.9139, 10.7522, "Europe/Oslo", date(2026, 12, 21)),
+        ]
+        for city, lat, lon, tz, target_d in cases:
+            anc = lp.calc_circadian_anchors(target_d, lat, lon, tz)
+            a1, a2, a3, a4, a5 = (
+                anc["Fajr"],
+                anc["Dhuhr"],
+                anc["Asr"],
+                anc["Maghrib"],
+                anc["Isha"],
+            )
+            self.assertEqual(anc["Sunrise"], a1)
+            self.assertTrue(
+                0 <= a1 < a2 < a3 < a4 < a5 <= 1439,
+                f"Bad ordering for {city} {target_d}: {anc}",
+            )
+            expected_noon = round((a1 + a4) / 2.0)
+            self.assertLessEqual(abs(a2 - expected_noon), 1)
+            self.assertLess(a3, a4)
+            self.assertLessEqual(a5, 1439)
+
+    def test_fixed_anchor_presets_and_normalization(self):
+        early = lp.calc_fixed_anchors(lp.FIXED_ANCHOR_PRESETS["early_bird"])
+        std = lp.calc_fixed_anchors(lp.FIXED_ANCHOR_PRESETS["standard"])
+        owl = lp.calc_fixed_anchors(lp.FIXED_ANCHOR_PRESETS["night_owl"])
+
+        self.assertEqual(early["Fajr"], 5 * 60 + 30)
+        self.assertEqual(early["Isha"], 20 * 60 + 30)
+        self.assertEqual(std["Fajr"], 7 * 60)
+        self.assertEqual(std["Dhuhr"], 12 * 60 + 30)
+        self.assertEqual(owl["Fajr"], 9 * 60)
+        self.assertEqual(owl["Isha"], 23 * 60 + 30)
+
+        # Malformed or out-of-order inputs safely clamp to strict ascending order
+        messy = lp.calc_fixed_anchors(
+            {
+                "anchor_1": "20:00",
+                "anchor_2": "08:00",
+                "anchor_3": "bad",
+                "anchor_4": "18:00",
+                "anchor_5": "23:55",
+            }
+        )
+        vals = [messy["Fajr"], messy["Dhuhr"], messy["Asr"], messy["Maghrib"], messy["Isha"]]
+        self.assertEqual(vals, sorted(vals))
+        self.assertEqual(len(set(vals)), 5)
+
+        # Existing installs default to 'prayer' and migration is idempotent
+        legacy: dict = {"days": {"2026-01-01": {}}}
+        self.assertTrue(lp.ensure_anchor_config(legacy))
+        self.assertEqual(legacy["anchor_mode"], "prayer")
+        self.assertEqual(legacy["fixed_anchors"], lp.DEFAULT_FIXED_ANCHORS)
+        self.assertFalse(lp.ensure_anchor_config(legacy))
+
+    def test_day_type_resolution_by_anchor_mode(self):
+        fri = date(2026, 12, 25)  # Friday
+        sc_mf = {"work_days": se.WORK_WEEK_PRESETS["mon_fri"], "today_override": {"date": None, "day_type": None}}
+        sc_st = {"work_days": se.WORK_WEEK_PRESETS["sun_thu"], "today_override": {"date": None, "day_type": None}}
+
+        self.assertEqual(se.resolve_day_type(fri, sc_mf, anchor_mode="prayer"), ("friday", False))
+        self.assertEqual(se.resolve_day_type(fri, sc_mf, anchor_mode="circadian"), ("work_day", False))
+        self.assertEqual(se.resolve_day_type(fri, sc_mf, anchor_mode="fixed"), ("work_day", False))
+        self.assertEqual(se.resolve_day_type(fri, sc_st, anchor_mode="circadian"), ("day_off", False))
+
+        # Leftover friday override is ignored in secular modes
+        sc_ov = {"work_days": se.WORK_WEEK_PRESETS["mon_fri"], "today_override": {"date": fri.isoformat(), "day_type": "friday"}}
+        self.assertEqual(se.resolve_day_type(fri, sc_ov, anchor_mode="circadian"), ("work_day", False))
+
+    def test_live_anchor_mode_switch_and_bridge_payload_offscreen(self):
+        from unittest import mock
+
+        orig_app_dir = MIQAT.APP_DIR
+        orig_legacy = MIQAT.LEGACY_APP_DIR
+        orig_ext_dir = MIQAT.X_GUARD_EXT_DIR
+        orig_data = MIQAT.DATA_FILE
+        orig_cache = MIQAT.CACHE_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            MIQAT.APP_DIR = tmp_dir
+            MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.X_GUARD_EXT_DIR = tmp_dir / "no_ext"
+            MIQAT.DATA_FILE = tmp_dir / "data.json"
+            MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
+            MIQAT.DATA_FILE.write_text(
+                json.dumps({"days": {}, "settings": {"bridge_port": 0, "notifications": False}}),
+                encoding="utf-8",
+            )
+            win = None
+            try:
+                with (
+                    mock.patch.object(MIQAT.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(MIQAT.LocationAutoDetector, "start", lambda self: None),
+                    mock.patch.object(MIQAT.CitySearcher, "start", lambda self: None),
+                ):
+                    win = MIQAT.MiqatApp()
+                    orig_task_ids = [t["id"] for t in win.data["day_profiles"]["work_day"]]
+
+                    # Default existing install -> prayer mode, Friday tab visible
+                    self.assertEqual(win.anchor_mode(), "prayer")
+                    self.assertFalse(win.day_type_bar._buttons["friday"].isHidden())
+
+                    # Switch to circadian -> Friday hidden, tasks preserved, secular bridge names
+                    win.set_anchor_mode("circadian", save=True)
+                    self.assertEqual(win.data["anchor_mode"], "circadian")
+                    self.assertEqual(win.prayer_arc._anchor_mode, "circadian")
+                    self.assertTrue(win.day_type_bar._buttons["friday"].isHidden())
+                    self.assertEqual([t["id"] for t in win.data["day_profiles"]["work_day"]], orig_task_ids)
+                    self.assertEqual(i18n.tr_anchor("Fajr"), "Sunrise")
+                    self.assertEqual(i18n.tr_anchor("Maghrib"), "Sunset")
+                    self.assertIn("Circadian", win._lbl_sched_title.text())
+                    payload_circ = win._build_bridge_status()
+                    self.assertEqual(payload_circ["anchor_mode"], "circadian")
+                    if payload_circ["next_prayer"]:
+                        self.assertIn(
+                            payload_circ["next_prayer"]["name"],
+                            {"Sunrise", "Solar Noon", "Afternoon Dip", "Sunset", "Wind-Down"},
+                        )
+
+                    # Switch to fixed -> Friday hidden, fixed panel visible, tasks preserved
+                    win.set_anchor_mode("fixed", save=True)
+                    self.assertEqual(win.data["anchor_mode"], "fixed")
+                    self.assertEqual(win.prayer_arc._anchor_mode, "fixed")
+                    self.assertTrue(win.day_type_bar._buttons["friday"].isHidden())
+                    self.assertFalse(win._fixed_anchors_panel.isHidden())
+                    self.assertEqual([t["id"] for t in win.data["day_profiles"]["work_day"]], orig_task_ids)
+                    payload_fix = win._build_bridge_status()
+                    self.assertEqual(payload_fix["anchor_mode"], "fixed")
+                    if payload_fix["next_prayer"]:
+                        self.assertIn(
+                            payload_fix["next_prayer"]["name"],
+                            {"Morning", "Midday", "Afternoon", "Evening", "Wind-Down"},
+                        )
+
+                    # FirstRunWelcomeDialog switches cleanly between modes
+                    w_dlg = tu.FirstRunWelcomeDialog(win.today_prayers, parent=win, location=win._location())
+                    w_dlg.set_anchor_mode("circadian")
+                    self.assertEqual(w_dlg.selected_anchor_mode(), "circadian")
+                    self.assertEqual(w_dlg.selected_work_days(), se.WORK_WEEK_PRESETS["mon_fri"])
+                    self.assertFalse(w_dlg.preview_tabs.isTabVisible(w_dlg.preview_tabs.indexOf(w_dlg._preview_lists["friday"])))
+                    w_dlg.close()
+                    w_dlg.deleteLater()
+
+                    # Switch back to prayer -> Friday restored, saved to disk
+                    win.set_anchor_mode("prayer", save=True)
+                    self.assertFalse(win.day_type_bar._buttons["friday"].isHidden())
+                    self.assertEqual(json.loads(MIQAT.DATA_FILE.read_text(encoding="utf-8"))["anchor_mode"], "prayer")
+            finally:
+                if win is not None:
+                    win.stop_background_threads()
+                    win.game_guard.shutdown()
+                    win.bridge_server.stop()
+                    win.guard_tab.shutdown()
+                    win.tray.hide()
+                    win._force_quit = True
+                    win.close()
+                    win.deleteLater()
+                self.app.processEvents()
+                MIQAT.APP_DIR = orig_app_dir
+                MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.X_GUARD_EXT_DIR = orig_ext_dir
+                MIQAT.DATA_FILE = orig_data
+                MIQAT.CACHE_FILE = orig_cache
 
 
 if __name__ == "__main__":

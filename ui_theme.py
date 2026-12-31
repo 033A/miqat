@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Centralized Miqat Design System tokens, inline SVG duotone icon pack, and QSS builder.
+"""Centralized Miqat 6-Theme Design System, inline SVG duotone icons, and QSS builder.
 
 Pure PyQt6 + Python stdlib (zero external image or font dependencies).
 """
@@ -7,6 +7,7 @@ Pure PyQt6 + Python stdlib (zero external image or font dependencies).
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from PyQt6.QtCore import QByteArray, QRectF, Qt
 from PyQt6.QtGui import QIcon, QPainter, QPixmap
@@ -18,33 +19,328 @@ except Exception:
 
 
 # ---------------------------------------------------------------------------
-# Exact Design System Tokens
+# Pure-Python Color & WCAG Contrast Helpers
 # ---------------------------------------------------------------------------
 
-COL_SIDEBAR = "#093624"          # Nocturnal Emerald
-COL_SIDEBAR_ACTIVE = "#124E35"   # Deep Jade (active nav pill)
-COL_SIDEBAR_HOVER = "#0D422C"
-COL_WINDOW_BG = "#111622"        # Dark Obsidian
-COL_CARD_BG = "#1A2130"          # Midnight Slate
-COL_CARD_BORDER = "rgba(255, 255, 255, 0.08)"
-COL_CARD_BORDER_HEX = "#2A3447"
-COL_TILE_BG = "#212A3C"          # Elevated / Inner Tile Surface
-COL_TILE_BORDER = "rgba(255, 255, 255, 0.06)"
+def _hex_to_rgb(color: str) -> tuple[int, int, int]:
+    c = str(color or "#000000").strip().lstrip("#")
+    if len(c) == 3:
+        c = "".join(ch * 2 for ch in c)
+    if len(c) != 6:
+        return (0, 0, 0)
+    try:
+        return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+    except ValueError:
+        return (0, 0, 0)
 
-COL_GOLD = "#E6C252"             # Champagne Gold
-COL_GOLD_SOFT = "rgba(230, 194, 82, 0.16)"
-COL_MINT = "#00E599"             # Aurora Mint
-COL_MINT_SOFT = "rgba(0, 229, 153, 0.14)"
-COL_JADE = "#124E35"             # Deep Jade
+
+def _rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    r, g, b = (max(0, min(255, int(v))) for v in rgb)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _rgba(color: str, alpha: float) -> str:
+    r, g, b = _hex_to_rgb(color)
+    a = max(0.0, min(1.0, float(alpha)))
+    return f"rgba({r}, {g}, {b}, {a:.2f})"
+
+
+def _mix_hex(a: str, b: str, t: float) -> str:
+    ra, ga, ba = _hex_to_rgb(a)
+    rb, gb, bb = _hex_to_rgb(b)
+    f = max(0.0, min(1.0, float(t)))
+    return _rgb_to_hex(
+        (
+            round(ra + (rb - ra) * f),
+            round(ga + (gb - ga) * f),
+            round(ba + (bb - ba) * f),
+        )
+    )
+
+
+def _relative_luminance(color: str) -> float:
+    def _lin(ch: int) -> float:
+        s = ch / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    r, g, b = _hex_to_rgb(color)
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def _contrast_ratio(c1: str, c2: str) -> float:
+    l1 = _relative_luminance(c1)
+    l2 = _relative_luminance(c2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _contrast_text(bg_hex: str, dark_ink: str = "#0B1018", light_ink: str = "#FFFFFF") -> str:
+    return dark_ink if _contrast_ratio(bg_hex, dark_ink) >= _contrast_ratio(bg_hex, light_ink) else light_ink
+
+
+# ---------------------------------------------------------------------------
+# 6-Theme Token Registry
+# ---------------------------------------------------------------------------
+
+DEFAULT_THEME_ID = "nocturnal_emerald"
+
+THEME_ORDER: tuple[str, ...] = (
+    "nocturnal_emerald",
+    "warm_daylight",
+    "frosted_aurora",
+    "desert_dusk",
+    "andalusian_cobalt",
+    "oled_stealth",
+)
+
+_RAW_THEMES: dict[str, dict[str, Any]] = {
+    "nocturnal_emerald": {
+        "id": "nocturnal_emerald",
+        "name_key": "theme_nocturnal_emerald",
+        "sidebar": "#093624",
+        "sidebar_active": "#124E35",
+        "sidebar_text": "#F8FAFC",
+        "bg": "#111622",
+        "card": "#1A2130",
+        "surface": "#212A3C",
+        "border": "rgba(255, 255, 255, 0.08)",
+        "border_hex": "#2A3447",
+        "primary": "#E6C252",
+        "accent": "#00E599",
+        "floating_bg": "#124E35",
+        "floating_border": "#00E599",
+        "danger": "#EF4444",
+        "warning": "#F59E0B",
+        "text": "#F8FAFC",
+        "text_secondary": "#94A3B8",
+        "text_muted": "#64748B",
+        "is_light": False,
+        "secondary_glow": "#38BDF8",
+    },
+    "warm_daylight": {
+        "id": "warm_daylight",
+        "name_key": "theme_warm_daylight",
+        "sidebar": "#EAE0CE",
+        "sidebar_active": "#DFD1B8",
+        "sidebar_text": "#23201C",
+        "bg": "#F7F2E8",
+        "card": "#FFFDF9",
+        "surface": "#F2EADF",
+        "border": "rgba(35, 32, 28, 0.12)",
+        "border_hex": "#D8CEBC",
+        "primary": "#C85A32",
+        "accent": "#4F7D63",
+        "floating_bg": "#E4EFE7",
+        "floating_border": "#5E8B6E",
+        "danger": "#DC2626",
+        "warning": "#D97706",
+        "text": "#20231E",
+        "text_secondary": "#57534E",
+        "text_muted": "#78716C",
+        "is_light": True,
+        "secondary_glow": "#8DA37C",
+    },
+    "frosted_aurora": {
+        "id": "frosted_aurora",
+        "name_key": "theme_frosted_aurora",
+        "sidebar": "#10132A",
+        "sidebar_active": "#1E244D",
+        "sidebar_text": "#F1F5FF",
+        "bg": "#0C0F22",
+        "card": "#161B36",
+        "surface": "#20274A",
+        "border": "rgba(148, 163, 255, 0.16)",
+        "border_hex": "#2F396B",
+        "primary": "#00E5FF",
+        "accent": "#00FF94",
+        "secondary_glow": "#A855F7",
+        "floating_bg": "#142F3B",
+        "floating_border": "#00E5FF",
+        "danger": "#F43F5E",
+        "warning": "#FBBF24",
+        "text": "#F1F5FF",
+        "text_secondary": "#A5B4FC",
+        "text_muted": "#6D78A8",
+        "is_light": False,
+    },
+    "desert_dusk": {
+        "id": "desert_dusk",
+        "name_key": "theme_desert_dusk",
+        "sidebar": "#221712",
+        "sidebar_active": "#332219",
+        "sidebar_text": "#F7EDE2",
+        "bg": "#16110E",
+        "card": "#201814",
+        "surface": "#2B201A",
+        "border": "rgba(245, 211, 162, 0.10)",
+        "border_hex": "#3C2D24",
+        "primary": "#D97724",
+        "accent": "#688E6B",
+        "floating_bg": "#212E22",
+        "floating_border": "#688E6B",
+        "danger": "#E05252",
+        "warning": "#E59F3C",
+        "text": "#F5E9DC",
+        "text_secondary": "#C4AC96",
+        "text_muted": "#8C7664",
+        "is_light": False,
+        "secondary_glow": "#925A31",
+    },
+    "andalusian_cobalt": {
+        "id": "andalusian_cobalt",
+        "name_key": "theme_andalusian_cobalt",
+        "sidebar": "#102B6B",
+        "sidebar_active": "#1C3F8F",
+        "sidebar_text": "#F8FAFC",
+        "bg": "#F4F7FA",
+        "card": "#FFFFFF",
+        "surface": "#EDF2F7",
+        "border": "rgba(16, 43, 107, 0.12)",
+        "border_hex": "#CBD5E1",
+        "primary": "#0D9488",
+        "accent": "#C89A2E",
+        "floating_bg": "#E6F6F4",
+        "floating_border": "#0D9488",
+        "danger": "#DC2626",
+        "warning": "#D97706",
+        "text": "#0F172A",
+        "text_secondary": "#475569",
+        "text_muted": "#64748B",
+        "is_light": True,
+        "secondary_glow": "#0284C7",
+    },
+    "oled_stealth": {
+        "id": "oled_stealth",
+        "name_key": "theme_oled_stealth",
+        "sidebar": "#000000",
+        "sidebar_active": "#14161B",
+        "sidebar_text": "#F4F4F5",
+        "bg": "#000000",
+        "card": "#0C0D10",
+        "surface": "#14161B",
+        "border": "#22252A",
+        "border_hex": "#22252A",
+        "primary": "#E4E4E7",
+        "accent": "#38BDF8",
+        "signal_mint": "#10B981",
+        "floating_bg": "#0A1A24",
+        "floating_border": "#38BDF8",
+        "danger": "#EF4444",
+        "warning": "#F59E0B",
+        "text": "#F4F4F5",
+        "text_secondary": "#A1A1AA",
+        "text_muted": "#71717A",
+        "is_light": False,
+        "secondary_glow": "#10B981",
+    },
+}
+
+
+def _enrich_theme(raw: dict[str, Any]) -> dict[str, Any]:
+    t = dict(raw)
+    is_light = bool(t["is_light"])
+    sidebar_is_light = _relative_luminance(t["sidebar"]) > 0.45
+    ok_col = str(t.get("signal_mint") or t["accent"])
+
+    t["ok"] = ok_col
+    t["secondary_glow"] = str(t.get("secondary_glow") or t["accent"])
+    t["sidebar_is_light"] = sidebar_is_light
+    t["swatches"] = [t["sidebar"], t["bg"], t["primary"], t["accent"]]
+    t["on_primary"] = _contrast_text(t["primary"])
+    t["on_accent"] = _contrast_text(t["accent"])
+    t["on_floating"] = _contrast_text(t["floating_bg"], dark_ink=t["text"], light_ink="#F8FAFC")
+
+    t["sidebar_hover"] = _mix_hex(t["sidebar"], t["sidebar_active"], 0.55)
+    t["sidebar_muted"] = _mix_hex(t["sidebar_text"], t["sidebar"], 0.35)
+    t["sidebar_inactive_text"] = _mix_hex(t["sidebar_text"], t["sidebar"], 0.22)
+    t["sidebar_footer_bg"] = (
+        _rgba(t["sidebar_text"], 0.06) if sidebar_is_light else _rgba("#000000", 0.26)
+    )
+    t["sidebar_border"] = (
+        _rgba(t["sidebar_text"], 0.14) if sidebar_is_light else _rgba("#FFFFFF", 0.10)
+    )
+
+    t["input_bg"] = _mix_hex(t["bg"], t["card"], 0.35) if not is_light else t["card"]
+    t["hover_bg"] = _mix_hex(t["surface"], t["text"], 0.08 if not is_light else 0.05)
+    t["pressed_bg"] = _mix_hex(t["surface"], t["bg"], 0.35)
+    t["disabled_bg"] = _mix_hex(t["bg"], t["surface"], 0.45)
+    t["border_strong"] = _rgba(t["text"], 0.20 if is_light else 0.16)
+    t["tile_border"] = _rgba(t["text"], 0.10 if is_light else 0.07)
+    t["active_card_bg"] = _mix_hex(t["card"], t["primary"], 0.10 if is_light else 0.09)
+
+    t["primary_soft"] = _rgba(t["primary"], 0.14 if is_light else 0.16)
+    t["primary_border"] = _rgba(t["primary"], 0.48 if is_light else 0.45)
+    t["accent_soft"] = _rgba(t["accent"], 0.14 if is_light else 0.14)
+    t["accent_border"] = _rgba(t["accent"], 0.45 if is_light else 0.45)
+    t["ok_soft"] = _rgba(ok_col, 0.14)
+    t["danger_soft"] = _rgba(t["danger"], 0.12 if is_light else 0.15)
+    t["warning_soft"] = _rgba(t["warning"], 0.13 if is_light else 0.14)
+
+    t["danger_text"] = "#B91C1C" if is_light else "#FCA5A5"
+    t["warning_text"] = "#B45309" if is_light else "#FCD34D"
+    t["ok_text"] = _mix_hex(ok_col, "#000000", 0.22) if is_light else ok_col
+    t["info_text"] = t["accent"] if not is_light else _mix_hex(t["accent"], "#000000", 0.20)
+    t["ring_mid"] = t["secondary_glow"]
+    return t
+
+
+THEMES: dict[str, dict[str, Any]] = {
+    tid: _enrich_theme(_RAW_THEMES[tid]) for tid in THEME_ORDER
+}
+
+_ACTIVE_THEME_ID: str = DEFAULT_THEME_ID
+
+
+def resolve_theme_id(theme_id: str | None) -> str:
+    if isinstance(theme_id, str) and theme_id in THEMES:
+        return theme_id
+    return DEFAULT_THEME_ID
+
+
+def get_active_theme_id() -> str:
+    return _ACTIVE_THEME_ID
+
+
+def get_theme(theme_id: str | None = None) -> dict[str, Any]:
+    tid = _ACTIVE_THEME_ID if theme_id is None else resolve_theme_id(theme_id)
+    return THEMES[tid]
+
+
+def set_active_theme(theme_id: str | None) -> dict[str, Any]:
+    global _ACTIVE_THEME_ID
+    _ACTIVE_THEME_ID = resolve_theme_id(theme_id)
+    return THEMES[_ACTIVE_THEME_ID]
+
+
+# ---------------------------------------------------------------------------
+# Backward-Compatible Design System Constants (Default: Nocturnal Emerald)
+# ---------------------------------------------------------------------------
+
+_DEF = THEMES[DEFAULT_THEME_ID]
+COL_SIDEBAR = _DEF["sidebar"]
+COL_SIDEBAR_ACTIVE = _DEF["sidebar_active"]
+COL_SIDEBAR_HOVER = _DEF["sidebar_hover"]
+COL_WINDOW_BG = _DEF["bg"]
+COL_CARD_BG = _DEF["card"]
+COL_CARD_BORDER = _DEF["border"]
+COL_CARD_BORDER_HEX = _DEF["border_hex"]
+COL_TILE_BG = _DEF["surface"]
+COL_TILE_BORDER = _DEF["tile_border"]
+
+COL_GOLD = _DEF["primary"]
+COL_GOLD_SOFT = _DEF["primary_soft"]
+COL_MINT = _DEF["accent"]
+COL_MINT_SOFT = _DEF["accent_soft"]
+COL_JADE = _DEF["floating_bg"]
 COL_JADE_BORDER = "#22C55E"
-COL_CRIMSON = "#EF4444"          # Alert Crimson
-COL_CRIMSON_SOFT = "rgba(239, 68, 68, 0.14)"
-COL_AMBER = "#F59E0B"            # Warning Amber
-COL_AMBER_SOFT = "rgba(245, 158, 11, 0.12)"
+COL_CRIMSON = _DEF["danger"]
+COL_CRIMSON_SOFT = _DEF["danger_soft"]
+COL_AMBER = _DEF["warning"]
+COL_AMBER_SOFT = _DEF["warning_soft"]
 
-COL_TEXT = "#F8FAFC"             # Primary typography
-COL_TEXT_SEC = "#94A3B8"         # Secondary typography
-COL_TEXT_MUTED = "#64748B"       # Muted typography
+COL_TEXT = _DEF["text"]
+COL_TEXT_SEC = _DEF["text_secondary"]
+COL_TEXT_MUTED = _DEF["text_muted"]
 
 DEFAULT_APP_ICON_PATH = (
     Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "miqat.svg"
@@ -52,76 +348,85 @@ DEFAULT_APP_ICON_PATH = (
 
 
 # ---------------------------------------------------------------------------
-# Pure SVG App Emblem (Crescent + Clock + Shield)
+# Pure SVG App Emblem (Crescent + Clock + Shield) — Theme-Parameterized
 # ---------------------------------------------------------------------------
 
-MIQAT_APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+def build_app_icon_svg(theme_id: str | None = None) -> str:
+    """Return theme-tinted scalable SVG app emblem (Crescent + Clock + Shield)."""
+    t = get_theme(theme_id)
+    bg_a = _mix_hex(t["sidebar"], t["primary"], 0.10) if not t["sidebar_is_light"] else t["sidebar_active"]
+    bg_b = t["sidebar"]
+    bg_c = t["bg"] if not t["sidebar_is_light"] else _mix_hex(t["sidebar"], t["primary"], 0.08)
+    primary = t["primary"]
+    accent = t["accent"]
+    mid = _mix_hex(primary, accent, 0.5)
+    shield_top = _mix_hex(t["sidebar"], accent, 0.22) if not t["sidebar_is_light"] else _mix_hex(t["card"], accent, 0.16)
+    shield_bot = t["sidebar"]
+    hand_col = t["sidebar_text"]
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0D422C"/>
-      <stop offset="52%" stop-color="#093624"/>
-      <stop offset="100%" stop-color="#111622"/>
+      <stop offset="0%" stop-color="{bg_a}"/>
+      <stop offset="52%" stop-color="{bg_b}"/>
+      <stop offset="100%" stop-color="{bg_c}"/>
     </linearGradient>
     <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#00E599" stop-opacity="0.75"/>
-      <stop offset="50%" stop-color="#124E35" stop-opacity="0.5"/>
-      <stop offset="100%" stop-color="#E6C252" stop-opacity="0.7"/>
+      <stop offset="0%" stop-color="{accent}" stop-opacity="0.78"/>
+      <stop offset="50%" stop-color="{bg_a}" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="{primary}" stop-opacity="0.75"/>
     </linearGradient>
     <linearGradient id="crescentGrad" x1="15%" y1="10%" x2="85%" y2="90%">
-      <stop offset="0%" stop-color="#E6C252"/>
-      <stop offset="55%" stop-color="#8CE08A"/>
-      <stop offset="100%" stop-color="#00E599"/>
+      <stop offset="0%" stop-color="{primary}"/>
+      <stop offset="55%" stop-color="{mid}"/>
+      <stop offset="100%" stop-color="{accent}"/>
     </linearGradient>
     <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#165E40"/>
-      <stop offset="100%" stop-color="#093624"/>
+      <stop offset="0%" stop-color="{shield_top}"/>
+      <stop offset="100%" stop-color="{shield_bot}"/>
     </linearGradient>
     <radialGradient id="coreGlow" cx="46%" cy="46%" r="42%">
-      <stop offset="0%" stop-color="#00E599" stop-opacity="0.28"/>
-      <stop offset="65%" stop-color="#124E35" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#093624" stop-opacity="0"/>
+      <stop offset="0%" stop-color="{accent}" stop-opacity="0.28"/>
+      <stop offset="65%" stop-color="{bg_a}" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="{bg_b}" stop-opacity="0"/>
     </radialGradient>
   </defs>
 
   <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="3"/>
   <circle cx="58" cy="58" r="46" fill="url(#coreGlow)"/>
 
-  <!-- Clock face tick marks -->
-  <g stroke="#E6C252" stroke-opacity="0.55" stroke-width="2.5" stroke-linecap="round">
+  <g stroke="{primary}" stroke-opacity="0.55" stroke-width="2.5" stroke-linecap="round">
     <line x1="58" y1="24" x2="58" y2="30"/>
     <line x1="58" y1="86" x2="58" y2="92"/>
     <line x1="24" y1="58" x2="30" y2="58"/>
     <line x1="86" y1="58" x2="92" y2="58"/>
   </g>
 
-  <!-- Subtle outer clock ring -->
-  <circle cx="58" cy="58" r="35" fill="none" stroke="#00E599" stroke-opacity="0.28" stroke-width="2"/>
-
-  <!-- Golden-to-mint crescent wrapping the clock -->
+  <circle cx="58" cy="58" r="35" fill="none" stroke="{accent}" stroke-opacity="0.28" stroke-width="2"/>
   <path d="M76 23.5 A38 38 0 1 0 92 75 A31 31 0 1 1 76 23.5 Z" fill="url(#crescentGrad)"/>
 
-  <!-- Clock hands -->
   <g stroke-linecap="round" stroke-linejoin="round">
-    <line x1="58" y1="58" x2="58" y2="38" stroke="#F8FAFC" stroke-width="4"/>
-    <line x1="58" y1="58" x2="73" y2="52" stroke="#E6C252" stroke-width="3.5"/>
-    <circle cx="58" cy="58" r="4.5" fill="#E6C252" stroke="#093624" stroke-width="1.5"/>
+    <line x1="58" y1="58" x2="58" y2="38" stroke="{hand_col}" stroke-width="4"/>
+    <line x1="58" y1="58" x2="73" y2="52" stroke="{primary}" stroke-width="3.5"/>
+    <circle cx="58" cy="58" r="4.5" fill="{primary}" stroke="{bg_b}" stroke-width="1.5"/>
   </g>
 
-  <!-- Guard Shield badge (bottom-right) -->
   <g transform="translate(68, 62)">
     <path d="M23 4 L42 11.5 L42 25.5 C42 38.5 33.8 48.5 23 53 C12.2 48.5 4 38.5 4 25.5 L4 11.5 Z"
-          fill="url(#shieldGrad)" stroke="#E6C252" stroke-width="3" stroke-linejoin="round"/>
+          fill="url(#shieldGrad)" stroke="{primary}" stroke-width="3" stroke-linejoin="round"/>
     <path d="M23 9.5 L36.5 15 L36.5 25 C36.5 34.5 30.6 42.2 23 46 C15.4 42.2 9.5 34.5 9.5 25 L9.5 15 Z"
-          fill="#00E599" fill-opacity="0.16" stroke="#00E599" stroke-opacity="0.55" stroke-width="1.2" stroke-linejoin="round"/>
-    <path d="M15.5 27.5 L20.8 32.8 L31.2 21.5" fill="none" stroke="#00E599" stroke-width="3.6"
+          fill="{accent}" fill-opacity="0.16" stroke="{accent}" stroke-opacity="0.55" stroke-width="1.2" stroke-linejoin="round"/>
+    <path d="M15.5 27.5 L20.8 32.8 L31.2 21.5" fill="none" stroke="{accent}" stroke-width="3.6"
           stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 </svg>
 """
 
 
+MIQAT_APP_ICON_SVG = build_app_icon_svg(DEFAULT_THEME_ID)
+
+
 # ---------------------------------------------------------------------------
-# Duotone Icon Pack (24x24, 1.75px strokes, emerald/gold duotone fills)
+# Duotone Icon Pack (24x24, 1.75px strokes, theme-aware duotone fills)
 # ---------------------------------------------------------------------------
 
 DUOTONE_ICONS: dict[str, str] = {
@@ -177,7 +482,6 @@ DUOTONE_ICONS: dict[str, str] = {
   <path d="M5 4.5h14v11l-7 4.2-7-4.2v-11Z" fill="{fill}" fill-opacity="0.22" stroke="{stroke}" stroke-width="1.75" stroke-linejoin="round"/>
   <path d="M9.2 8.2h5.6M9.2 11.4h4.2M9.2 14.6h5.6M9.2 8.2v6.4" stroke="{stroke}" stroke-width="1.6" stroke-linecap="round"/>
 </svg>""",
-    # Prayer phase duotone icons
     "Fajr": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
   <path d="M4 17.5h16" stroke="{stroke}" stroke-width="1.75" stroke-linecap="round"/>
   <path d="M7.5 17.5a4.5 4.5 0 0 1 9 0" fill="{fill}" fill-opacity="0.28" stroke="{stroke}" stroke-width="1.75"/>
@@ -211,7 +515,11 @@ DUOTONE_ICONS: dict[str, str] = {
 </svg>""",
 }
 
-_PIXMAP_CACHE: dict[tuple[str, int, str, str], QPixmap] = {}
+_PIXMAP_CACHE: dict[tuple[str, int, str, str, str], QPixmap] = {}
+
+
+def clear_icon_cache() -> None:
+    _PIXMAP_CACHE.clear()
 
 
 def render_svg_pixmap(svg_str: str, size: int = 24) -> QPixmap:
@@ -230,7 +538,6 @@ def render_svg_pixmap(svg_str: str, size: int = 24) -> QPixmap:
             painter.end()
             return pm
 
-    # Fallback via Qt image plugin loader
     fallback = QPixmap()
     if fallback.loadFromData(data, "SVG"):
         return fallback.scaled(
@@ -247,12 +554,24 @@ def get_pixmap(
     size: int = 20,
     active: bool = False,
     color: str | None = None,
+    theme_id: str | None = None,
+    on_sidebar: bool = False,
 ) -> QPixmap:
-    """Return a cached duotone SVG QPixmap for a named icon."""
+    """Return a cached duotone SVG QPixmap keyed by (name, size, stroke, fill, theme_id)."""
+    resolved_tid = _ACTIVE_THEME_ID if theme_id is None else resolve_theme_id(theme_id)
+    t = THEMES[resolved_tid]
     template = DUOTONE_ICONS.get(name, DUOTONE_ICONS["timeline"])
-    stroke = color or (COL_GOLD if active else "#CBD5E1")
-    fill = color or (COL_GOLD if active else COL_MINT)
-    key = (name, int(size), stroke, fill)
+    if color is not None:
+        stroke = color
+        fill = color
+    elif on_sidebar:
+        stroke = t["primary"] if active else t["sidebar_inactive_text"]
+        fill = t["primary"] if active else t["accent"]
+    else:
+        stroke = t["primary"] if active else t["text_secondary"]
+        fill = t["primary"] if active else t["accent"]
+
+    key = (name, int(size), stroke, fill, resolved_tid)
     cached = _PIXMAP_CACHE.get(key)
     if cached is not None and not cached.isNull():
         return cached
@@ -267,22 +586,39 @@ def get_icon(
     size: int = 20,
     active: bool = False,
     color: str | None = None,
+    theme_id: str | None = None,
+    on_sidebar: bool = False,
 ) -> QIcon:
-    """Return a QIcon containing both default and selected states for a duotone SVG."""
+    """Return a QIcon with theme-aware normal/active duotone SVG pixmaps."""
     if color is not None or active:
-        return QIcon(get_pixmap(name, size=size, active=active, color=color))
+        return QIcon(
+            get_pixmap(name, size=size, active=active, color=color, theme_id=theme_id, on_sidebar=on_sidebar)
+        )
     icon = QIcon()
-    icon.addPixmap(get_pixmap(name, size=size, active=False), QIcon.Mode.Normal, QIcon.State.Off)
-    icon.addPixmap(get_pixmap(name, size=size, active=True), QIcon.Mode.Normal, QIcon.State.On)
-    icon.addPixmap(get_pixmap(name, size=size, active=True), QIcon.Mode.Active, QIcon.State.On)
+    icon.addPixmap(
+        get_pixmap(name, size=size, active=False, theme_id=theme_id, on_sidebar=on_sidebar),
+        QIcon.Mode.Normal,
+        QIcon.State.Off,
+    )
+    icon.addPixmap(
+        get_pixmap(name, size=size, active=True, theme_id=theme_id, on_sidebar=on_sidebar),
+        QIcon.Mode.Normal,
+        QIcon.State.On,
+    )
+    icon.addPixmap(
+        get_pixmap(name, size=size, active=True, theme_id=theme_id, on_sidebar=on_sidebar),
+        QIcon.Mode.Active,
+        QIcon.State.On,
+    )
     return icon
 
 
-def create_miqat_app_icon() -> QIcon:
+def create_miqat_app_icon(theme_id: str | None = None) -> QIcon:
     """Build multi-resolution Miqat window/tray icon from inline SVG emblem."""
+    svg = build_app_icon_svg(theme_id)
     icon = QIcon()
     for sz in (32, 64, 128):
-        pm = render_svg_pixmap(MIQAT_APP_ICON_SVG, sz)
+        pm = render_svg_pixmap(svg, sz)
         if not pm.isNull():
             icon.addPixmap(pm)
     return icon
@@ -301,35 +637,52 @@ def export_app_icon_svg(target_path: Path | None = None) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Global PyQt6 QSS Theme
+# Theme-Aware Global PyQt6 QSS Builder
 # ---------------------------------------------------------------------------
 
-def build_app_qss() -> str:
-    """Build the unified Miqat Design System QSS stylesheet."""
+def build_qss(theme_id: str | None = None) -> str:
+    """Build the complete unified Miqat QSS stylesheet for ``theme_id``."""
+    t = get_theme(theme_id)
+    is_light = bool(t["is_light"])
+    prim_hover = _mix_hex(t["primary"], "#FFFFFF" if not is_light else "#000000", 0.14)
+    fl_hover = _mix_hex(t["floating_bg"], t["accent"], 0.16)
+    scroll_bg = _rgba(t["text_secondary"], 0.30 if not is_light else 0.36)
+    scroll_hover = _rgba(t["accent"], 0.52)
+    tab_sel_text = t["primary"] if not is_light else _mix_hex(t["primary"], "#000000", 0.18)
+    acc_btn_text = _mix_hex(t["accent"], "#000000", 0.25) if is_light else t["accent"]
+    acc_btn_bg = _rgba(t["accent"], 0.14 if is_light else 0.16)
+    prim_btn_fg = t["on_floating"] if not is_light else t["text"]
+    check_border = _rgba(t["text"], 0.32 if is_light else 0.24)
+    nav_checked_fg = t["sidebar_text"]
+    nav_hover_fg = t["sidebar_text"]
+    btn_border = _rgba(t["text"], 0.14 if is_light else 0.10)
+    btn_border_hover = _rgba(t["text"], 0.24 if is_light else 0.18)
+    menu_bg = t["card"]
+
     return f"""
-QMainWindow, QWidget {{
-    background-color: {COL_WINDOW_BG};
-    color: {COL_TEXT};
+QMainWindow, QWidget, QDialog {{
+    background-color: {t["bg"]};
+    color: {t["text"]};
     font-family: "Noto Sans", "Inter", system-ui, sans-serif;
     font-size: 13px;
 }}
 QFrame#sidebar {{
-    background-color: {COL_SIDEBAR};
+    background-color: {t["sidebar"]};
     border: none;
-    border-right: 1px solid {COL_CARD_BORDER};
+    border-right: 1px solid {t["sidebar_border"]};
 }}
 QFrame#sidebar QLabel {{
     background: transparent;
     border: none;
 }}
 QFrame#sidebarFooter {{
-    background-color: rgba(17, 22, 34, 0.35);
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: {t["sidebar_footer_bg"]};
+    border-top: 1px solid {t["sidebar_border"]};
     border-radius: 10px;
 }}
 QPushButton#navBtn {{
     background-color: transparent;
-    color: #CBD5E1;
+    color: {t["sidebar_inactive_text"]};
     border: none;
     border-left: 3px solid transparent;
     border-radius: 10px;
@@ -339,42 +692,42 @@ QPushButton#navBtn {{
     text-align: left;
 }}
 QPushButton#navBtn:hover {{
-    background-color: {COL_SIDEBAR_HOVER};
-    color: {COL_TEXT};
+    background-color: {t["sidebar_hover"]};
+    color: {nav_hover_fg};
 }}
 QPushButton#navBtn:checked {{
-    background-color: {COL_SIDEBAR_ACTIVE};
-    color: {COL_TEXT};
-    border-left: 3px solid {COL_GOLD};
+    background-color: {t["sidebar_active"]};
+    color: {nav_checked_fg};
+    border-left: 3px solid {t["primary"]};
     font-weight: 700;
 }}
 QFrame#card, QFrame#bentoCard, QFrame#heroCard {{
-    background-color: {COL_CARD_BG};
-    border: 1px solid {COL_CARD_BORDER};
+    background-color: {t["card"]};
+    border: 1px solid {t["border"]};
     border-radius: 14px;
 }}
 QFrame#innerTile {{
-    background-color: {COL_TILE_BG};
-    border: 1px solid {COL_TILE_BORDER};
+    background-color: {t["surface"]};
+    border: 1px solid {t["tile_border"]};
     border-radius: 10px;
 }}
 QFrame#activeCard {{
-    background-color: #1D2824;
-    border: 1.5px solid {COL_GOLD};
+    background-color: {t["active_card_bg"]};
+    border: 1.5px solid {t["primary"]};
     border-radius: 14px;
 }}
 QTabWidget::pane {{
-    border: 1px solid {COL_CARD_BORDER};
+    border: 1px solid {t["border"]};
     border-radius: 14px;
-    background: {COL_CARD_BG};
+    background: {t["card"]};
     padding: 8px;
 }}
 QTabBar::tab {{
-    background: {COL_TILE_BG};
-    color: {COL_TEXT_SEC};
+    background: {t["surface"]};
+    color: {t["text_secondary"]};
     padding: 7px 14px;
     margin-right: 6px;
-    border: 1px solid {COL_CARD_BORDER};
+    border: 1px solid {t["border"]};
     border-bottom: none;
     border-top-left-radius: 9px;
     border-top-right-radius: 9px;
@@ -382,147 +735,147 @@ QTabBar::tab {{
     font-size: 12.5px;
 }}
 QTabBar::tab:hover {{
-    background: #283348;
-    color: {COL_TEXT};
+    background: {t["hover_bg"]};
+    color: {t["text"]};
 }}
 QTabBar::tab:selected {{
-    background: {COL_JADE};
-    color: {COL_GOLD};
-    border-color: rgba(230, 194, 82, 0.35);
-    border-bottom: 2px solid {COL_GOLD};
+    background: {t["floating_bg"]};
+    color: {tab_sel_text};
+    border-color: {t["primary_border"]};
+    border-bottom: 2px solid {t["primary"]};
 }}
 QPushButton {{
-    background-color: {COL_TILE_BG};
-    color: {COL_TEXT};
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: {t["surface"]};
+    color: {t["text"]};
+    border: 1px solid {btn_border};
     border-radius: 8px;
     padding: 6px 12px;
     font-weight: 600;
     font-size: 12.5px;
 }}
 QPushButton:hover {{
-    background-color: #2A364C;
-    border-color: rgba(255, 255, 255, 0.18);
+    background-color: {t["hover_bg"]};
+    border-color: {btn_border_hover};
 }}
 QPushButton:pressed {{
-    background-color: #1B2333;
+    background-color: {t["pressed_bg"]};
 }}
 QPushButton:disabled {{
-    background-color: #161C29;
-    color: {COL_TEXT_MUTED};
-    border-color: rgba(255, 255, 255, 0.05);
+    background-color: {t["disabled_bg"]};
+    color: {t["text_muted"]};
+    border-color: {t["border"]};
 }}
 QPushButton#primary {{
-    background-color: {COL_JADE};
-    border: 1px solid rgba(0, 229, 153, 0.55);
-    color: {COL_TEXT};
+    background-color: {t["floating_bg"]};
+    border: 1px solid {t["floating_border"]};
+    color: {prim_btn_fg};
 }}
 QPushButton#primary:hover {{
-    background-color: #166041;
-    border-color: {COL_MINT};
+    background-color: {fl_hover};
+    border-color: {t["accent"]};
 }}
 QPushButton#primary:disabled {{
-    background-color: #0F2B20;
-    border-color: rgba(0, 229, 153, 0.2);
-    color: {COL_TEXT_SEC};
+    background-color: {t["disabled_bg"]};
+    border-color: {t["border"]};
+    color: {t["text_muted"]};
 }}
 QPushButton#goldBtn {{
-    background-color: {COL_GOLD};
-    border: 1px solid {COL_GOLD};
-    color: {COL_WINDOW_BG};
+    background-color: {t["primary"]};
+    border: 1px solid {t["primary"]};
+    color: {t["on_primary"]};
     font-weight: 800;
 }}
 QPushButton#goldBtn:hover {{
-    background-color: #EFD06D;
+    background-color: {prim_hover};
 }}
 QPushButton#accent {{
-    background-color: #0E4431;
-    border: 1px solid rgba(0, 229, 153, 0.45);
-    color: {COL_MINT};
+    background-color: {acc_btn_bg};
+    border: 1px solid {t["accent_border"]};
+    color: {acc_btn_text};
 }}
 QPushButton#accent:hover {{
-    background-color: {COL_JADE};
-    border-color: {COL_MINT};
+    background-color: {t["floating_bg"]};
+    border-color: {t["accent"]};
 }}
 QPushButton#warn {{
-    background-color: rgba(245, 158, 11, 0.18);
-    border: 1px solid {COL_AMBER};
-    color: #FCD34D;
+    background-color: {t["warning_soft"]};
+    border: 1px solid {t["warning"]};
+    color: {t["warning_text"]};
 }}
 QPushButton#warn:hover {{
-    background-color: rgba(245, 158, 11, 0.28);
+    background-color: {_rgba(t["warning"], 0.26)};
 }}
 QPushButton#danger {{
-    background-color: {COL_CRIMSON_SOFT};
-    border: 1px solid {COL_CRIMSON};
-    color: #FCA5A5;
+    background-color: {t["danger_soft"]};
+    border: 1px solid {t["danger"]};
+    color: {t["danger_text"]};
 }}
 QPushButton#danger:hover {{
-    background-color: rgba(239, 68, 68, 0.25);
+    background-color: {_rgba(t["danger"], 0.24)};
 }}
 QLineEdit, QComboBox, QSpinBox, QTextEdit, QListWidget, QTimeEdit {{
-    background-color: #131926;
-    color: {COL_TEXT};
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: {t["input_bg"]};
+    color: {t["text"]};
+    border: 1px solid {btn_border};
     border-radius: 8px;
     padding: 5px 8px;
 }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTextEdit:focus, QTimeEdit:focus {{
-    border-color: {COL_MINT};
+    border-color: {t["accent"]};
 }}
 QComboBox::drop-down {{
     border: none;
     width: 22px;
 }}
 QComboBox QAbstractItemView {{
-    background-color: {COL_CARD_BG};
-    color: {COL_TEXT};
-    border: 1px solid {COL_CARD_BORDER_HEX};
-    selection-background-color: {COL_JADE};
-    selection-color: {COL_GOLD};
+    background-color: {t["card"]};
+    color: {t["text"]};
+    border: 1px solid {t["border_hex"]};
+    selection-background-color: {t["floating_bg"]};
+    selection-color: {t["primary"] if not is_light else t["text"]};
 }}
 QProgressBar {{
-    background-color: #111622;
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    background-color: {t["bg"]};
+    border: 1px solid {t["border"]};
     border-radius: 5px;
     text-align: center;
-    color: {COL_TEXT};
+    color: {t["text"]};
 }}
 QProgressBar::chunk {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {COL_JADE}, stop:0.55 {COL_MINT}, stop:1 {COL_GOLD});
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {t["floating_bg"]}, stop:0.55 {t["accent"]}, stop:1 {t["primary"]});
     border-radius: 4px;
 }}
-QCheckBox {{
+QCheckBox, QRadioButton {{
     spacing: 7px;
-    color: {COL_TEXT};
+    color: {t["text"]};
 }}
 QCheckBox::indicator {{
     width: 16px;
     height: 16px;
     border-radius: 5px;
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    background: #131926;
+    border: 1px solid {check_border};
+    background: {t["input_bg"]};
 }}
 QCheckBox::indicator:hover {{
-    border-color: {COL_MINT};
+    border-color: {t["accent"]};
 }}
 QCheckBox::indicator:checked {{
-    background: {COL_MINT};
-    border-color: {COL_MINT};
+    background: {t["accent"]};
+    border-color: {t["accent"]};
 }}
 QSlider::groove:horizontal {{
     height: 5px;
-    background: #111622;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: {t["bg"]};
+    border: 1px solid {t["border"]};
     border-radius: 3px;
 }}
 QSlider::sub-page:horizontal {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {COL_JADE}, stop:1 {COL_MINT});
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {t["floating_bg"]}, stop:1 {t["accent"]});
     border-radius: 3px;
 }}
 QSlider::handle:horizontal {{
-    background: {COL_MINT};
-    border: 2px solid {COL_WINDOW_BG};
+    background: {t["accent"]};
+    border: 2px solid {t["bg"]};
     width: 14px;
     height: 14px;
     margin: -5px 0;
@@ -538,18 +891,33 @@ QScrollBar:vertical {{
     margin: 2px;
 }}
 QScrollBar::handle:vertical {{
-    background: rgba(148, 163, 184, 0.28);
+    background: {scroll_bg};
     min-height: 28px;
     border-radius: 4px;
 }}
 QScrollBar::handle:vertical:hover {{
-    background: rgba(0, 229, 153, 0.48);
+    background: {scroll_hover};
 }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
     height: 0px;
 }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
     background: transparent;
+}}
+QMenu {{
+    background-color: {menu_bg};
+    color: {t["text"]};
+    border: 1px solid {t["border_hex"]};
+    border-radius: 8px;
+    padding: 4px;
+}}
+QMenu::item {{
+    padding: 6px 14px;
+    border-radius: 6px;
+}}
+QMenu::item:selected {{
+    background-color: {t["floating_bg"]};
+    color: {t["text"]};
 }}
 QLabel {{
     background: transparent;
@@ -558,7 +926,18 @@ QLabel {{
 """
 
 
+build_app_qss = build_qss
+
+
 __all__ = [
+    "DEFAULT_THEME_ID",
+    "THEME_ORDER",
+    "THEMES",
+    "resolve_theme_id",
+    "get_active_theme_id",
+    "get_theme",
+    "set_active_theme",
+    "clear_icon_cache",
     "COL_SIDEBAR",
     "COL_SIDEBAR_ACTIVE",
     "COL_SIDEBAR_HOVER",
@@ -582,6 +961,7 @@ __all__ = [
     "COL_TEXT_SEC",
     "COL_TEXT_MUTED",
     "DEFAULT_APP_ICON_PATH",
+    "build_app_icon_svg",
     "MIQAT_APP_ICON_SVG",
     "DUOTONE_ICONS",
     "render_svg_pixmap",
@@ -589,5 +969,6 @@ __all__ = [
     "get_icon",
     "create_miqat_app_icon",
     "export_app_icon_svg",
+    "build_qss",
     "build_app_qss",
 ]

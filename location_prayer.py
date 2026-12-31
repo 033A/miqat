@@ -21,6 +21,67 @@ from PyQt6.QtCore import QThread, pyqtSignal
 USER_AGENT = "Miqat/2.0"
 PRAYER_KEYS = ("Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha")
 
+ANCHOR_MODES: tuple[str, ...] = ("prayer", "circadian", "fixed")
+DEFAULT_ANCHOR_MODE: str = "prayer"
+ANCHOR_SLOTS: tuple[str, ...] = ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha")
+ANCHOR_KEYS: tuple[str, ...] = ("anchor_1", "anchor_2", "anchor_3", "anchor_4", "anchor_5")
+SLOT_TO_ANCHOR_KEY: dict[str, str] = dict(zip(ANCHOR_SLOTS, ANCHOR_KEYS))
+
+FIXED_ANCHOR_PRESETS: dict[str, dict[str, str]] = {
+    "early_bird": {
+        "anchor_1": "05:30",
+        "anchor_2": "11:00",
+        "anchor_3": "14:00",
+        "anchor_4": "17:30",
+        "anchor_5": "20:30",
+    },
+    "standard": {
+        "anchor_1": "07:00",
+        "anchor_2": "12:30",
+        "anchor_3": "15:30",
+        "anchor_4": "18:30",
+        "anchor_5": "21:30",
+    },
+    "night_owl": {
+        "anchor_1": "09:00",
+        "anchor_2": "14:00",
+        "anchor_3": "17:00",
+        "anchor_4": "20:30",
+        "anchor_5": "23:30",
+    },
+}
+DEFAULT_FIXED_ANCHORS: dict[str, str] = dict(FIXED_ANCHOR_PRESETS["standard"])
+
+ANCHOR_ENGLISH_NAMES: dict[str, dict[str, str]] = {
+    "prayer": {
+        "Fajr": "Fajr",
+        "Sunrise": "Sunrise",
+        "Dhuhr": "Dhuhr",
+        "Asr": "Asr",
+        "Maghrib": "Maghrib",
+        "Isha": "Isha",
+        "Bedtime": "Bedtime",
+    },
+    "circadian": {
+        "Fajr": "Sunrise",
+        "Sunrise": "Sunrise",
+        "Dhuhr": "Solar Noon",
+        "Asr": "Afternoon Dip",
+        "Maghrib": "Sunset",
+        "Isha": "Wind-Down",
+        "Bedtime": "Bedtime",
+    },
+    "fixed": {
+        "Fajr": "Morning",
+        "Sunrise": "Morning",
+        "Dhuhr": "Midday",
+        "Asr": "Afternoon",
+        "Maghrib": "Evening",
+        "Isha": "Wind-Down",
+        "Bedtime": "Bedtime",
+    },
+}
+
 # ---------------------------------------------------------------------------
 # Public Constants
 # ---------------------------------------------------------------------------
@@ -509,6 +570,158 @@ def calc_solar_fallback(
     }
 
 
+def normalize_anchor_mode(mode) -> str:
+    """Return a valid anchor mode ('prayer', 'circadian', 'fixed'), defaulting to 'prayer'."""
+    if isinstance(mode, str):
+        clean = mode.strip().lower()
+        if clean in ANCHOR_MODES:
+            return clean
+    return DEFAULT_ANCHOR_MODE
+
+
+def _format_hhmm(minutes: int) -> str:
+    m = max(0, min(1439, int(minutes)))
+    h, mm = divmod(m, 60)
+    return f"{h:02d}:{mm:02d}"
+
+
+def ensure_anchor_config(data: dict) -> bool:
+    """Ensure ``data['anchor_mode']`` and ``data['fixed_anchors']`` exist and are valid.
+
+    Existing installs default to ``"prayer"`` for 100% backward compatibility.
+    Strictly idempotent: returns ``True`` only when *data* is modified.
+    """
+    modified = False
+    mode = normalize_anchor_mode(data.get("anchor_mode"))
+    if data.get("anchor_mode") != mode or not isinstance(data.get("anchor_mode"), str):
+        data["anchor_mode"] = mode
+        modified = True
+
+    raw_fixed = data.get("fixed_anchors")
+    if not isinstance(raw_fixed, dict):
+        data["fixed_anchors"] = dict(DEFAULT_FIXED_ANCHORS)
+        return True
+
+    for key in ANCHOR_KEYS:
+        val = raw_fixed.get(key)
+        clean: str | None = None
+        if isinstance(val, str):
+            try:
+                clean = _format_hhmm(parse_hhmm(val))
+            except ValueError:
+                clean = None
+        target = clean if clean is not None else DEFAULT_FIXED_ANCHORS[key]
+        if raw_fixed.get(key) != target:
+            raw_fixed[key] = target
+            modified = True
+
+    return modified
+
+
+def calc_circadian_anchors(
+    d: date,
+    lat: float,
+    lon: float,
+    tz_name: str = "Asia/Amman",
+) -> dict[str, int]:
+    """Compute 5 science-based solar circadian anchors reusing local solar math.
+
+    Guarantees strict chronological order inside ``[0, 1439]``:
+    ``Sunrise < Solar Noon < Afternoon Dip < Sunset < Wind-Down``.
+    """
+    solar = calc_solar_fallback(d, lat, lon, tz_name=tz_name)
+    anchor_1 = max(0, min(1435, int(solar["Sunrise"])))
+    anchor_4 = max(anchor_1 + 3, min(1438, int(solar["Maghrib"])))
+
+    noon_raw = round((anchor_1 + anchor_4) / 2.0)
+    anchor_2 = max(anchor_1 + 1, min(anchor_4 - 2, int(noon_raw)))
+
+    max_dip = (anchor_4 - 15) if (anchor_4 - anchor_2) > 20 else (anchor_4 - 1)
+    anchor_3 = max(anchor_2 + 1, min(max_dip, anchor_2 + 150))
+
+    anchor_5 = min(1439, max(anchor_4 + 1, anchor_4 + 90))
+
+    return {
+        "Fajr": anchor_1,
+        "Sunrise": anchor_1,
+        "Dhuhr": anchor_2,
+        "Asr": anchor_3,
+        "Maghrib": anchor_4,
+        "Isha": anchor_5,
+    }
+
+
+def calc_fixed_anchors(fixed_anchors: dict | None = None) -> dict[str, int]:
+    """Parse user-editable clock anchors into strictly ordered 5-slot minutes."""
+    src = fixed_anchors if isinstance(fixed_anchors, dict) else {}
+    parsed: list[int] = []
+    for key in ANCHOR_KEYS:
+        raw = src.get(key)
+        fallback = parse_hhmm(DEFAULT_FIXED_ANCHORS[key])
+        if isinstance(raw, str):
+            try:
+                parsed.append(parse_hhmm(raw))
+                continue
+            except ValueError:
+                pass
+        elif isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 1439:
+            parsed.append(raw)
+            continue
+        parsed.append(fallback)
+
+    a1 = max(0, min(1435, parsed[0]))
+    a2 = max(a1 + 1, min(1436, parsed[1]))
+    a3 = max(a2 + 1, min(1437, parsed[2]))
+    a4 = max(a3 + 1, min(1438, parsed[3]))
+    a5 = max(a4 + 1, min(1439, parsed[4]))
+
+    return {
+        "Fajr": a1,
+        "Sunrise": a1,
+        "Dhuhr": a2,
+        "Asr": a3,
+        "Maghrib": a4,
+        "Isha": a5,
+    }
+
+
+def resolve_anchors_for_mode(
+    d: date,
+    loc: dict,
+    anchor_mode: str,
+    fixed_anchors: dict | None = None,
+    cached_prayers: dict[str, int] | None = None,
+) -> tuple[dict[str, int], bool]:
+    """Resolve the active 5+1 slot timings and whether they came from live API cache."""
+    mode = normalize_anchor_mode(anchor_mode)
+    if mode == "circadian":
+        return (
+            calc_circadian_anchors(
+                d,
+                float(loc["lat"]),
+                float(loc["lon"]),
+                str(loc.get("timezone") or "Asia/Amman"),
+            ),
+            False,
+        )
+    if mode == "fixed":
+        return (calc_fixed_anchors(fixed_anchors), False)
+    if isinstance(cached_prayers, dict) and all(k in cached_prayers for k in PRAYER_KEYS):
+        return (dict(cached_prayers), True)
+    return (
+        calc_solar_fallback(
+            d,
+            float(loc["lat"]),
+            float(loc["lon"]),
+            str(loc.get("timezone") or "Asia/Amman"),
+            int(loc.get("method", 23)),
+            int(loc.get("school", 0)),
+            int(loc.get("high_lat_method", 3)),
+        ),
+        False,
+    )
+
+
 # ---------------------------------------------------------------------------
 # HTTP Helper
 # ---------------------------------------------------------------------------
@@ -691,7 +904,20 @@ __all__ = [
     "ASR_SCHOOLS",
     "HIGH_LAT_METHODS",
     "COUNTRY_METHOD_MAP",
+    "ANCHOR_MODES",
+    "DEFAULT_ANCHOR_MODE",
+    "ANCHOR_SLOTS",
+    "ANCHOR_KEYS",
+    "SLOT_TO_ANCHOR_KEY",
+    "FIXED_ANCHOR_PRESETS",
+    "DEFAULT_FIXED_ANCHORS",
+    "ANCHOR_ENGLISH_NAMES",
     "ensure_location_config",
+    "ensure_anchor_config",
+    "normalize_anchor_mode",
+    "calc_circadian_anchors",
+    "calc_fixed_anchors",
+    "resolve_anchors_for_mode",
     "method_for_country",
     "prayer_cache_key",
     "tz_offset_hours",

@@ -28,6 +28,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from i18n import tr
+from ui_theme import get_theme
 
 APP_DIR = Path.home() / ".local" / "share" / "miqat"
 BRIDGE_IFACE = "org.ammanschedule.FocusBridge"
@@ -481,8 +483,9 @@ class WindowPickerDialog(QDialog):
             if block_title
             else "Pre-Lock-In — Choose Your Working Place(s)"
         )
+        t = get_theme()
         hdr = QLabel(title_txt)
-        hdr.setStyleSheet("font-size: 16px; font-weight: 800; color: #f8fafc;")
+        hdr.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {t['text']};")
         lay.addWidget(hdr)
 
         sub = QLabel(
@@ -490,12 +493,12 @@ class WindowPickerDialog(QDialog):
             "and optionally add extra open windows."
         )
         sub.setWordWrap(True)
-        sub.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        sub.setStyleSheet(f"color: {t['text_secondary']}; font-size: 12px;")
         lay.addWidget(sub)
 
         # Section 1: Working Places (multi-select)
         wp_lbl = QLabel("1. Working Places (select 1 or more):")
-        wp_lbl.setStyleSheet("font-weight: 700; color: #38bdf8;")
+        wp_lbl.setStyleSheet(f"font-weight: 700; color: {t['accent']};")
         lay.addWidget(wp_lbl)
 
         self.wp_frame = QFrame()
@@ -509,7 +512,7 @@ class WindowPickerDialog(QDialog):
         # Section 2: Open Windows
         win_hdr = QHBoxLayout()
         wl = QLabel("2. Currently Open Windows (auto-matched + manual picks):")
-        wl.setStyleSheet("font-weight: 700; color: #38bdf8;")
+        wl.setStyleSheet(f"font-weight: 700; color: {t['accent']};")
         self.txt_filter = QLineEdit()
         self.txt_filter.setPlaceholderText("Filter windows...")
         self.txt_filter.setMaximumWidth(210)
@@ -554,14 +557,15 @@ class WindowPickerDialog(QDialog):
         self.refresh_windows()
 
     def _wp_style(self, active: bool) -> str:
+        t = get_theme()
         if active:
             return (
                 "text-align: left; padding: 8px 10px; border-radius: 8px; "
-                "background-color: #0f3a4a; border: 2px solid #38bdf8; color: #f8fafc; font-weight: 700;"
+                f"background-color: {t['floating_bg']}; border: 2px solid {t['accent']}; color: {t['on_floating']}; font-weight: 700;"
             )
         return (
             "text-align: left; padding: 8px 10px; border-radius: 8px; "
-            "background-color: #141a25; border: 1px solid #2b384e; color: #cbd5e1;"
+            f"background-color: {t['surface']}; border: 1px solid {t['border']}; color: {t['text_secondary']};"
         )
 
     def _render_workplaces(self):
@@ -602,19 +606,20 @@ class WindowPickerDialog(QDialog):
         self._render_cards()
 
     def _card_style(self, matched: bool, manual: bool) -> str:
+        t = get_theme()
         if matched:
             return (
                 "text-align: left; padding: 9px 11px; border-radius: 9px; "
-                "background-color: #0e382b; border: 2px solid #10b981; color: #f8fafc; font-weight: 700;"
+                f"background-color: {t['floating_bg']}; border: 2px solid {t['ok']}; color: {t['on_floating']}; font-weight: 700;"
             )
         if manual:
             return (
                 "text-align: left; padding: 9px 11px; border-radius: 9px; "
-                "background-color: #16334d; border: 2px solid #38bdf8; color: #f8fafc; font-weight: 700;"
+                f"background-color: {t['primary_soft']}; border: 2px solid {t['primary']}; color: {t['text']}; font-weight: 700;"
             )
         return (
             "text-align: left; padding: 9px 11px; border-radius: 9px; "
-            "background-color: #181f2c; border: 1px solid #2b384e; color: #cbd5e1;"
+            f"background-color: {t['surface']}; border: 1px solid {t['border']}; color: {t['text_secondary']};"
         )
 
     def _render_cards(self):
@@ -636,7 +641,7 @@ class WindowPickerDialog(QDialog):
                 "You can still Lock In using your selected Working Place rules and open your app right after."
             )
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setStyleSheet("color: #94a3b8; padding: 24px;")
+            lbl.setStyleSheet(f"color: {get_theme()['text_secondary']}; padding: 24px;")
             self.grid.addWidget(lbl, 0, 0)
             self._update_lock_btn()
             return
@@ -734,12 +739,13 @@ class PreLockInTab(QWidget):
         top_card.setObjectName("heroCard")
         tl = QHBoxLayout(top_card)
         tl.setContentsMargins(12, 10, 12, 10)
-        tl.addWidget(QLabel("When a scheduled block starts:"))
+        self._lbl_when_start = QLabel(tr("fl_when_start"))
+        tl.addWidget(self._lbl_when_start)
         self.cmb_autolock = QComboBox()
         self.cmb_autolock.addItems([
-            "Popup Pre-Lock-In Screen (Recommended)",
-            "Auto-Lock Instantly (if matching apps are open)",
-            "Manual Only (when I click Focus / Start)",
+            tr("fl_mode_prompt"),
+            tr("fl_mode_instant"),
+            tr("fl_mode_manual"),
         ])
         mode_idx = {"prompt": 0, "instant": 1, "off": 2}.get(self.data.get("auto_lock_mode", "prompt"), 0)
         self.cmb_autolock.setCurrentIndex(mode_idx)
@@ -757,19 +763,20 @@ class PreLockInTab(QWidget):
         left.setObjectName("card")
         ll = QVBoxLayout(left)
         ll.setContentsMargins(10, 10, 10, 10)
-        ll.addWidget(QLabel("Your Working Places:"))
+        self._lbl_your_wps = QLabel(tr("fl_your_wps"))
+        ll.addWidget(self._lbl_your_wps)
         self.lst_wp = QListWidget()
         self.lst_wp.currentItemChanged.connect(self._on_select_wp)
         ll.addWidget(self.lst_wp, 1)
 
         lb = QHBoxLayout()
-        btn_add = QPushButton("+ New")
-        btn_add.setObjectName("accent")
-        btn_add.clicked.connect(self._add_wp)
-        btn_del = QPushButton("Delete")
-        btn_del.clicked.connect(self._delete_wp)
-        lb.addWidget(btn_add)
-        lb.addWidget(btn_del)
+        self._btn_add_wp = QPushButton(tr("fl_btn_new"))
+        self._btn_add_wp.setObjectName("accent")
+        self._btn_add_wp.clicked.connect(self._add_wp)
+        self._btn_del_wp = QPushButton(tr("fl_btn_delete"))
+        self._btn_del_wp.clicked.connect(self._delete_wp)
+        lb.addWidget(self._btn_add_wp)
+        lb.addWidget(self._btn_del_wp)
         ll.addLayout(lb)
         mid.addWidget(left, 1)
 
@@ -779,41 +786,45 @@ class PreLockInTab(QWidget):
         rl = QVBoxLayout(right)
         rl.setContentsMargins(12, 10, 12, 10)
         rl.setSpacing(8)
-        rl.addWidget(QLabel("Edit Selected Working Place:"))
+        self._lbl_edit_wp = QLabel(tr("fl_edit_wp"))
+        rl.addWidget(self._lbl_edit_wp)
 
         self.txt_wp_name = QLineEdit()
-        self.txt_wp_name.setPlaceholderText("e.g. Uni Studying (PDFs)")
-        rl.addWidget(QLabel("Name:"))
+        self.txt_wp_name.setPlaceholderText(tr("fl_ph_name"))
+        self._lbl_wp_name = QLabel(tr("fl_lbl_name"))
+        rl.addWidget(self._lbl_wp_name)
         rl.addWidget(self.txt_wp_name)
 
         self.txt_wp_apps = QLineEdit()
-        self.txt_wp_apps.setPlaceholderText("Comma-separated apps, e.g. okular, code, resolve")
-        rl.addWidget(QLabel("Allowed Apps (allows ANY window of these apps):"))
+        self.txt_wp_apps.setPlaceholderText(tr("fl_ph_apps"))
+        self._lbl_wp_apps = QLabel(tr("fl_lbl_apps"))
+        rl.addWidget(self._lbl_wp_apps)
         rl.addWidget(self.txt_wp_apps)
 
         self.txt_wp_titles = QLineEdit()
-        self.txt_wp_titles.setPlaceholderText("Comma-separated title keywords, e.g. gemini, chatgpt, .pdf, sprechcard")
-        rl.addWidget(QLabel("Allowed Window/Tab Titles (great for allowing specific browser tabs only):"))
+        self.txt_wp_titles.setPlaceholderText(tr("fl_ph_titles"))
+        self._lbl_wp_titles = QLabel(tr("fl_lbl_titles"))
+        rl.addWidget(self._lbl_wp_titles)
         rl.addWidget(self.txt_wp_titles)
 
         eb = QHBoxLayout()
-        btn_grab = QPushButton("🔍 Grab App from Open Windows")
-        btn_grab.clicked.connect(self._grab_from_open)
-        btn_save_wp = QPushButton("💾 Save Working Place")
-        btn_save_wp.setObjectName("primary")
-        btn_save_wp.clicked.connect(self._save_current_wp)
-        eb.addWidget(btn_grab)
+        self._btn_grab = QPushButton(tr("fl_btn_grab"))
+        self._btn_grab.clicked.connect(self._grab_from_open)
+        self._btn_save_wp = QPushButton(tr("fl_btn_save_wp"))
+        self._btn_save_wp.setObjectName("primary")
+        self._btn_save_wp.clicked.connect(self._save_current_wp)
+        eb.addWidget(self._btn_grab)
         eb.addStretch()
-        eb.addWidget(btn_save_wp)
+        eb.addWidget(self._btn_save_wp)
         rl.addLayout(eb)
         rl.addStretch()
         mid.addWidget(right, 2)
         lay.addLayout(mid, 1)
 
         # Bottom: Block Auto-Assignments
-        assign_lbl = QLabel("Pre-Assign Working Places to Schedule Blocks (check 1 or more per block):")
-        assign_lbl.setStyleSheet("font-weight: 700; color: #E6C252;")
-        lay.addWidget(assign_lbl)
+        self._lbl_assign = QLabel(tr("fl_assign_lbl"))
+        self._lbl_assign.setStyleSheet(f"font-weight: 700; color: {get_theme()['primary']};")
+        lay.addWidget(self._lbl_assign)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -826,6 +837,11 @@ class PreLockInTab(QWidget):
 
         self._refresh_wp_list()
         self._refresh_assignments()
+        self.apply_theme()
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self._lbl_assign.setStyleSheet(f"font-weight: 700; color: {t['primary']};")
 
     def _on_autolock_changed(self, idx: int):
         self.data["auto_lock_mode"] = ("prompt", "instant", "off")[idx]
@@ -920,6 +936,27 @@ class PreLockInTab(QWidget):
     def refresh_tasks(self):
         self._refresh_assignments()
 
+    def retranslate(self):
+        self._lbl_when_start.setText(tr("fl_when_start"))
+        self.cmb_autolock.blockSignals(True)
+        for i, key in enumerate(("fl_mode_prompt", "fl_mode_instant", "fl_mode_manual")):
+            self.cmb_autolock.setItemText(i, tr(key))
+        self.cmb_autolock.blockSignals(False)
+        self._lbl_your_wps.setText(tr("fl_your_wps"))
+        self._btn_add_wp.setText(tr("fl_btn_new"))
+        self._btn_del_wp.setText(tr("fl_btn_delete"))
+        self._lbl_edit_wp.setText(tr("fl_edit_wp"))
+        self._lbl_wp_name.setText(tr("fl_lbl_name"))
+        self.txt_wp_name.setPlaceholderText(tr("fl_ph_name"))
+        self._lbl_wp_apps.setText(tr("fl_lbl_apps"))
+        self.txt_wp_apps.setPlaceholderText(tr("fl_ph_apps"))
+        self._lbl_wp_titles.setText(tr("fl_lbl_titles"))
+        self.txt_wp_titles.setPlaceholderText(tr("fl_ph_titles"))
+        self._btn_grab.setText(tr("fl_btn_grab"))
+        self._btn_save_wp.setText(tr("fl_btn_save_wp"))
+        self._lbl_assign.setText(tr("fl_assign_lbl"))
+        self._refresh_assignments()
+
     def _refresh_assignments(self):
         while self.assign_layout.count():
             it = self.assign_layout.takeAt(0)
@@ -942,7 +979,7 @@ class PreLockInTab(QWidget):
             assignable = list(ASSIGNABLE_BLOCKS)
 
         if not assignable:
-            empty = QLabel("No focusable tasks enabled. Mark a task as Focusable in the Schedule tab.")
+            empty = QLabel(tr("fl_no_focusable"))
             empty.setStyleSheet("color: #94a3b8; padding: 12px;")
             self.assign_layout.addWidget(empty)
             self.assign_layout.addStretch()
@@ -995,22 +1032,31 @@ class FocusHudPill(QFrame):
         )
         self.setWindowTitle("Miqat Focus HUD")
         self._drag_pos = None
-        self.setStyleSheet(
-            "QFrame { background-color: #0f172a; border: 1.5px solid #38bdf8; border-radius: 14px; }"
-            "QLabel { color: #f8fafc; font-weight: 700; font-size: 12.5px; border: none; }"
-            "QPushButton { background: #1e293b; color: #f87171; border: 1px solid #475569; "
-            "border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 700; }"
-            "QPushButton:hover { background: #7f1d1d; color: #ffffff; }"
-        )
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 6, 8, 6)
         lay.setSpacing(10)
 
-        self.lbl = QLabel("🔒 Focus Lock")
-        btn = QPushButton("Unlock")
-        btn.clicked.connect(on_unlock)
+        self.lbl = QLabel(tr("fl_hud_locked"))
+        self._btn_unlock = QPushButton(tr("fl_hud_unlock"))
+        self._btn_unlock.clicked.connect(on_unlock)
         lay.addWidget(self.lbl)
-        lay.addWidget(btn)
+        lay.addWidget(self._btn_unlock)
+        self.apply_theme()
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self.setStyleSheet(
+            f"QFrame {{ background-color: {t['card']}; border: 1.5px solid {t['accent']}; border-radius: 14px; }}"
+            f"QLabel {{ color: {t['text']}; font-weight: 700; font-size: 12.5px; border: none; }}"
+            f"QPushButton {{ background: {t['danger_soft']}; color: {t['danger_text']}; border: 1px solid {t['danger']}; "
+            "border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 700; }"
+            f"QPushButton:hover {{ background: {t['danger']}; color: #FFFFFF; }}"
+        )
+
+    def retranslate(self):
+        self._btn_unlock.setText(tr("fl_hud_unlock"))
+        if not self.isVisible():
+            self.lbl.setText(tr("fl_hud_locked"))
 
     def show_top_right(self, clock: str, titles: list[str]):
         self.update_time(clock, titles)
@@ -1046,13 +1092,14 @@ def confirm_early_unlock(parent, strict: bool) -> bool:
     if strict:
         text, ok = QInputDialog.getText(
             parent,
-            "Unlock Focus Early",
-            'Type "break focus" to unlock your desktop early:',
+            tr("fl_early_title"),
+            tr("fl_early_strict_prompt"),
         )
         return ok and text.strip().lower() == "break focus"
     res = QMessageBox.question(
         parent,
-        "Unlock Focus Early",
+        tr("fl_early_title"),
+        tr("fl_early_confirm"),
         "End Focus Lock and restore your other windows?",
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
     )

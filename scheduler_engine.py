@@ -146,8 +146,10 @@ def _make_task(
     fixed_end: str | None = None,
     flexible: bool = False,
     enabled: bool = True,
+    title_key: str | None = None,
+    desc_key: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    task: dict[str, Any] = {
         "id": id,
         "title": title,
         "desc": desc,
@@ -166,6 +168,11 @@ def _make_task(
         "flexible": bool(flexible),
         "enabled": bool(enabled),
     }
+    if title_key:
+        task["title_key"] = title_key
+    if desc_key:
+        task["desc_key"] = desc_key
+    return task
 
 
 def _build_starter_presets() -> dict[str, dict[str, Any]]:
@@ -477,16 +484,203 @@ def _build_starter_presets() -> dict[str, dict[str, Any]]:
 _STARTER_PRESETS: dict[str, dict[str, Any]] = _build_starter_presets()
 _STARTER_PRESET_ORDER: tuple[str, ...] = ("balanced", "student", "developer", "nine_to_five", "blank")
 
+_TITLE_KEY_BY_ID: dict[str, str] = {
+    "fajr": "fajr",
+    "dhuhr": "dhuhr",
+    "asr": "asr",
+    "maghrib": "maghrib",
+    "isha": "isha",
+    "jumuah_prep": "jumuah_prep",
+    "jumuah": "jumuah",
+    "reading": "reading",
+    "sleep": "sleep",
+    "maghrib_family": "maghrib_family",
+    "morning_prep": "morning_prep",
+    "deep_work_am": "deep_work_am",
+    "dhuhr_lunch": "dhuhr_lunch",
+    "work_pm": "work_pm",
+    "asr_sprint": "asr_sprint",
+    "evening_personal": "evening_personal",
+    "friday_light": "friday_light",
+    "friday_family": "friday_family",
+    "asr_dua": "asr_dua",
+    "evening_relax": "evening_relax",
+    "morning_rest": "morning_rest",
+    "personal_project": "personal_project",
+    "dhuhr_family": "dhuhr_family",
+    "outdoor_walk": "outdoor_walk",
+    "weekly_review": "weekly_review",
+    "lectures": "lectures",
+    "dhuhr_break": "dhuhr_break",
+    "study_pm": "study_pm",
+    "assignments": "assignments",
+    "friday_review": "friday_review",
+    "catchup_study": "catchup_study",
+    "asr_exercise": "asr_exercise",
+    "study_plan": "study_plan",
+    "code_am": "code_am",
+    "dhuhr_qailulah": "dhuhr_qailulah",
+    "code_pm": "code_pm",
+    "asr_shipping": "asr_shipping",
+    "side_project": "side_project",
+    "weekly_notes": "weekly_notes",
+    "asr_walk_dua": "asr_walk_dua",
+    "unplugged_evening": "unplugged_evening",
+    "creative_tinkering": "creative_tinkering",
+    "backlog_reset": "backlog_reset",
+    "commute_prep": "commute_prep",
+    "core_work": "core_work",
+    "evening_goal": "evening_goal",
+    "work_fri_am": "work_fri_am",
+    "work_fri_pm": "work_fri_pm",
+    "morning_errands": "morning_errands",
+    "asr_fitness": "asr_fitness",
+    "recharge_prep": "recharge_prep",
+    "morning_standup_prep": "dev_prep",
+    "slow_morning": "morning_rest",
+}
 
-def get_starter_presets() -> list[dict[str, Any]]:
+
+def _annotate_starter_i18n_keys() -> None:
+    """Attach stable ``name_key`` / ``desc_key`` / ``title_key`` to built-in presets."""
+    for pid, preset in _STARTER_PRESETS.items():
+        preset["name_key"] = f"preset_{pid}_name"
+        preset["desc_key"] = f"preset_{pid}_desc"
+        for dt, tasks in preset.get("day_profiles", {}).items():
+            for task in tasks:
+                tid = str(task.get("id") or "")
+                title = str(task.get("title") or "")
+                if tid == "fajr" and "Kahf" in title:
+                    key = "fajr_kahf"
+                elif tid == "morning_prep" and dt == "friday":
+                    key = "friday_morning"
+                elif tid == "morning_prep" and pid == "student":
+                    key = "student_prep"
+                elif tid == "maghrib_family" and title == "Maghrib & Dinner":
+                    key = "maghrib_dinner"
+                else:
+                    key = _TITLE_KEY_BY_ID.get(tid, "")
+                if key:
+                    task["title_key"] = f"ptask_{key}_title"
+                    task["desc_key"] = f"ptask_{key}_desc"
+
+
+_annotate_starter_i18n_keys()
+
+
+def _tr_safe(key: str | None, fallback: str) -> str:
+    """Translate ``key`` via ``i18n.tr`` if available, otherwise return ``fallback``."""
+    if not key:
+        return fallback
+    try:
+        from i18n import tr  # noqa: PLC0415
+
+        val = tr(key)
+        return fallback if val == key else val
+    except Exception:
+        return fallback
+
+
+def localize_task(task: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``task`` with starter title/desc translated.
+
+    Custom user-typed tasks (without ``title_key`` / ``desc_key``) are untouched.
+    """
+    out = dict(task)
+    if out.get("title_key"):
+        out["title"] = _tr_safe(out.get("title_key"), str(out.get("title") or ""))
+    if out.get("desc_key"):
+        out["desc"] = _tr_safe(out.get("desc_key"), str(out.get("desc") or ""))
+    return out
+
+
+def localize_preset(preset: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of ``preset`` with localized name, description, and starter tasks."""
+    out = copy.deepcopy(preset)
+    if out.get("name_key"):
+        out["name"] = _tr_safe(out.get("name_key"), str(out.get("name") or ""))
+    if out.get("desc_key"):
+        out["description"] = _tr_safe(out.get("desc_key"), str(out.get("description") or ""))
+    profiles = out.get("day_profiles")
+    if isinstance(profiles, dict):
+        for dt, tasks in profiles.items():
+            if isinstance(tasks, list):
+                profiles[dt] = [localize_task(t) if isinstance(t, dict) else t for t in tasks]
+    return out
+
+
+def _apply_secular_preset_labels(preset: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite starter task/description keys to secular wording while keeping slot IDs."""
+    out = copy.deepcopy(preset)
+    desc_map = {
+        "balanced": "st_sec_balanced_desc",
+        "student": "st_sec_student_desc",
+        "developer": "st_sec_developer_desc",
+        "nine_to_five": "st_sec_nine_to_five_desc",
+        "blank": "st_sec_blank_desc",
+    }
+    pid = str(out.get("id") or "")
+    if pid in desc_map:
+        out["desc_key"] = desc_map[pid]
+    if pid == "blank":
+        out["name_key"] = "preset_blank_name_secular"
+
+    task_overrides: dict[str, tuple[str | None, str | None]] = {
+        "fajr": ("st_sec_morning_t", "st_sec_morning_d"),
+        "dhuhr_lunch": ("st_sec_midday_t", "st_sec_midday_d"),
+        "dhuhr_break": ("st_sec_midday_t", "st_sec_midday_d"),
+        "dhuhr_family": ("st_sec_midday_t", "st_sec_midday_d"),
+        "maghrib_family": ("st_sec_evening_t", "st_sec_evening_d"),
+        "isha": ("st_sec_winddown_t", "st_sec_winddown_d"),
+        "sleep": (None, "st_sec_sleep_d"),
+    }
+    profiles = out.get("day_profiles")
+    if isinstance(profiles, dict):
+        for tasks in profiles.values():
+            if not isinstance(tasks, list):
+                continue
+            for task in tasks:
+                if not isinstance(task, dict):
+                    continue
+                tid = str(task.get("id") or "")
+                if tid in task_overrides:
+                    tk, dk = task_overrides[tid]
+                    if tk:
+                        task["title_key"] = tk
+                    if dk:
+                        task["desc_key"] = dk
+    return out
+
+
+def visible_day_types(anchor_mode: str = "prayer") -> tuple[str, ...]:
+    """Return visible day-type tabs for the active rhythm mode."""
+    return DAY_TYPES if str(anchor_mode or "prayer") == "prayer" else ("work_day", "day_off")
+
+
+def get_starter_presets(
+    localized: bool = True,
+    anchor_mode: str = "prayer",
+) -> list[dict[str, Any]]:
     """Return deep copies of all built-in starter presets in display order."""
-    return [copy.deepcopy(_STARTER_PRESETS[pid]) for pid in _STARTER_PRESET_ORDER]
+    secular = str(anchor_mode or "prayer") != "prayer"
+    out: list[dict[str, Any]] = []
+    for pid in _STARTER_PRESET_ORDER:
+        raw = _apply_secular_preset_labels(_STARTER_PRESETS[pid]) if secular else copy.deepcopy(_STARTER_PRESETS[pid])
+        out.append(localize_preset(raw) if localized else raw)
+    return out
 
 
-def get_starter_preset(preset_id: str) -> dict[str, Any] | None:
+def get_starter_preset(
+    preset_id: str,
+    localized: bool = True,
+    anchor_mode: str = "prayer",
+) -> dict[str, Any] | None:
     """Return a deep copy of a built-in starter preset by ID, or ``None``."""
     preset = _STARTER_PRESETS.get(str(preset_id))
-    return copy.deepcopy(preset) if preset is not None else None
+    if preset is None:
+        return None
+    raw = _apply_secular_preset_labels(preset) if str(anchor_mode or "prayer") != "prayer" else copy.deepcopy(preset)
+    return localize_preset(raw) if localized else raw
 
 
 def default_tasks() -> list[dict[str, Any]]:
@@ -541,28 +735,32 @@ def detect_work_week_preset(work_days: list[int]) -> str:
 def resolve_day_type(
     target_date: date,
     schedule_config: dict[str, Any] | None = None,
+    anchor_mode: str = "prayer",
 ) -> tuple[str, bool]:
     """Resolve ``(day_type, is_overridden)`` for ``target_date``.
 
-    Friday (weekday == 4) always maps to ``"friday"`` unless explicitly
-    overridden via ``today_override`` matching ``target_date``.
+    In ``"prayer"`` mode, Friday (weekday == 4) always maps to ``"friday"``
+    unless overridden via ``today_override``. In secular modes (``"circadian"``
+    or ``"fixed"``), Friday follows the user's normal ``work_days`` rule.
     """
+    is_prayer = str(anchor_mode or "prayer") == "prayer"
+    allowed_types = DAY_TYPES if is_prayer else ("work_day", "day_off")
     cfg = schedule_config if isinstance(schedule_config, dict) else {}
     ov = cfg.get("today_override")
     if isinstance(ov, dict):
         ov_date = ov.get("date")
         ov_type = ov.get("day_type")
-        if ov_date == target_date.isoformat() and ov_type in DAY_TYPES:
+        if ov_date == target_date.isoformat() and ov_type in allowed_types:
             return str(ov_type), True
 
-    if target_date.weekday() == 4:
+    if is_prayer and target_date.weekday() == 4:
         return "friday", False
 
     work_days_raw = cfg.get("work_days")
     if isinstance(work_days_raw, list):
         work_days = {int(d) for d in work_days_raw if isinstance(d, int) and 0 <= d <= 6}
     else:
-        work_days = set(WORK_WEEK_PRESETS["sun_thu"])
+        work_days = set(WORK_WEEK_PRESETS["sun_thu" if is_prayer else "mon_fri"])
     return ("work_day" if target_date.weekday() in work_days else "day_off"), False
 
 
@@ -1079,12 +1277,14 @@ def _build_block(
     overridden: bool = False,
 ) -> dict[str, Any]:
     s, e = _clamp_slot(start, end, preserve_end_1440=(task.get("id") == "sleep"))
+    title = _tr_safe(task.get("title_key"), str(task.get("title", task["id"])))
+    desc = _tr_safe(task.get("desc_key"), str(task.get("desc", "")))
     return {
         "id": task["id"],
         "start": s,
         "end": e,
-        "title": task.get("title", task["id"]),
-        "desc": task.get("desc", ""),
+        "title": title,
+        "desc": desc,
         "cat": task.get("category", "custom"),
         "focusable": bool(task.get("focusable", False)),
         "habit": task.get("habit_key"),
@@ -1285,33 +1485,57 @@ def solve_day(
 
     # 5. Build badges.
     badges: list[str] = []
-    badges.append(DAY_TYPE_LABELS.get(eff_day_type, "Work Day"))
-    if day_type_overridden:
-        badges.append("Today Override")
+    day_type_fallback = DAY_TYPE_LABELS.get(eff_day_type, "Work Day")
+    try:
+        from i18n import tr, tr_day_type  # noqa: PLC0415
 
-    if int(prayers["Isha"]) >= 20 * 60 + 30:
-        badges.append("Late Isha")
-
-    morning_ids = {"tahajjud", "fajr", "shower", "morning_prep", "morning_rest", "commute_prep"}
-    morning_cutoff = min(int(prayers.get("Sunrise", 7 * 60)) + 30, 8 * 60)
-    has_fajr_collision = any(
-        c.task_id in morning_ids
-        or c.other_id in morning_ids
-        or any(
-            b["id"] in (c.task_id, c.other_id) and b["start"] < morning_cutoff
-            for b in blocks
-            if b.get("mode") == "fixed"
+        badges.append(tr_day_type(eff_day_type, single=True))
+        if day_type_overridden:
+            badges.append(tr("badge_today_override"))
+        if int(prayers["Isha"]) >= 20 * 60 + 30:
+            badges.append(tr("badge_late_isha"))
+        morning_ids = {"tahajjud", "fajr", "shower", "morning_prep", "morning_rest", "commute_prep"}
+        morning_cutoff = min(int(prayers.get("Sunrise", 7 * 60)) + 30, 8 * 60)
+        has_fajr_collision = any(
+            c.task_id in morning_ids
+            or c.other_id in morning_ids
+            or any(
+                b["id"] in (c.task_id, c.other_id) and b["start"] < morning_cutoff
+                for b in blocks
+                if b.get("mode") == "fixed"
+            )
+            for c in collisions
         )
-        for c in collisions
-    )
-    if has_fajr_collision:
-        badges.append("Morning Prayer Collision")
-
-    if any(b["overridden"] for b in blocks):
-        badges.append("Custom Overrides")
-
-    if unplaced:
-        badges.append(f"{len(unplaced)} Unplaced")
+        if has_fajr_collision:
+            badges.append(tr("badge_morning_collision"))
+        if any(b["overridden"] for b in blocks):
+            badges.append(tr("badge_custom_overrides"))
+        if unplaced:
+            badges.append(tr("badge_unplaced", count=len(unplaced)))
+    except Exception:
+        badges.append(day_type_fallback)
+        if day_type_overridden:
+            badges.append("Today Override")
+        if int(prayers["Isha"]) >= 20 * 60 + 30:
+            badges.append("Late Isha")
+        morning_ids = {"tahajjud", "fajr", "shower", "morning_prep", "morning_rest", "commute_prep"}
+        morning_cutoff = min(int(prayers.get("Sunrise", 7 * 60)) + 30, 8 * 60)
+        has_fajr_collision = any(
+            c.task_id in morning_ids
+            or c.other_id in morning_ids
+            or any(
+                b["id"] in (c.task_id, c.other_id) and b["start"] < morning_cutoff
+                for b in blocks
+                if b.get("mode") == "fixed"
+            )
+            for c in collisions
+        )
+        if has_fajr_collision:
+            badges.append("Morning Prayer Collision")
+        if any(b["overridden"] for b in blocks):
+            badges.append("Custom Overrides")
+        if unplaced:
+            badges.append(f"{len(unplaced)} Unplaced")
 
     return SolvedDay(
         date=target_date,

@@ -19,6 +19,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QPointF, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter, QRadialGradient
+from ui_theme import get_theme
 from PyQt6.QtWidgets import (
     QDialog,
     QFrame,
@@ -29,6 +30,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from i18n import tr
 
 RESULT_CANCEL = 0
 RESULT_UNLOCK = 1
@@ -177,7 +179,7 @@ class _BreathCanvas(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setMinimumSize(320, 250)
-        self._phase_label = "Inhale"
+        self._phase_label = tr("cg_inhale")
         self._phase_sec_left = int(BREATH_INHALE_SEC)
         self._cycle = 1
         self._total_cycles = BREATH_CYCLES
@@ -189,7 +191,7 @@ class _BreathCanvas(QWidget):
         total_dur = self._total_cycles * BREATH_CYCLE_SEC
         if elapsed_sec >= total_dur:
             self._cycle = self._total_cycles
-            self._phase_label = "Ready"
+            self._phase_label = tr("cg_status_ready")
             self._phase_sec_left = 0
             self._scale = 0.55
             self.update()
@@ -203,18 +205,18 @@ class _BreathCanvas(QWidget):
             p = in_cycle / BREATH_INHALE_SEC
             eased = 0.5 * (1.0 - math.cos(math.pi * p))
             self._scale = 0.42 + 0.50 * eased
-            self._phase_label = "Inhale"
+            self._phase_label = tr("cg_inhale")
             self._phase_sec_left = max(1, math.ceil(BREATH_INHALE_SEC - in_cycle))
         elif in_cycle < BREATH_INHALE_SEC + BREATH_HOLD_SEC:
             self._scale = 0.92
-            self._phase_label = "Hold"
+            self._phase_label = tr("cg_hold")
             self._phase_sec_left = max(1, math.ceil(BREATH_INHALE_SEC + BREATH_HOLD_SEC - in_cycle))
         else:
             ex = in_cycle - (BREATH_INHALE_SEC + BREATH_HOLD_SEC)
             p = ex / BREATH_EXHALE_SEC
             eased = 0.5 * (1.0 - math.cos(math.pi * p))
             self._scale = 0.92 - 0.50 * eased
-            self._phase_label = "Exhale"
+            self._phase_label = tr("cg_exhale")
             self._phase_sec_left = max(1, math.ceil(BREATH_EXHALE_SEC - ex))
 
         self.update()
@@ -228,25 +230,34 @@ class _BreathCanvas(QWidget):
         max_r = min(w, h) * 0.44
         radius = max_r * self._scale
 
-        # Outer soft Aurora Mint -> Gold aura
+        t = get_theme()
+        ac = QColor(t["accent"])
+        pc = QColor(t["primary"])
+        bgc = QColor(t["bg"])
+        flc = QColor(t["floating_bg"])
+        sbc = QColor(t["sidebar"])
+
+        # Outer soft theme aura
         grad_outer = QRadialGradient(center, radius * 1.38)
-        grad_outer.setColorAt(0.0, QColor(0, 229, 153, 95))
-        grad_outer.setColorAt(0.55, QColor(230, 194, 82, 42))
-        grad_outer.setColorAt(1.0, QColor(17, 22, 34, 0))
+        grad_outer.setColorAt(0.0, QColor(ac.red(), ac.green(), ac.blue(), 95))
+        grad_outer.setColorAt(0.55, QColor(pc.red(), pc.green(), pc.blue(), 42))
+        grad_outer.setColorAt(1.0, QColor(bgc.red(), bgc.green(), bgc.blue(), 0))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(grad_outer)
         painter.drawEllipse(center, radius * 1.38, radius * 1.38)
 
-        # Core glowing orb (Deep Jade -> Nocturnal Emerald)
+        # Core glowing orb
         grad_core = QRadialGradient(center, radius)
-        grad_core.setColorAt(0.0, QColor("#166343"))
-        grad_core.setColorAt(0.65, QColor("#124E35"))
-        grad_core.setColorAt(1.0, QColor("#093624"))
+        core_inner = flc.lighter(128) if not t["is_light"] else flc.lighter(108)
+        core_outer = sbc if not t["sidebar_is_light"] else flc.darker(108)
+        grad_core.setColorAt(0.0, core_inner)
+        grad_core.setColorAt(0.65, flc)
+        grad_core.setColorAt(1.0, core_outer)
         painter.setBrush(grad_core)
         painter.drawEllipse(center, radius, radius)
 
-        # Crisp Aurora Mint ring
-        painter.setPen(QColor(0, 229, 153, 175))
+        # Crisp accent ring
+        painter.setPen(QColor(ac.red(), ac.green(), ac.blue(), 190))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(center, radius, radius)
 
@@ -255,7 +266,7 @@ class _BreathCanvas(QWidget):
         font_main.setPointSize(16)
         font_main.setBold(True)
         painter.setFont(font_main)
-        painter.setPen(QColor("#e6f7f6"))
+        painter.setPen(QColor(t["on_floating"]))
         painter.drawText(
             self.rect().adjusted(0, -18, 0, -10),
             Qt.AlignmentFlag.AlignCenter,
@@ -265,11 +276,14 @@ class _BreathCanvas(QWidget):
         font_sub = QFont(self.font())
         font_sub.setPointSize(11)
         painter.setFont(font_sub)
-        painter.setPen(QColor("#b8d7e0"))
+        sub_c = QColor(t["text_secondary"]) if t["is_light"] else QColor(t["on_floating"])
+        if not t["is_light"]:
+            sub_c.setAlpha(210)
+        painter.setPen(sub_c)
         sub_txt = (
-            f"{self._phase_sec_left}s  •  Breath {self._cycle} of {self._total_cycles}"
+            tr("cg_breath_meta", sec=self._phase_sec_left, cur=self._cycle, total=self._total_cycles)
             if self._phase_sec_left > 0
-            else "Moving to Color Echo..."
+            else tr("cg_moving_echo")
         )
         painter.drawText(
             self.rect().adjusted(0, 22, 0, 18),
@@ -310,17 +324,18 @@ class CalmGateDialog(QDialog):
         self._checkpoint_left = CHECKPOINT_WAIT_SEC
         self._pad_buttons: list[QPushButton] = []
 
-        self.setWindowTitle("Calm Gate — Take a Moment")
+        self.setWindowTitle(tr("cg_win_title"))
         self.setMinimumSize(540, 480)
+        t = get_theme()
         self.setStyleSheet(
-            """
-            QDialog { background-color: #111622; color: #F8FAFC; }
-            QLabel { background: transparent; border: none; color: #F8FAFC; }
-            QFrame#calmCard {
-                background-color: #1A2130;
-                border: 1px solid rgba(255, 255, 255, 0.08);
+            f"""
+            QDialog {{ background-color: {t["bg"]}; color: {t["text"]}; }}
+            QLabel {{ background: transparent; border: none; color: {t["text"]}; }}
+            QFrame#calmCard {{
+                background-color: {t["card"]};
+                border: 1px solid {t["border"]};
                 border-radius: 14px;
-            }
+            }}
             """
         )
 
@@ -355,14 +370,15 @@ class CalmGateDialog(QDialog):
 
         # Top header + mute toggle
         hdr = QHBoxLayout()
-        title = QLabel("Calm Gate — Preview" if self.preview_mode else "Calm Gate — Cool-Down")
-        title.setStyleSheet("font-size: 16px; font-weight: 800; color: #d8f3f0;")
-        self.btn_mute = QPushButton("🔊 Sound On")
+        t = get_theme()
+        title = QLabel(tr("cg_title_preview") if self.preview_mode else tr("cg_title_cooldown"))
+        title.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {t['text']};")
+        self.btn_mute = QPushButton(tr("cg_sound_on"))
         self.btn_mute.setFixedHeight(28)
         self.btn_mute.setStyleSheet(
-            "QPushButton { background: #182334; border: 1px solid #2b3e58; color: #cbd5e1; "
-            "border-radius: 7px; padding: 2px 10px; font-size: 12px; font-weight: 600; }"
-            "QPushButton:hover { background: #223047; }"
+            f"QPushButton {{ background: {t['surface']}; border: 1px solid {t['border_strong']}; color: {t['text_secondary']}; "
+            f"border-radius: 7px; padding: 2px 10px; font-size: 12px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {t['hover_bg']}; color: {t['text']}; }}"
         )
         self.btn_mute.clicked.connect(self._toggle_mute)
         hdr.addWidget(title)
@@ -379,10 +395,10 @@ class CalmGateDialog(QDialog):
         l1 = QVBoxLayout(p1)
         l1.setContentsMargins(18, 16, 18, 16)
         l1.setSpacing(8)
-        b_intro = QLabel(f"Before you {self.action_label}, slow down with two calm breaths.")
+        b_intro = QLabel(tr("cg_intro", action=self.action_label))
         b_intro.setAlignment(Qt.AlignmentFlag.AlignCenter)
         b_intro.setWordWrap(True)
-        b_intro.setStyleSheet("color: #94a3b8; font-size: 13px;")
+        b_intro.setStyleSheet(f"color: {t['text_secondary']}; font-size: 13px;")
         l1.addWidget(b_intro)
         self._breath_canvas = _BreathCanvas()
         l1.addWidget(self._breath_canvas, 1)
@@ -395,20 +411,20 @@ class CalmGateDialog(QDialog):
         l2.setContentsMargins(18, 16, 18, 16)
         l2.setSpacing(12)
 
-        self.lbl_level = QLabel(f"Level 1 of {self.total_levels}")
+        self.lbl_level = QLabel(tr("cg_level", cur=1, total=self.total_levels))
         self.lbl_level.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_level.setStyleSheet("color: #9bd3ce; font-size: 14px; font-weight: 700;")
+        self.lbl_level.setStyleSheet(f"color: {t['primary']}; font-size: 14px; font-weight: 700;")
         l2.addWidget(self.lbl_level)
 
         self.lbl_dots = QLabel("")
         self.lbl_dots.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_dots.setStyleSheet("color: #52b788; font-size: 16px; letter-spacing: 6px;")
+        self.lbl_dots.setStyleSheet(f"color: {t['accent']}; font-size: 16px; letter-spacing: 6px;")
         l2.addWidget(self.lbl_dots)
 
-        self.lbl_echo_status = QLabel("Watch and listen carefully...")
+        self.lbl_echo_status = QLabel(tr("cg_watch_listen"))
         self.lbl_echo_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_echo_status.setWordWrap(True)
-        self.lbl_echo_status.setStyleSheet("color: #cbd5e1; font-size: 13px;")
+        self.lbl_echo_status.setStyleSheet(f"color: {t['text_secondary']}; font-size: 13px;")
         l2.addWidget(self.lbl_echo_status)
 
         # 5 large rounded pads (3 top, 2 bottom centered)
@@ -419,10 +435,8 @@ class CalmGateDialog(QDialog):
         row_bot.addStretch(1)
 
         for pad in CALM_PADS:
-            btn = QPushButton(pad["name"])
-            btn.setMinimumSize(130, 88)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
             pid = int(pad["id"])
+            btn = QPushButton(tr(f"cg_pad_{pid}"))
             btn.clicked.connect(lambda _c, idx=pid: self._on_pad_clicked(idx))
             self._pad_buttons.append(btn)
             self._style_pad(pid, glowing=False)
@@ -451,21 +465,19 @@ class CalmGateDialog(QDialog):
         done_icon.setStyleSheet("font-size: 40px;")
         l3.addWidget(done_icon)
 
-        self.lbl_clear = QLabel("Your mind is clear. You're back in control.")
+        self.lbl_clear = QLabel(tr("cg_mind_clear"))
         self.lbl_clear.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_clear.setWordWrap(True)
-        self.lbl_clear.setStyleSheet("font-size: 18px; font-weight: 800; color: #d8f3f0;")
+        self.lbl_clear.setStyleSheet(f"font-size: 18px; font-weight: 800; color: {t['text']};")
         l3.addWidget(self.lbl_clear)
 
-        sub = QLabel(
-            "You paused, breathed, and regained focus. Choose what serves you best right now."
-        )
+        sub = QLabel(tr("cg_checkpoint_sub"))
         sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sub.setWordWrap(True)
-        sub.setStyleSheet("color: #94a3b8; font-size: 13px;")
+        sub.setStyleSheet(f"color: {t['text_secondary']}; font-size: 13px;")
         l3.addWidget(sub)
 
-        self.btn_keep_guard = QPushButton("🛡️ Keep Guard On — I'm Good")
+        self.btn_keep_guard = QPushButton(tr("cg_keep_guard"))
         self.btn_keep_guard.setMinimumHeight(48)
         self.btn_keep_guard.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_keep_guard.setStyleSheet(
@@ -478,13 +490,13 @@ class CalmGateDialog(QDialog):
 
         unlock_row = QHBoxLayout()
         unlock_row.addStretch()
-        self.btn_proceed_unlock = QPushButton(f"Proceed to Unlock ({CHECKPOINT_WAIT_SEC}s)")
+        self.btn_proceed_unlock = QPushButton(f"{tr('cg_proceed_unlock')} ({CHECKPOINT_WAIT_SEC}s)")
         self.btn_proceed_unlock.setEnabled(False)
         self.btn_proceed_unlock.setStyleSheet(
-            "QPushButton { background-color: #161d29; border: 1px solid #2b384e; "
-            "color: #94a3b8; border-radius: 7px; font-size: 12px; padding: 5px 14px; }"
-            "QPushButton:hover:enabled { background-color: #243044; color: #e2e8f0; }"
-            "QPushButton:disabled { color: #64748b; }"
+            f"QPushButton {{ background-color: {t['surface']}; border: 1px solid {t['border_strong']}; "
+            f"color: {t['text_secondary']}; border-radius: 7px; font-size: 12px; padding: 5px 14px; }}"
+            f"QPushButton:hover:enabled {{ background-color: {t['hover_bg']}; color: {t['text']}; }}"
+            f"QPushButton:disabled {{ color: {t['text_muted']}; }}"
         )
         self.btn_proceed_unlock.clicked.connect(lambda: self.done(RESULT_UNLOCK))
         unlock_row.addWidget(self.btn_proceed_unlock)
@@ -497,10 +509,10 @@ class CalmGateDialog(QDialog):
         # Bottom cancel link (always keeps guard active)
         foot = QHBoxLayout()
         foot.addStretch()
-        btn_cancel = QPushButton("Cancel & Keep Guard Active")
+        btn_cancel = QPushButton(tr("cg_cancel_keep"))
         btn_cancel.setStyleSheet(
-            "QPushButton { background: transparent; border: none; color: #64748b; font-size: 12px; }"
-            "QPushButton:hover { color: #cbd5e1; }"
+            f"QPushButton {{ background: transparent; border: none; color: {t['text_muted']}; font-size: 12px; }}"
+            f"QPushButton:hover {{ color: {t['text']}; }}"
         )
         btn_cancel.clicked.connect(self.reject)
         foot.addWidget(btn_cancel)
@@ -509,7 +521,7 @@ class CalmGateDialog(QDialog):
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
-        self.btn_mute.setText("🔇 Muted" if self._muted else "🔊 Sound On")
+        self.btn_mute.setText(tr("cg_muted") if self._muted else tr("cg_sound_on"))
 
     def _toggle_mute(self) -> None:
         self.set_muted(not self._muted)
@@ -557,7 +569,7 @@ class CalmGateDialog(QDialog):
         return seq
 
     def _update_level_dots(self) -> None:
-        self.lbl_level.setText(f"Level {self.current_level} of {self.total_levels}")
+        self.lbl_level.setText(tr("cg_level", cur=self.current_level, total=self.total_levels))
         dots = [
             "●" if i < self.current_level else "○"
             for i in range(1, self.total_levels + 1)
@@ -575,22 +587,24 @@ class CalmGateDialog(QDialog):
         self._input_pos = 0
         self._update_level_dots()
         if autoplay:
-            self._begin_playback("Watch and listen carefully...")
+            self._begin_playback(tr("cg_watch_listen"))
 
-    def _begin_playback(self, message: str = "Watch and listen carefully...") -> None:
+    def _begin_playback(self, message: str | None = None) -> None:
         self._clear_all_pad_glow()
         self._input_locked = True
         self._playback_idx = 0
         self._input_pos = 0
-        self.lbl_echo_status.setStyleSheet("color: #cbd5e1; font-size: 13px;")
-        self.lbl_echo_status.setText(message)
+        t = get_theme()
+        self.lbl_echo_status.setStyleSheet(f"color: {t['text_secondary']}; font-size: 13px;")
+        self.lbl_echo_status.setText(message or tr("cg_watch_listen"))
         self._playback_timer.start(450)
 
     def _playback_step_on(self) -> None:
         if self._playback_idx >= len(self._sequence):
             self._input_locked = False
-            self.lbl_echo_status.setStyleSheet("color: #9bd3ce; font-size: 13px; font-weight: 700;")
-            self.lbl_echo_status.setText(f"Your turn — repeat all {len(self._sequence)} tones slowly.")
+            t = get_theme()
+            self.lbl_echo_status.setStyleSheet(f"color: {t['ok_text']}; font-size: 13px; font-weight: 700;")
+            self.lbl_echo_status.setText(tr("cg_your_turn", count=len(self._sequence)))
             return
         pad_id = self._sequence[self._playback_idx]
         self._style_pad(pad_id, glowing=True)
@@ -620,8 +634,9 @@ class CalmGateDialog(QDialog):
             self._input_pos = 0
             self._input_locked = True
             play_calm_sound("reset", self._sound_paths, muted=self._muted)
-            self.lbl_echo_status.setStyleSheet("color: #e0a458; font-size: 13px; font-weight: 600;")
-            self.lbl_echo_status.setText("Take a breath — let's try this level again")
+            t = get_theme()
+            self.lbl_echo_status.setStyleSheet(f"color: {t['warning_text']}; font-size: 13px; font-weight: 600;")
+            self.lbl_echo_status.setText(tr("cg_try_again"))
             if autoplay_next:
                 self._playback_idx = 0
                 self._playback_timer.start(950)
@@ -648,14 +663,14 @@ class CalmGateDialog(QDialog):
         self._stop_all_timers()
         self.stack.setCurrentIndex(2)
         self._checkpoint_left = CHECKPOINT_WAIT_SEC
-        label = "Close Preview" if self.preview_mode else "Proceed to Unlock"
+        label = tr("cg_close_preview") if self.preview_mode else tr("cg_proceed_unlock")
         self.btn_proceed_unlock.setEnabled(False)
         self.btn_proceed_unlock.setText(f"{label} ({self._checkpoint_left}s)")
         self._checkpoint_timer.start()
 
     def _on_checkpoint_tick(self) -> None:
         self._checkpoint_left -= 1
-        label = "Close Preview" if self.preview_mode else "Proceed to Unlock"
+        label = tr("cg_close_preview") if self.preview_mode else tr("cg_proceed_unlock")
         if self._checkpoint_left <= 0:
             self._checkpoint_timer.stop()
             self.btn_proceed_unlock.setText(label)

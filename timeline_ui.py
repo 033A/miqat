@@ -54,7 +54,24 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from i18n import tr, tr_prayer
+from i18n import (
+    get_anchor_mode,
+    tr,
+    tr_anchor,
+    tr_category,
+    tr_day_type,
+    tr_prayer,
+    tr_weekday,
+    tr_window,
+)
+from location_prayer import (
+    ANCHOR_MODES,
+    DEFAULT_FIXED_ANCHORS,
+    FIXED_ANCHOR_PRESETS,
+    calc_circadian_anchors,
+    calc_fixed_anchors,
+    normalize_anchor_mode,
+)
 from scheduler_engine import (
     ANCHOR_OPTIONS,
     CATEGORIES,
@@ -101,9 +118,16 @@ from ui_theme import (
     COL_TILE_BG,
     COL_TILE_BORDER,
     COL_WINDOW_BG,
+    DEFAULT_THEME_ID,
     MIQAT_APP_ICON_SVG,
+    THEME_ORDER,
+    THEMES,
+    build_app_icon_svg,
+    get_active_theme_id,
     get_pixmap,
+    get_theme,
     render_svg_pixmap,
+    resolve_theme_id,
 )
 
 # ---------------------------------------------------------------------------
@@ -172,33 +196,36 @@ def _format_slot_range(slot: tuple[int, int]) -> str:
 
 
 def _day_type_tab_label(day_type: str) -> str:
-    return {
-        "work_day": tr("day_work"),
-        "friday": tr("day_friday"),
-        "day_off": tr("day_off"),
-    }.get(day_type, day_type)
+    return tr_day_type(day_type, single=False)
 
 
 def _day_type_single_label(day_type: str) -> str:
-    return {
-        "work_day": tr("day_work_single"),
-        "friday": tr("day_friday_single"),
-        "day_off": tr("day_off_single"),
-    }.get(day_type, DAY_TYPE_LABELS.get(day_type, day_type))
+    return tr_day_type(day_type, single=True)
 
 
-def _preset_display_name(preset: dict[str, Any]) -> str:
+def _rec_kind_label(kind: str) -> str:
+    key_map = {
+        "prayer_split": "rec_kind_prayer_split",
+        "late_drift": "rec_kind_late_drift",
+        "dead_gap": "rec_kind_dead_gap",
+    }
+    k = key_map.get(kind)
+    return tr(k) if k else kind.replace("_", " ").title()
+
+
+def _preset_display_name(preset: dict[str, Any], anchor_mode: str | None = None) -> str:
     pid = str(preset.get("id") or "")
+    mode = get_anchor_mode() if anchor_mode is None else normalize_anchor_mode(anchor_mode)
     key_map = {
         "balanced": "preset_balanced_name",
         "student": "preset_student_name",
         "developer": "preset_developer_name",
         "nine_to_five": "preset_nine_to_five_name",
-        "blank": "preset_blank_name",
+        "blank": "preset_blank_name" if mode == "prayer" else "preset_blank_name_secular",
     }
     if pid in key_map:
         return tr(key_map[pid])
-    return str(preset.get("name") or pid or "Custom Preset")
+    return str(preset.get("name") or pid or tr("presets_custom"))
 
 
 def _badge_style(fg: str, bg: str, border: str) -> str:
@@ -231,20 +258,6 @@ class RecommendationBanner(QFrame):
 
         self.setObjectName("recommendationBanner")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
-        self.setStyleSheet(
-            f"""
-            QFrame#recommendationBanner {{
-                background-color: #142234;
-                border: 1px solid #264869;
-                border-left: 4px solid {COL_PRIMARY};
-                border-radius: 9px;
-            }}
-            QLabel {{
-                background: transparent;
-                border: none;
-            }}
-            """
-        )
 
         root = QHBoxLayout(self)
         root.setContentsMargins(12, 8, 12, 8)
@@ -257,22 +270,18 @@ class RecommendationBanner(QFrame):
         top = QHBoxLayout()
         top.setSpacing(8)
 
-        self._lbl_header = QLabel("💡 Smart Suggestion")
-        self._lbl_header.setStyleSheet(f"color: {COL_PRIMARY}; font-weight: 700; font-size: 12px;")
+        self._lbl_header = QLabel(f"💡 {tr('rec_header_default')}")
         top.addWidget(self._lbl_header)
 
         self._lbl_kind = QLabel("")
-        self._lbl_kind.setStyleSheet(_badge_style(COL_PRIMARY, "#0f2940", "#1e4e79"))
         top.addWidget(self._lbl_kind)
 
         self._lbl_slot = QLabel("")
-        self._lbl_slot.setStyleSheet(_badge_style("#e2e8f0", "#1e293b", "#334155"))
         top.addWidget(self._lbl_slot)
 
         top.addStretch()
 
         self._lbl_counter = QLabel("")
-        self._lbl_counter.setStyleSheet(f"color: {COL_MUTED}; font-size: 11px; font-weight: 700;")
         top.addWidget(self._lbl_counter)
 
         self._btn_prev = QPushButton("◀")
@@ -291,7 +300,6 @@ class RecommendationBanner(QFrame):
 
         self._lbl_reason = QLabel("")
         self._lbl_reason.setWordWrap(True)
-        self._lbl_reason.setStyleSheet(f"color: {COL_TEXT}; font-size: 12.5px;")
         info.addWidget(self._lbl_reason)
 
         root.addLayout(info, 1)
@@ -319,7 +327,30 @@ class RecommendationBanner(QFrame):
         actions.addWidget(self._btn_dismiss)
         root.addLayout(actions)
 
+        self.apply_theme()
         self.hide()
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self.setStyleSheet(
+            f"""
+            QFrame#recommendationBanner {{
+                background-color: {t["floating_bg"]};
+                border: 1px solid {t["accent_border"]};
+                border-left: 4px solid {t["accent"]};
+                border-radius: 10px;
+            }}
+            QLabel {{
+                background: transparent;
+                border: none;
+            }}
+            """
+        )
+        self._lbl_header.setStyleSheet(f"color: {t['info_text']}; font-weight: 700; font-size: 12px;")
+        self._lbl_kind.setStyleSheet(_badge_style(t["info_text"], t["accent_soft"], t["accent_border"]))
+        self._lbl_slot.setStyleSheet(_badge_style(t["text"], t["surface"], t["border_hex"]))
+        self._lbl_counter.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px; font-weight: 700;")
+        self._lbl_reason.setStyleSheet(f"color: {t['text']}; font-size: 12.5px;")
 
     def set_recommendations(self, recs: list[Recommendation]) -> None:
         self._recs = list(recs or [])
@@ -341,7 +372,7 @@ class RecommendationBanner(QFrame):
         if rec is None:
             self.hide()
             return
-        kind_lbl = REC_KIND_LABELS.get(rec.kind, rec.kind.replace("_", " ").title())
+        kind_lbl = _rec_kind_label(rec.kind)
         self._lbl_header.setText(f"💡 {rec.task_title}")
         self._lbl_kind.setText(kind_lbl)
         cur_txt = _format_slot_range(rec.current_slot)
@@ -382,6 +413,15 @@ class RecommendationBanner(QFrame):
         if rec is not None:
             self.dismissed.emit(rec)
 
+    def retranslate(self) -> None:
+        self._btn_today.setText(tr("rec_move_today"))
+        self._btn_perm.setText(tr("rec_move_perm"))
+        self._btn_dismiss.setText(tr("rec_dismiss"))
+        if self._current() is not None:
+            self._refresh()
+        else:
+            self._lbl_header.setText(f"💡 {tr('rec_header_default')}")
+
 
 # ---------------------------------------------------------------------------
 # 2. CollisionBanner
@@ -394,13 +434,30 @@ class CollisionBanner(QFrame):
         super().__init__(parent)
         self.setObjectName("collisionBanner")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(3)
+
+        self._lbl_title = QLabel("")
+        lay.addWidget(self._lbl_title)
+
+        self._lbl_body = QLabel("")
+        self._lbl_body.setWordWrap(True)
+        lay.addWidget(self._lbl_body)
+
+        self.apply_theme()
+        self.hide()
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
         self.setStyleSheet(
             f"""
             QFrame#collisionBanner {{
-                background-color: #29181b;
-                border: 1px solid #7f1d1d;
-                border-left: 4px solid {COL_DANGER};
-                border-radius: 9px;
+                background-color: {t["danger_soft"]};
+                border: 1px solid {t["danger"]};
+                border-left: 4px solid {t["danger"]};
+                border-radius: 10px;
             }}
             QLabel {{
                 background: transparent;
@@ -408,21 +465,8 @@ class CollisionBanner(QFrame):
             }}
             """
         )
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lay.setSpacing(3)
-
-        self._lbl_title = QLabel("")
-        self._lbl_title.setStyleSheet(f"color: {COL_WARN}; font-weight: 700; font-size: 12.5px;")
-        lay.addWidget(self._lbl_title)
-
-        self._lbl_body = QLabel("")
-        self._lbl_body.setWordWrap(True)
-        self._lbl_body.setStyleSheet("color: #fecaca; font-size: 12px;")
-        lay.addWidget(self._lbl_body)
-
-        self.hide()
+        self._lbl_title.setStyleSheet(f"color: {t['warning_text']}; font-weight: 700; font-size: 12.5px;")
+        self._lbl_body.setStyleSheet(f"color: {t['danger_text']}; font-size: 12px;")
 
     def set_collisions(self, collisions: list[CollisionWarning]) -> None:
         items = list(collisions or [])
@@ -446,62 +490,29 @@ class DayTypeBar(QWidget):
     day_type_selected = pyqtSignal(str)
     today_override_changed = pyqtSignal(object)  # emits str | None
 
-    def __init__(self, initial_day_type: str = "work_day", parent: QWidget | None = None):
+    def __init__(
+        self,
+        initial_day_type: str = "work_day",
+        parent: QWidget | None = None,
+        anchor_mode: str | None = None,
+    ):
         super().__init__(parent)
+        self._anchor_mode = (
+            get_anchor_mode() if anchor_mode is None else normalize_anchor_mode(anchor_mode)
+        )
         self._viewing_type = initial_day_type if initial_day_type in DAY_TYPES else "work_day"
         self._active_today_type = self._viewing_type
 
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
-        outer = QFrame()
-        outer.setObjectName("dayTypeBar")
-        outer.setStyleSheet(
-            f"""
-            QFrame#dayTypeBar {{
-                background-color: {COL_TILE_BG};
-                border: 1px solid {COL_CARD_BORDER};
-                border-radius: 10px;
-            }}
-            QLabel {{
-                background: transparent;
-                border: none;
-            }}
-            QPushButton#dayTypeBtn {{
-                background-color: {COL_CARD_BG};
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                color: {COL_TEXT_SEC};
-                border-radius: 8px;
-                padding: 5px 12px;
-                font-size: 11.5px;
-                font-weight: 700;
-            }}
-            QPushButton#dayTypeBtn:hover {{
-                background-color: #283348;
-                color: {COL_TEXT};
-            }}
-            QPushButton#dayTypeBtn:checked {{
-                background-color: {COL_JADE};
-                border: 1.5px solid {COL_MINT};
-                color: {COL_TEXT};
-            }}
-            QComboBox#overrideCombo {{
-                background-color: {COL_CARD_BG};
-                color: {COL_GOLD};
-                border: 1px solid rgba(230, 194, 82, 0.35);
-                border-radius: 8px;
-                padding: 3px 8px;
-                font-size: 11px;
-                font-weight: 700;
-                min-width: 145px;
-            }}
-            """
-        )
+        self._outer = QFrame()
+        self._outer.setObjectName("dayTypeBar")
 
         main = QHBoxLayout(self)
         main.setContentsMargins(0, 0, 0, 0)
-        main.addWidget(outer)
+        main.addWidget(self._outer)
 
-        row = QHBoxLayout(outer)
+        row = QHBoxLayout(self._outer)
         row.setContentsMargins(8, 6, 8, 6)
         row.setSpacing(6)
 
@@ -522,9 +533,8 @@ class DayTypeBar(QWidget):
 
         row.addStretch()
 
-        lbl_ov = QLabel(tr("override_today_lbl"))
-        lbl_ov.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 11px; font-weight: 600;")
-        row.addWidget(lbl_ov)
+        self._lbl_ov = QLabel(tr("override_today_lbl"))
+        row.addWidget(self._lbl_ov)
 
         self.cmb_override = QComboBox()
         self.cmb_override.setObjectName("overrideCombo")
@@ -535,7 +545,77 @@ class DayTypeBar(QWidget):
         self.cmb_override.currentIndexChanged.connect(self._on_override_index_changed)
         row.addWidget(self.cmb_override)
 
+        self._last_override: str | None = None
+        self._last_auto_type: str = self._active_today_type
+        self.apply_theme()
+        self.set_anchor_mode(self._anchor_mode)
         self.set_state(self._viewing_type, self._active_today_type, None, self._active_today_type)
+
+    def set_anchor_mode(self, anchor_mode: str) -> None:
+        """Show Friday tab/override only in 'prayer' mode."""
+        self._anchor_mode = normalize_anchor_mode(anchor_mode)
+        show_fri = self._anchor_mode == "prayer"
+        if "friday" in self._buttons:
+            self._buttons["friday"].setVisible(show_fri)
+        self._rebuild_override_combo()
+
+    def _rebuild_override_combo(self) -> None:
+        self.cmb_override.blockSignals(True)
+        self.cmb_override.clear()
+        auto_dt = self._last_auto_type if self._last_auto_type in DAY_TYPES else "work_day"
+        self.cmb_override.addItem(tr("override_auto", day_type=_day_type_single_label(auto_dt)), None)
+        self.cmb_override.addItem(tr("day_work_single"), "work_day")
+        if self._anchor_mode == "prayer":
+            self.cmb_override.addItem(tr("day_friday_single"), "friday")
+        self.cmb_override.addItem(tr("day_off_single"), "day_off")
+        idx = self.cmb_override.findData(self._last_override)
+        self.cmb_override.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_override.blockSignals(False)
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self._outer.setStyleSheet(
+            f"""
+            QFrame#dayTypeBar {{
+                background-color: {t["surface"]};
+                border: 1px solid {t["border"]};
+                border-radius: 10px;
+            }}
+            QLabel {{
+                background: transparent;
+                border: none;
+            }}
+            QPushButton#dayTypeBtn {{
+                background-color: {t["card"]};
+                border: 1px solid {t["border"]};
+                color: {t["text_secondary"]};
+                border-radius: 8px;
+                padding: 5px 12px;
+                font-size: 11.5px;
+                font-weight: 700;
+            }}
+            QPushButton#dayTypeBtn:hover {{
+                background-color: {t["hover_bg"]};
+                color: {t["text"]};
+            }}
+            QPushButton#dayTypeBtn:checked {{
+                background-color: {t["floating_bg"]};
+                border: 1.5px solid {t["accent"]};
+                color: {t["on_floating"]};
+            }}
+            QComboBox#overrideCombo {{
+                background-color: {t["card"]};
+                color: {t["primary"]};
+                border: 1px solid {t["primary_border"]};
+                border-radius: 8px;
+                padding: 3px 8px;
+                font-size: 11px;
+                font-weight: 700;
+                min-width: 145px;
+            }}
+            """
+        )
+        self._lbl_ov.setStyleSheet(f"color: {t['text_secondary']}; font-size: 11px; font-weight: 600;")
 
     def _on_group_clicked(self, idx: int) -> None:
         if 0 <= idx < len(DAY_TYPES):
@@ -557,6 +637,8 @@ class DayTypeBar(QWidget):
         self._viewing_type = viewing_day_type if viewing_day_type in DAY_TYPES else "work_day"
         self._active_today_type = active_today_type if active_today_type in DAY_TYPES else "work_day"
         auto_dt = auto_today_type if auto_today_type in DAY_TYPES else self._active_today_type
+        self._last_override = override_day_type if override_day_type in DAY_TYPES else None
+        self._last_auto_type = auto_dt
 
         for dt, btn in self._buttons.items():
             base = _day_type_tab_label(dt)
@@ -567,12 +649,16 @@ class DayTypeBar(QWidget):
             btn.setChecked(dt == self._viewing_type)
             btn.blockSignals(False)
 
-        self.cmb_override.blockSignals(True)
-        self.cmb_override.setItemText(0, tr("override_auto", day_type=_day_type_single_label(auto_dt)))
-        target_val = override_day_type if override_day_type in DAY_TYPES else None
-        idx = self.cmb_override.findData(target_val)
-        self.cmb_override.setCurrentIndex(idx if idx >= 0 else 0)
-        self.cmb_override.blockSignals(False)
+        self._rebuild_override_combo()
+
+    def retranslate(self) -> None:
+        self._lbl_ov.setText(tr("override_today_lbl"))
+        self.set_state(
+            self._viewing_type,
+            self._active_today_type,
+            self._last_override,
+            self._last_auto_type,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -587,76 +673,82 @@ class TaskEditorDialog(QDialog):
         task: dict | None = None,
         parent: QWidget | None = None,
         day_type: str | None = None,
+        anchor_mode: str | None = None,
     ):
         super().__init__(parent)
         self._orig = dict(task) if task is not None else None
         self._day_type = day_type if day_type in DAY_TYPES else None
+        self._anchor_mode = (
+            get_anchor_mode() if anchor_mode is None else normalize_anchor_mode(anchor_mode)
+        )
+        self._is_secular = self._anchor_mode != "prayer"
         is_edit = self._orig is not None
-        self.setWindowTitle("Edit Task" if is_edit else "New Task")
+        self.setWindowTitle(tr("task_dlg_edit") if is_edit else tr("task_dlg_new"))
         self.setMinimumWidth(520)
 
+        t = get_theme()
         self.setStyleSheet(
             f"""
             QDialog {{
-                background-color: {COL_WINDOW_BG};
-                color: {COL_TEXT};
+                background-color: {t["bg"]};
+                color: {t["text"]};
             }}
             QLabel {{
-                color: {COL_TEXT};
+                color: {t["text"]};
                 background: transparent;
             }}
             QFrame#modePanel {{
-                background-color: {COL_CARD_BG};
-                border: 1px solid {COL_CARD_BORDER};
+                background-color: {t["card"]};
+                border: 1px solid {t["border"]};
                 border-radius: 12px;
             }}
             QPushButton#segBtn {{
-                background-color: {COL_TILE_BG};
-                border: 1px solid {COL_CARD_BORDER};
-                color: {COL_TEXT_SEC};
+                background-color: {t["surface"]};
+                border: 1px solid {t["border"]};
+                color: {t["text_secondary"]};
                 padding: 8px 14px;
                 font-weight: 700;
                 border-radius: 9px;
             }}
             QPushButton#segBtn:checked {{
-                background-color: {COL_JADE};
-                border: 1.5px solid {COL_MINT};
-                color: {COL_TEXT};
+                background-color: {t["floating_bg"]};
+                border: 1.5px solid {t["accent"]};
+                color: {t["on_floating"]};
             }}
             QPushButton#dayPill {{
-                background-color: {COL_TILE_BG};
-                border: 1px solid {COL_CARD_BORDER};
-                color: {COL_TEXT_SEC};
+                background-color: {t["surface"]};
+                border: 1px solid {t["border"]};
+                color: {t["text_secondary"]};
                 padding: 5px 0px;
                 border-radius: 7px;
                 font-weight: 700;
                 min-width: 46px;
             }}
             QPushButton#dayPill:checked {{
-                background-color: {COL_JADE};
-                border: 1.5px solid {COL_MINT};
-                color: {COL_TEXT};
+                background-color: {t["floating_bg"]};
+                border: 1.5px solid {t["accent"]};
+                color: {t["on_floating"]};
             }}
             QPushButton#quickDayBtn {{
-                background-color: {COL_TILE_BG};
-                border: 1px solid {COL_CARD_BORDER};
-                color: {COL_TEXT};
+                background-color: {t["surface"]};
+                border: 1px solid {t["border"]};
+                color: {t["text"]};
                 padding: 3px 9px;
                 border-radius: 6px;
                 font-size: 11.5px;
             }}
             QPushButton#quickDayBtn:hover {{
-                background-color: #2A364C;
+                background-color: {t["hover_bg"]};
             }}
             QTimeEdit {{
-                background-color: #131926;
-                color: {COL_TEXT};
-                border: 1px solid rgba(255, 255, 255, 0.12);
+                background-color: {t["input_bg"]};
+                color: {t["text"]};
+                border: 1px solid {t["border_strong"]};
                 border-radius: 8px;
                 padding: 5px 8px;
             }}
             QRadioButton {{
-                color: {COL_TEXT};
+                color: {t["text"]};
                 spacing: 6px;
                 font-weight: 600;
             }}
@@ -668,8 +760,8 @@ class TaskEditorDialog(QDialog):
         main.setSpacing(12)
 
         if self._day_type is not None:
-            prof_pill = QLabel(f"Profile: {_day_type_tab_label(self._day_type)}")
-            prof_pill.setStyleSheet(_badge_style(COL_GOLD, COL_GOLD_SOFT, "rgba(230, 194, 82, 0.45)"))
+            prof_pill = QLabel(tr("task_profile_pill", profile=_day_type_tab_label(self._day_type)))
+            prof_pill.setStyleSheet(_badge_style(t["primary"], t["primary_soft"], t["primary_border"]))
             prof_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             main.addWidget(prof_pill)
 
@@ -679,35 +771,35 @@ class TaskEditorDialog(QDialog):
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
         self._txt_title = QLineEdit()
-        self._txt_title.setPlaceholderText("e.g. Morning Deep Work")
-        form.addRow("Title:", self._txt_title)
+        self._txt_title.setPlaceholderText(tr("task_ph_title"))
+        form.addRow(tr("task_lbl_title"), self._txt_title)
 
         self._txt_desc = QLineEdit()
-        self._txt_desc.setPlaceholderText("Optional details or goal...")
-        form.addRow("Description:", self._txt_desc)
+        self._txt_desc.setPlaceholderText(tr("task_ph_desc"))
+        form.addRow(tr("task_lbl_desc"), self._txt_desc)
 
         cat_dur_row = QHBoxLayout()
         self._cmb_category = QComboBox()
         for cat in CATEGORIES:
-            self._cmb_category.addItem(cat.replace("_", " ").title(), cat)
+            self._cmb_category.addItem(tr_category(cat), cat)
         self._sp_duration = QSpinBox()
         self._sp_duration.setRange(5, 720)
         self._sp_duration.setSingleStep(5)
-        self._sp_duration.setSuffix(" min")
+        self._sp_duration.setSuffix(tr("min_suffix"))
         cat_dur_row.addWidget(self._cmb_category, 1)
-        cat_dur_row.addWidget(QLabel("Duration:"))
+        cat_dur_row.addWidget(QLabel(tr("task_lbl_dur")))
         cat_dur_row.addWidget(self._sp_duration)
-        form.addRow("Category:", cat_dur_row)
+        form.addRow(tr("task_lbl_cat"), cat_dur_row)
 
         main.addLayout(form)
 
         # Segmented scheduling mode toggle
         seg_row = QHBoxLayout()
         seg_row.setSpacing(8)
-        self._btn_mode_prayer = QPushButton("🌊 Move with Prayer")
+        self._btn_mode_prayer = QPushButton(tr("task_mode_anchor") if self._is_secular else tr("task_mode_prayer"))
         self._btn_mode_prayer.setObjectName("segBtn")
         self._btn_mode_prayer.setCheckable(True)
-        self._btn_mode_fixed = QPushButton("📌 Pin to Fixed Clock Time")
+        self._btn_mode_fixed = QPushButton(tr("task_mode_fixed"))
         self._btn_mode_fixed.setObjectName("segBtn")
         self._btn_mode_fixed.setCheckable(True)
 
@@ -737,8 +829,8 @@ class TaskEditorDialog(QDialog):
         pp_lay.setSpacing(8)
 
         sub_row = QHBoxLayout()
-        self._rb_relative = QRadioButton("Relative to Prayer")
-        self._rb_window = QRadioButton("Inside Prayer Window")
+        self._rb_relative = QRadioButton(tr("task_rb_relative_secular") if self._is_secular else tr("task_rb_relative"))
+        self._rb_window = QRadioButton(tr("task_rb_window_secular") if self._is_secular else tr("task_rb_window"))
         self._sub_group = QButtonGroup(self)
         self._sub_group.setExclusive(True)
         self._sub_group.addButton(self._rb_relative, 0)
@@ -756,32 +848,38 @@ class TaskEditorDialog(QDialog):
         rel_f = QFormLayout(rel_w)
         rel_f.setContentsMargins(4, 4, 4, 0)
         self._cmb_anchor = QComboBox()
+        orig_anc = str(self._orig.get("anchor_prayer") or "") if self._orig else ""
         for anc in ANCHOR_OPTIONS:
-            self._cmb_anchor.addItem(anc, anc)
+            if self._is_secular and anc == "Sunrise" and orig_anc != "Sunrise":
+                continue
+            self._cmb_anchor.addItem(tr_anchor(anc, self._anchor_mode), anc)
         self._sp_offset = QSpinBox()
         self._sp_offset.setRange(-180, 240)
         self._sp_offset.setSingleStep(5)
-        self._sp_offset.setSuffix(" min")
-        hint = QLabel("Negative = before prayer/bedtime; positive = after.")
+        self._sp_offset.setSuffix(tr("min_suffix"))
+        hint = QLabel(tr("task_offset_hint"))
         hint.setStyleSheet(f"color: {COL_MUTED}; font-size: 11px;")
-        rel_f.addRow("Anchor:", self._cmb_anchor)
-        rel_f.addRow("Offset:", self._sp_offset)
+        rel_f.addRow(tr("task_lbl_anchor_secular") if self._is_secular else tr("task_lbl_anchor"), self._cmb_anchor)
+        rel_f.addRow(tr("task_lbl_offset"), self._sp_offset)
         rel_f.addRow("", hint)
         self._prayer_sub_stack.addWidget(rel_w)
 
-        # Sub-page 1: Inside Prayer Window
+        # Sub-page 1: Inside Prayer / Anchor Window
         win_w = QWidget()
         win_f = QFormLayout(win_w)
         win_f.setContentsMargins(4, 4, 4, 0)
         self._cmb_window = QComboBox()
-        for key, label in PRAYER_WINDOWS:
-            self._cmb_window.addItem(label, key)
+        orig_win = str(self._orig.get("window") or "") if self._orig else ""
+        for key, _label in PRAYER_WINDOWS:
+            if self._is_secular and key == "sunrise_to_dhuhr" and orig_win != "sunrise_to_dhuhr":
+                continue
+            self._cmb_window.addItem(tr_window(key, self._anchor_mode), key)
         self._sp_priority = QSpinBox()
         self._sp_priority.setRange(1, 10)
         self._sp_priority.setValue(2)
-        self._sp_priority.setSuffix("  (1 = highest)")
-        win_f.addRow("Window:", self._cmb_window)
-        win_f.addRow("Priority:", self._sp_priority)
+        self._sp_priority.setSuffix(tr("task_priority_suffix"))
+        win_f.addRow(tr("task_lbl_window_secular") if self._is_secular else tr("task_lbl_window"), self._cmb_window)
+        win_f.addRow(tr("task_lbl_priority"), self._sp_priority)
         self._prayer_sub_stack.addWidget(win_w)
 
         pp_lay.addWidget(self._prayer_sub_stack)
@@ -799,9 +897,9 @@ class TaskEditorDialog(QDialog):
         self._time_end.setTime(QTime(10, 0))
         self._time_start.timeChanged.connect(self._on_fixed_time_changed)
         self._time_end.timeChanged.connect(self._on_fixed_time_changed)
-        fix_f.addRow("Start Time:", self._time_start)
-        fix_f.addRow("End Time:", self._time_end)
-        fix_hint = QLabel("Duration updates automatically when start or end time changes.")
+        fix_f.addRow(tr("task_lbl_start"), self._time_start)
+        fix_f.addRow(tr("task_lbl_end"), self._time_end)
+        fix_hint = QLabel(tr("task_fixed_hint"))
         fix_hint.setStyleSheet(f"color: {COL_MUTED}; font-size: 11px;")
         fix_f.addRow("", fix_hint)
         self._mode_stack.addWidget(fixed_page)
@@ -811,15 +909,15 @@ class TaskEditorDialog(QDialog):
         dc_lay = QVBoxLayout(self._days_container)
         dc_lay.setContentsMargins(0, 0, 0, 0)
         dc_lay.setSpacing(6)
-        days_lbl = QLabel("Active Days (optional filter):")
+        days_lbl = QLabel(tr("task_lbl_days"))
         days_lbl.setStyleSheet(f"font-weight: 600; color: {COL_TEXT_SEC}; font-size: 11.5px;")
         dc_lay.addWidget(days_lbl)
 
         days_row = QHBoxLayout()
         days_row.setSpacing(6)
         self._day_buttons: list[QPushButton] = []
-        for idx, dname in enumerate(DAY_NAMES):
-            btn = QPushButton(dname)
+        for idx in range(len(DAY_NAMES)):
+            btn = QPushButton(tr_weekday(idx))
             btn.setObjectName("dayPill")
             btn.setCheckable(True)
             btn.setChecked(True)
@@ -831,9 +929,9 @@ class TaskEditorDialog(QDialog):
         quick_row = QHBoxLayout()
         quick_row.setSpacing(6)
         for label, indices in (
-            ("All", [0, 1, 2, 3, 4, 5, 6]),
-            ("Sun–Thu", WORK_WEEK_PRESETS["sun_thu"]),
-            ("Mon–Fri", WORK_WEEK_PRESETS["mon_fri"]),
+            (tr("task_all_days"), [0, 1, 2, 3, 4, 5, 6]),
+            (tr("work_week_sun_thu"), WORK_WEEK_PRESETS["sun_thu"]),
+            (tr("work_week_mon_fri"), WORK_WEEK_PRESETS["mon_fri"]),
         ):
             qb = QPushButton(label)
             qb.setObjectName("quickDayBtn")
@@ -854,22 +952,22 @@ class TaskEditorDialog(QDialog):
 
         # Options & Habit Key
         opt_grid = QHBoxLayout()
-        self._chk_focusable = QCheckBox("Focusable (show Focus button)")
-        self._chk_flexible = QCheckBox("Flexible (allow smart recommendations)")
+        self._chk_focusable = QCheckBox(tr("task_chk_focusable"))
+        self._chk_flexible = QCheckBox(tr("task_chk_flexible"))
         self._chk_flexible.setChecked(True)
         opt_grid.addWidget(self._chk_focusable)
         opt_grid.addWidget(self._chk_flexible)
         main.addLayout(opt_grid)
 
         bottom_row = QHBoxLayout()
-        bottom_row.addWidget(QLabel("Habit Key:"))
+        bottom_row.addWidget(QLabel(tr("task_lbl_habit")))
         self._cmb_habit = QComboBox()
         self._cmb_habit.setEditable(True)
         self._cmb_habit.addItems(HABIT_KEY_CHOICES)
         self._cmb_habit.setMinimumWidth(160)
         bottom_row.addWidget(self._cmb_habit)
         bottom_row.addStretch()
-        self._chk_enabled = QCheckBox("Enabled")
+        self._chk_enabled = QCheckBox(tr("task_chk_enabled"))
         self._chk_enabled.setChecked(True)
         bottom_row.addWidget(self._chk_enabled)
         main.addLayout(bottom_row)
@@ -881,7 +979,7 @@ class TaskEditorDialog(QDialog):
         btn_save = bbox.button(QDialogButtonBox.StandardButton.Save)
         if btn_save is not None:
             btn_save.setObjectName("primary")
-            btn_save.setText("Save Task")
+            btn_save.setText(tr("task_btn_save"))
         bbox.accepted.connect(self._on_accept)
         bbox.rejected.connect(self.reject)
         main.addWidget(bbox)
@@ -921,8 +1019,10 @@ class TaskEditorDialog(QDialog):
             self._cmb_category.setCurrentIndex(max(0, self._cmb_category.findData("work")))
             return
 
-        self._txt_title.setText(str(task.get("title", "")))
-        self._txt_desc.setText(str(task.get("desc", "")))
+        self._orig_title_shown = str(task.get("title", ""))
+        self._orig_desc_shown = str(task.get("desc", ""))
+        self._txt_title.setText(self._orig_title_shown)
+        self._txt_desc.setText(self._orig_desc_shown)
 
         cat_idx = self._cmb_category.findData(task.get("category", "custom"))
         if cat_idx >= 0:
@@ -984,13 +1084,13 @@ class TaskEditorDialog(QDialog):
     def _on_accept(self) -> None:
         title = self._txt_title.text().strip()
         if not title:
-            QMessageBox.warning(self, "Missing Title", "Please enter a title for the task.")
+            QMessageBox.warning(self, tr("task_missing_title"), tr("task_missing_title_body"))
             self._txt_title.setFocus()
             return
 
         selected_days = [i for i, b in enumerate(self._day_buttons) if b.isChecked()]
         if not selected_days:
-            QMessageBox.warning(self, "No Days Selected", "Select at least one day of the week.")
+            QMessageBox.warning(self, tr("task_no_days"), tr("task_no_days_body"))
             return
 
         if self._btn_mode_fixed.isChecked():
@@ -999,8 +1099,8 @@ class TaskEditorDialog(QDialog):
             if em <= sm:
                 QMessageBox.warning(
                     self,
-                    "Invalid Fixed Time",
-                    "End time must be later than start time.",
+                    tr("task_invalid_time"),
+                    tr("task_invalid_time_body"),
                 )
                 return
 
@@ -1046,10 +1146,12 @@ class TaskEditorDialog(QDialog):
             fixed_end = None
             duration_min = int(self._sp_duration.value())
 
-        return {
+        out_title = self._txt_title.text().strip()
+        out_desc = self._txt_desc.text().strip()
+        res: dict[str, Any] = {
             "id": task_id,
-            "title": self._txt_title.text().strip(),
-            "desc": self._txt_desc.text().strip(),
+            "title": out_title,
+            "desc": out_desc,
             "category": str(self._cmb_category.currentData()),
             "duration_min": duration_min,
             "days_of_week": sorted(days),
@@ -1065,6 +1167,13 @@ class TaskEditorDialog(QDialog):
             "flexible": self._chk_flexible.isChecked(),
             "enabled": self._chk_enabled.isChecked(),
         }
+        # Preserve starter localization keys only if user left the text untouched
+        if self._orig:
+            if self._orig.get("title_key") and out_title == getattr(self, "_orig_title_shown", None):
+                res["title_key"] = self._orig["title_key"]
+            if self._orig.get("desc_key") and out_desc == getattr(self, "_orig_desc_shown", None):
+                res["desc_key"] = self._orig["desc_key"]
+        return res
 
 
 # ---------------------------------------------------------------------------
@@ -1148,16 +1257,17 @@ class _GapDividerRow(QWidget):
         row.setSpacing(8)
 
         gap = max(0, int(end_min) - int(start_min))
-        lbl = QLabel(f"·  {_fmt_duration(gap)} open ({fmt_min(start_min)} – {fmt_min(end_min)})  ·")
+        t = get_theme()
+        lbl = QLabel(f"·  {tr('gap_open', dur=_fmt_duration(gap))} ({fmt_min(start_min)} – {fmt_min(end_min)})  ·")
         lbl.setStyleSheet(
-            f"color: {COL_TEXT_MUTED}; font-size: 10.5px; font-weight: 600; background: transparent; border: none;"
+            f"color: {t['text_muted']}; font-size: 10.5px; font-weight: 600; background: transparent; border: none;"
         )
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row.addWidget(lbl, 1)
 
 
 class _NowMarkerRow(QWidget):
-    """Live Champagne Gold current-time marker updated in place without rebuilding cards."""
+    """Live primary-accent current-time marker updated in place without rebuilding cards."""
 
     def __init__(self, now_min: int, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1169,30 +1279,34 @@ class _NowMarkerRow(QWidget):
         row.setContentsMargins(2, 0, 2, 0)
         row.setSpacing(6)
 
-        dot = QLabel("●")
-        dot.setStyleSheet(f"color: {COL_GOLD}; font-size: 11px; background: transparent; border: none;")
-        row.addWidget(dot)
+        self._dot = QLabel("●")
+        row.addWidget(self._dot)
 
         self._lbl = QLabel("")
-        self._lbl.setStyleSheet(
-            f"color: {COL_WINDOW_BG}; background-color: {COL_GOLD}; border-radius: 8px; "
-            "padding: 1px 8px; font-size: 10px; font-weight: 800;"
-        )
         row.addWidget(self._lbl)
 
-        line = QFrame()
-        line.setFixedHeight(2)
-        line.setStyleSheet(
-            f"background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {COL_GOLD}, stop:1 rgba(230, 194, 82, 0.15)); border: none;"
-        )
-        row.addWidget(line, 1)
+        self._line = QFrame()
+        self._line.setFixedHeight(2)
+        row.addWidget(self._line, 1)
 
+        self.apply_theme()
         self.set_minute(now_min)
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self._dot.setStyleSheet(f"color: {t['primary']}; font-size: 11px; background: transparent; border: none;")
+        self._lbl.setStyleSheet(
+            f"color: {t['on_primary']}; background-color: {t['primary']}; border-radius: 8px; "
+            "padding: 1px 8px; font-size: 10px; font-weight: 800;"
+        )
+        self._line.setStyleSheet(
+            f"background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {t['primary']}, stop:1 {_hex_rgba(t['primary'], 38)}); border: none;"
+        )
 
     def set_minute(self, now_min: int) -> None:
         self.minute = int(now_min)
         if 0 <= self.minute < 1440:
-            self._lbl.setText(f"NOW · {fmt_min(self.minute)}")
+            self._lbl.setText(tr("now_marker", time=fmt_min(self.minute)))
             self.setVisible(True)
         else:
             self.setVisible(False)
@@ -1265,9 +1379,11 @@ class _AdaptiveTaskCard(QFrame):
         t_top.addStretch()
         time_col.addLayout(t_top)
 
+        t = get_theme()
+        self._is_done = bool(is_done)
         self._lbl_dur = QLabel(_fmt_duration(self._end - self._start))
         self._lbl_dur.setStyleSheet(
-            f"color: {COL_TEXT_SEC}; font-size: 10.5px; font-weight: 600; background: transparent; border: none;"
+            f"color: {t['text_secondary']}; font-size: 10.5px; font-weight: 600; background: transparent; border: none;"
         )
         time_col.addWidget(self._lbl_dur)
         root.addLayout(time_col)
@@ -1295,7 +1411,7 @@ class _AdaptiveTaskCard(QFrame):
         # Active countdown pill (updated in place on 1s/1m tick)
         self._lbl_active_pill = QLabel("")
         self._lbl_active_pill.setStyleSheet(
-            f"color: {COL_WINDOW_BG}; background-color: {COL_GOLD}; border: none; "
+            f"color: {t['on_primary']}; background-color: {t['primary']}; border: none; "
             "border-radius: 9px; padding: 2px 9px; font-size: 10.5px; font-weight: 800;"
         )
         self._lbl_active_pill.setVisible(False)
@@ -1303,27 +1419,29 @@ class _AdaptiveTaskCard(QFrame):
 
         if self._is_collision:
             b_col = QLabel(tr("badge_overlap"))
-            b_col.setStyleSheet(_badge_style("#FECACA", COL_CRIMSON_SOFT, COL_CRIMSON))
+            b_col.setStyleSheet(_badge_style(t["danger_text"], t["danger_soft"], t["danger"]))
             top.addWidget(b_col)
 
         if blk.get("overridden"):
             b_ov = QLabel(tr("badge_today"))
-            b_ov.setStyleSheet(_badge_style("#FDE68A", COL_AMBER_SOFT, COL_AMBER))
+            b_ov.setStyleSheet(_badge_style(t["warning_text"], t["warning_soft"], t["warning"]))
             top.addWidget(b_ov)
 
         dur_label = _fmt_duration(self._end - self._start)
         if self._is_floating:
-            self._lbl_mode_badge = QLabel(f"Floating · {dur_label}")
-            self._lbl_mode_badge.setToolTip("Moves automatically with prayer times")
+            self._lbl_mode_badge = QLabel(tr("task_floating_badge", dur=dur_label))
+            self._lbl_mode_badge.setToolTip(
+                tr("task_mode_prayer") if get_anchor_mode() == "prayer" else tr("task_mode_anchor")
+            )
             self._lbl_mode_badge.setStyleSheet(
-                _badge_style(COL_MINT, "rgba(0, 229, 153, 0.14)", "rgba(0, 229, 153, 0.40)")
+                _badge_style(t["info_text"], t["accent_soft"], t["accent_border"])
             )
             top.addWidget(self._lbl_mode_badge)
         else:
-            self._lbl_mode_badge = QLabel("Fixed · Locked")
-            self._lbl_mode_badge.setToolTip("Pinned to an exact clock time")
+            self._lbl_mode_badge = QLabel(tr("task_fixed_locked"))
+            self._lbl_mode_badge.setToolTip(tr("task_mode_fixed"))
             self._lbl_mode_badge.setStyleSheet(
-                _badge_style(COL_TEXT_SEC, "rgba(255, 255, 255, 0.06)", "rgba(255, 255, 255, 0.12)")
+                _badge_style(t["text_secondary"], t["surface"], t["border"])
             )
             top.addWidget(self._lbl_mode_badge)
 
@@ -1338,7 +1456,7 @@ class _AdaptiveTaskCard(QFrame):
 
         be = QPushButton("✎")
         be.setObjectName("tlAction")
-        be.setToolTip("Edit task")
+        be.setToolTip(tr("btn_edit"))
         be.setFixedSize(24, 22)
         be.setCursor(Qt.CursorShape.PointingHandCursor)
         be.clicked.connect(lambda _c, tid=bid: self.edit_requested.emit(tid))
@@ -1346,7 +1464,7 @@ class _AdaptiveTaskCard(QFrame):
 
         bd = QPushButton("🗑")
         bd.setObjectName("tlDelete")
-        bd.setToolTip("Delete task")
+        bd.setToolTip(tr("tip_delete"))
         bd.setFixedSize(24, 22)
         bd.setCursor(Qt.CursorShape.PointingHandCursor)
         bd.clicked.connect(lambda _c, tid=bid: self.delete_requested.emit(tid))
@@ -1362,12 +1480,12 @@ class _AdaptiveTaskCard(QFrame):
         dr.setSpacing(10)
 
         desc_txt = str(blk.get("desc", "")).strip()
-        lbl_desc = QLabel(desc_txt)
-        lbl_desc.setWordWrap(True)
-        lbl_desc.setStyleSheet(
-            f"color: {COL_TEXT_SEC}; font-size: 11px; background: transparent; border: none;"
+        self._lbl_desc = QLabel(desc_txt)
+        self._lbl_desc.setWordWrap(True)
+        self._lbl_desc.setStyleSheet(
+            f"color: {t['text_secondary']}; font-size: 11px; background: transparent; border: none;"
         )
-        dr.addWidget(lbl_desc, 1)
+        dr.addWidget(self._lbl_desc, 1)
 
         note = QLineEdit(note_text)
         note.setObjectName("tlNote")
@@ -1381,19 +1499,20 @@ class _AdaptiveTaskCard(QFrame):
         self._detail_row.setVisible(not self._compact)
         body.addWidget(self._detail_row)
 
-        # Slim Champagne Gold active progress bar (only visible while active)
+        # Slim primary-accent active progress bar (only visible while active)
         self._active_bar = QProgressBar()
         self._active_bar.setRange(0, 100)
         self._active_bar.setTextVisible(False)
         self._active_bar.setFixedHeight(3)
         self._active_bar.setStyleSheet(
-            f"QProgressBar {{ background: rgba(255, 255, 255, 0.08); border: none; border-radius: 1px; }}"
-            f"QProgressBar::chunk {{ background: {COL_GOLD}; border-radius: 1px; }}"
+            f"QProgressBar {{ background: {t['border']}; border: none; border-radius: 1px; }}"
+            f"QProgressBar::chunk {{ background: {t['primary']}; border-radius: 1px; }}"
         )
         body.addWidget(self._active_bar)
 
         root.addLayout(body, 1)
 
+        self._last_now_min = now_min
         self.set_compact(self._compact)
         self.update_now(now_min)
 
@@ -1406,50 +1525,81 @@ class _AdaptiveTaskCard(QFrame):
         return self._end
 
     def _on_toggled(self, tid: str, checked: bool) -> None:
+        self._is_done = bool(checked)
         self._apply_done_style(checked)
         self.toggled.emit(tid, checked)
 
     def _apply_done_style(self, is_done: bool) -> None:
-        color = COL_TEXT_SEC if is_done else COL_TEXT
+        t = get_theme()
+        color = t["text_secondary"] if is_done else t["text"]
         strike = "text-decoration: line-through;" if is_done else ""
         self._lbl_title.setStyleSheet(
             f"color: {color}; font-size: 13px; font-weight: 700; {strike} background: transparent; border: none;"
         )
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self._lbl_dur.setStyleSheet(
+            f"color: {t['text_secondary']}; font-size: 10.5px; font-weight: 600; background: transparent; border: none;"
+        )
+        self._lbl_desc.setStyleSheet(
+            f"color: {t['text_secondary']}; font-size: 11px; background: transparent; border: none;"
+        )
+        self._lbl_active_pill.setStyleSheet(
+            f"color: {t['on_primary']}; background-color: {t['primary']}; border: none; "
+            "border-radius: 9px; padding: 2px 9px; font-size: 10.5px; font-weight: 800;"
+        )
+        self._active_bar.setStyleSheet(
+            f"QProgressBar {{ background: {t['border']}; border: none; border-radius: 1px; }}"
+            f"QProgressBar::chunk {{ background: {t['primary']}; border-radius: 1px; }}"
+        )
+        if self._is_floating:
+            self._lbl_mode_badge.setStyleSheet(
+                _badge_style(t["info_text"], t["accent_soft"], t["accent_border"])
+            )
+        else:
+            self._lbl_mode_badge.setStyleSheet(
+                _badge_style(t["text_secondary"], t["surface"], t["border"])
+            )
+        self._apply_done_style(self._is_done)
+        self.update_now(self._last_now_min, theme_id=theme_id)
 
     def set_compact(self, compact: bool) -> None:
         self._compact = bool(compact)
         self._lbl_dur.setVisible(not self._compact)
         self._detail_row.setVisible(not self._compact)
 
-    def update_now(self, now_min: int) -> None:
-        """Update active styling, gold countdown pill, and progress bar in place."""
+    def update_now(self, now_min: int, theme_id: str | None = None) -> None:
+        """Update active styling, countdown pill, and progress bar in place."""
+        self._last_now_min = int(now_min)
+        t = get_theme(theme_id)
         active = self._start <= now_min < self._end
         self._is_active = active
 
         if self._is_collision:
-            bg = "rgba(239, 68, 68, 0.20)" if active else COL_CRIMSON_SOFT
-            border = COL_CRIMSON
-            bar_color = COL_CRIMSON
+            bg = _hex_rgba(t["danger"], 52) if active else t["danger_soft"]
+            border = t["danger"]
+            bar_color = t["danger"]
             bw = "1.5px"
-            time_color = "#FCA5A5"
+            time_color = t["danger_text"]
         elif active:
-            bg = "#1D2824"
-            border = COL_GOLD
-            bar_color = COL_GOLD
+            bg = t["active_card_bg"]
+            border = t["primary"]
+            bar_color = t["primary"]
             bw = "1.5px"
-            time_color = COL_GOLD
+            time_color = t["primary"]
         elif self._is_floating:
-            bg = COL_JADE
-            border = "rgba(34, 197, 94, 0.35)"
-            bar_color = COL_MINT
+            bg = t["floating_bg"]
+            border = t["accent_border"]
+            bar_color = t["floating_border"]
             bw = "1px"
-            time_color = COL_MINT
+            time_color = t["info_text"]
         else:
-            bg = COL_TILE_BG
-            border = COL_CARD_BORDER
-            bar_color = "#64748B"
+            bg = t["surface"]
+            border = t["border"]
+            bar_color = t["text_muted"]
             bw = "1px"
-            time_color = COL_TEXT_SEC
+            time_color = t["text_secondary"]
 
         self._accent_bar.setStyleSheet(
             f"background-color: {bar_color}; "
@@ -1459,6 +1609,7 @@ class _AdaptiveTaskCard(QFrame):
             f"color: {time_color}; font-size: 11.5px; font-weight: 700; background: transparent; border: none;"
         )
 
+        act_bg = _hex_rgba(t["card"], 190) if not t["is_light"] else t["card"]
         self.setStyleSheet(
             f"""
             QFrame#adaptiveTaskCard {{
@@ -1467,48 +1618,48 @@ class _AdaptiveTaskCard(QFrame):
                 border-radius: 11px;
             }}
             QPushButton#tlAction {{
-                background-color: rgba(17, 22, 34, 0.55);
-                border: 1px solid rgba(255, 255, 255, 0.12);
-                color: {COL_TEXT};
+                background-color: {act_bg};
+                border: 1px solid {t["border_strong"]};
+                color: {t["text"]};
                 border-radius: 6px;
                 padding: 1px 7px;
                 font-size: 11px;
                 font-weight: 600;
             }}
             QPushButton#tlAction:hover {{
-                background-color: rgba(0, 229, 153, 0.18);
-                border-color: {COL_MINT};
+                background-color: {t["accent_soft"]};
+                border-color: {t["accent"]};
             }}
             QPushButton#tlDelete {{
-                background-color: rgba(17, 22, 34, 0.55);
-                border: 1px solid rgba(255, 255, 255, 0.12);
-                color: {COL_TEXT};
+                background-color: {act_bg};
+                border: 1px solid {t["border_strong"]};
+                color: {t["text"]};
                 border-radius: 6px;
                 padding: 0px;
                 font-size: 11px;
             }}
             QPushButton#tlDelete:hover {{
-                background-color: {COL_CRIMSON_SOFT};
-                border-color: {COL_CRIMSON};
-                color: #FCA5A5;
+                background-color: {t["danger_soft"]};
+                border-color: {t["danger"]};
+                color: {t["danger_text"]};
             }}
             QLineEdit#tlNote {{
-                background-color: rgba(17, 22, 34, 0.65);
-                border: 1px solid rgba(255, 255, 255, 0.08);
+                background-color: {t["input_bg"]};
+                border: 1px solid {t["border"]};
                 border-radius: 6px;
                 padding: 2px 7px;
                 font-size: 11px;
-                color: {COL_TEXT};
+                color: {t["text"]};
             }}
             QLineEdit#tlNote:focus {{
-                border-color: {COL_MINT};
+                border-color: {t["accent"]};
             }}
             """
         )
 
         if active and self._end > self._start:
             rem = max(0, self._end - now_min)
-            self._lbl_active_pill.setText(f"Active · {rem}m left")
+            self._lbl_active_pill.setText(tr("task_active_left", rem=rem))
             self._lbl_active_pill.setVisible(True)
             self._lbl_mode_badge.setVisible(False)
             pct = int(100 * (now_min - self._start) / (self._end - self._start))
@@ -1535,6 +1686,7 @@ class PrayerTimelineWidget(QWidget):
         self._day_record: dict = {}
         self._now_min = -1
         self._compact = False
+        self._anchor_mode = get_anchor_mode()
         self._block_cards: list[_AdaptiveTaskCard] = []
         self._row_widgets: list[QWidget] = []
         self._now_marker: _NowMarkerRow | None = None
@@ -1551,7 +1703,6 @@ class PrayerTimelineWidget(QWidget):
         bar.setSpacing(8)
 
         self._lbl_summary = QLabel("")
-        self._lbl_summary.setStyleSheet(f"color: {COL_MUTED}; font-size: 11.5px; font-weight: 600;")
         bar.addWidget(self._lbl_summary)
 
         bar.addStretch()
@@ -1559,11 +1710,6 @@ class PrayerTimelineWidget(QWidget):
         self._btn_jump_now = QPushButton(tr("btn_now"))
         self._btn_jump_now.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_jump_now.setFixedHeight(24)
-        self._btn_jump_now.setStyleSheet(
-            f"QPushButton {{ background: #162233; border: 1px solid #264869; color: {COL_CYAN_NOW}; "
-            f"border-radius: 6px; padding: 1px 9px; font-size: 11px; font-weight: 700; }}"
-            f"QPushButton:hover {{ background: #1e324a; }}"
-        )
         self._btn_jump_now.clicked.connect(self._jump_to_now)
         self._btn_jump_now.setVisible(False)
         bar.addWidget(self._btn_jump_now)
@@ -1572,14 +1718,10 @@ class PrayerTimelineWidget(QWidget):
         self._btn_compact.setCheckable(True)
         self._btn_compact.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_compact.setFixedHeight(24)
-        self._btn_compact.setStyleSheet(
-            f"QPushButton {{ background: #1b2434; border: 1px solid #2b384e; color: {COL_TEXT}; "
-            f"border-radius: 6px; padding: 1px 9px; font-size: 11px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background: #243045; }}"
-            f"QPushButton:checked {{ background: #0e3a56; border-color: {COL_PRIMARY}; color: {COL_PRIMARY}; }}"
-        )
         self._btn_compact.toggled.connect(self._on_compact_toggled)
         bar.addWidget(self._btn_compact)
+
+        self.apply_theme()
 
         root.addLayout(bar)
 
@@ -1621,10 +1763,23 @@ class PrayerTimelineWidget(QWidget):
         if target is not None:
             self._scroll.ensureWidgetVisible(target, 0, 80)
 
-    def set_day(self, solved_day: SolvedDay, day_record: dict, now_min: int = -1) -> None:
+    def set_anchor_mode(self, anchor_mode: str) -> None:
+        self._anchor_mode = normalize_anchor_mode(anchor_mode)
+        if self._solved is not None:
+            self.set_day(self._solved, self._day_record, now_min=self._now_min, anchor_mode=self._anchor_mode)
+
+    def set_day(
+        self,
+        solved_day: SolvedDay,
+        day_record: dict,
+        now_min: int = -1,
+        anchor_mode: str | None = None,
+    ) -> None:
         """Render the chronological card-timeline for ``solved_day``."""
         self._clear_children()
 
+        if anchor_mode is not None:
+            self._anchor_mode = normalize_anchor_mode(anchor_mode)
         self._solved = solved_day
         self._day_record = day_record or {}
         self._now_min = int(now_min)
@@ -1636,9 +1791,11 @@ class PrayerTimelineWidget(QWidget):
 
         total_min = sum(max(0, int(b["end"]) - int(b["start"])) for b in blocks if b.get("id") != "sleep")
         overlaps = len(solved_day.collisions or [])
-        summary = f"{len(blocks)} tasks  •  {_fmt_duration(total_min)} scheduled"
+        dur_str = _fmt_duration(total_min)
         if overlaps:
-            summary += f"  •  ⚠ {overlaps} overlap{'s' if overlaps != 1 else ''}"
+            summary = tr("timeline_summary_overlaps", count=len(blocks), dur=dur_str, overlaps=overlaps)
+        else:
+            summary = tr("timeline_summary", count=len(blocks), dur=dur_str)
         self._lbl_summary.setText(summary)
         self._btn_jump_now.setVisible(0 <= self._now_min < 1440)
 
@@ -1646,9 +1803,10 @@ class PrayerTimelineWidget(QWidget):
         # sort_order: 0=prayer/bedtime, 1=gap, 2=now, 3=task
         events: list[tuple[int, int, str, object]] = []
 
-        for name in PRAYERS:
+        slot_seq = PRAYERS if self._anchor_mode == "prayer" else ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha")
+        for name in slot_seq:
             if name in prayers:
-                events.append((int(prayers[name]), 0, "prayer", (tr_prayer(name), int(prayers[name]), PRAYER_COLORS.get(name, COL_GOLD), name)))
+                events.append((int(prayers[name]), 0, "prayer", (tr_anchor(name, self._anchor_mode), int(prayers[name]), PRAYER_COLORS.get(name, COL_GOLD), name)))
 
         if solved_day.bedtime is not None and 0 <= int(solved_day.bedtime) < 1440:
             events.append((int(solved_day.bedtime), 0, "prayer", (tr_prayer("Bedtime"), int(solved_day.bedtime), COL_BEDTIME, "Bedtime")))
@@ -1739,6 +1897,31 @@ class PrayerTimelineWidget(QWidget):
         if target is not None:
             self._scroll.ensureWidgetVisible(target, 0, 80)
 
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self._lbl_summary.setStyleSheet(f"color: {t['text_secondary']}; font-size: 11.5px; font-weight: 600;")
+        self._btn_jump_now.setStyleSheet(
+            f"QPushButton {{ background: {t['primary_soft']}; border: 1px solid {t['primary_border']}; color: {t['primary']}; "
+            f"border-radius: 6px; padding: 1px 9px; font-size: 11px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background: {t['hover_bg']}; }}"
+        )
+        self._btn_compact.setStyleSheet(
+            f"QPushButton {{ background: {t['surface']}; border: 1px solid {t['border']}; color: {t['text']}; "
+            f"border-radius: 6px; padding: 1px 9px; font-size: 11px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {t['hover_bg']}; }}"
+            f"QPushButton:checked {{ background: {t['accent_soft']}; border-color: {t['accent']}; color: {t['info_text']}; }}"
+        )
+        if self._now_marker is not None:
+            self._now_marker.apply_theme(theme_id)
+        for card in self._block_cards:
+            card.apply_theme(theme_id)
+
+    def retranslate(self) -> None:
+        self._btn_jump_now.setText(tr("btn_now"))
+        self._btn_compact.setText(tr("btn_compact"))
+        if self._solved is not None:
+            self.set_day(self._solved, self._day_record, now_min=self._now_min)
+
     def _clear_children(self) -> None:
         self._now_marker = None
         self._block_cards.clear()
@@ -1768,8 +1951,23 @@ class CelestialPrayerArcWidget(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._prayers: dict[str, int] = {}
         self._now_min: int = -1
-        self._location_line: str = "Amman, Jordan · 31.95° N · AlAdhan Method"
+        self._anchor_mode: str = get_anchor_mode()
+        self._location: dict[str, Any] = {}
+        self._live: bool = False
+        self._location_line: str = tr(
+            "arc_location_sub",
+            city="Amman",
+            country="Jordan",
+            lat=31.95,
+            ns="N",
+            source=tr("arc_src_method"),
+        )
         self._is_today: bool = True
+
+    def set_anchor_mode(self, anchor_mode: str) -> None:
+        self._anchor_mode = normalize_anchor_mode(anchor_mode)
+        self._refresh_location_line()
+        self.update()
 
     def set_state(
         self,
@@ -1778,17 +1976,44 @@ class CelestialPrayerArcWidget(QFrame):
         location: dict | None = None,
         live: bool = False,
         is_today: bool = True,
+        anchor_mode: str | None = None,
     ) -> None:
+        if anchor_mode is not None:
+            self._anchor_mode = normalize_anchor_mode(anchor_mode)
         self._prayers = {k: int(v) for k, v in (prayers or {}).items() if k in self.ARC_PRAYERS}
         self._now_min = int(now_min)
         self._is_today = bool(is_today)
-        loc = location or {}
+        self._location = dict(location or {})
+        self._live = bool(live)
+        self._refresh_location_line()
+        self.update()
+
+    def _refresh_location_line(self) -> None:
+        loc = self._location
         city = str(loc.get("city") or "Amman")
         country = str(loc.get("country") or "Jordan")
         lat = float(loc.get("lat") or 31.95)
         ns = "N" if lat >= 0 else "S"
-        src = "AlAdhan Live" if live else "AlAdhan Method"
-        self._location_line = f"{city}, {country} · {abs(lat):.2f}° {ns} · {src}"
+        if self._anchor_mode == "circadian":
+            src = tr("arc_src_circadian")
+        elif self._anchor_mode == "fixed":
+            src = tr("arc_src_fixed")
+        else:
+            src = tr("arc_src_live") if self._live else tr("arc_src_method")
+        self._location_line = tr(
+            "arc_location_sub",
+            city=city,
+            country=country,
+            lat=abs(lat),
+            ns=ns,
+            source=src,
+        )
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        self.update()
+
+    def retranslate(self) -> None:
+        self._refresh_location_line()
         self.update()
 
     def update_now(self, now_min: int) -> None:
@@ -1828,25 +2053,32 @@ class CelestialPrayerArcWidget(QFrame):
         return 0.0
 
     def _status_pill_text(self) -> str:
+        secular = self._anchor_mode != "prayer"
         if not self._prayers:
-            return "Loading prayer times..."
+            return tr("arc_loading_secular") if secular else tr("arc_loading")
         if self._now_min < 0 or not self._is_today:
             f_t = self._prayers.get("Fajr")
             i_t = self._prayers.get("Isha")
             if f_t is not None and i_t is not None:
-                return f"Fajr {fmt_min(f_t)}  →  Isha {fmt_min(i_t)}"
-            return "Prayer Times Preview"
+                return f"{tr_anchor('Fajr', self._anchor_mode)} {fmt_min(f_t)}  →  {tr_anchor('Isha', self._anchor_mode)} {fmt_min(i_t)}"
+            return tr("arc_preview_secular") if secular else tr("arc_preview")
 
         ordered = [(p, self._prayers[p]) for p in self.ARC_PRAYERS if p in self._prayers]
         for idx, (name, pt) in enumerate(ordered):
             if self._now_min < pt:
-                prev_name = ordered[idx - 1][0] if idx > 0 else "Tahajjud"
+                prev_name = ordered[idx - 1][0] if idx > 0 else "Isha"
                 rem = max(0, pt - self._now_min)
                 h, m = divmod(rem, 60)
                 eta = f"{h}h {m}m" if h else f"{m}m"
-                return f"{tr_prayer(prev_name)} → {tr_prayer(name)} · {tr_prayer(name)} in {eta} ({fmt_min(pt)})"
+                return tr(
+                    "arc_next_pill",
+                    prev=tr_anchor(prev_name, self._anchor_mode),
+                    next=tr_anchor(name, self._anchor_mode),
+                    eta=eta,
+                    time=fmt_min(pt),
+                )
         last_name, last_pt = ordered[-1]
-        return f"After {tr_prayer(last_name)} · {fmt_min(last_pt)}"
+        return tr("arc_after_last", prayer=tr_anchor(last_name, self._anchor_mode), time=fmt_min(last_pt))
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -1855,11 +2087,26 @@ class CelestialPrayerArcWidget(QFrame):
         w = float(self.width())
         h = float(self.height())
 
-        # Subtle nocturnal emerald horizon glow
+        t = get_theme()
+        col_bg = QColor(t["bg"])
+        col_primary = QColor(t["primary"])
+        col_accent = QColor(t["accent"])
+        col_float = QColor(t["floating_bg"])
+        col_text = QColor(t["text"])
+        col_sec = QColor(t["text_secondary"])
+        col_muted = QColor(t["text_muted"])
+
+        # Subtle theme-tinted horizon glow
         glow = QRadialGradient(QPointF(w * 0.5, 42.0), max(160.0, w * 0.34))
-        glow.setColorAt(0.0, QColor(18, 78, 53, 130))
-        glow.setColorAt(0.55, QColor(0, 229, 153, 24))
-        glow.setColorAt(1.0, QColor(26, 33, 48, 0))
+        g0 = QColor(col_float)
+        g0.setAlpha(135 if not t["is_light"] else 90)
+        g1 = QColor(col_accent)
+        g1.setAlpha(30 if not t["is_light"] else 26)
+        g2 = QColor(t["card"])
+        g2.setAlpha(0)
+        glow.setColorAt(0.0, g0)
+        glow.setColorAt(0.55, g1)
+        glow.setColorAt(1.0, g2)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(glow)
         p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), 13, 13)
@@ -1873,58 +2120,67 @@ class CelestialPrayerArcWidget(QFrame):
                 track.moveTo(pt)
             else:
                 track.lineTo(pt)
-        track_pen = QPen(QColor(148, 163, 184, 58), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        track_col = QColor(col_sec)
+        track_col.setAlpha(72 if t["is_light"] else 58)
+        track_pen = QPen(track_col, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         p.setPen(track_pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(track)
 
-        # Elapsed gradient arc (#124E35 -> #00E599 -> #E6C252)
+        # Elapsed gradient arc
         prog = self._progress_t()
         if prog > 0.002 and self._is_today and 0 <= self._now_min < 1440:
             prog_path = QPainterPath()
             p_steps = max(4, int(steps * prog))
             for i in range(p_steps + 1):
-                t = (i / p_steps) * prog
-                pt = self._arc_point(t, w, h)
+                tf = (i / p_steps) * prog
+                pt = self._arc_point(tf, w, h)
                 if i == 0:
                     prog_path.moveTo(pt)
                 else:
                     prog_path.lineTo(pt)
             grad = QLinearGradient(self._arc_point(0.0, w, h), self._arc_point(prog, w, h))
-            grad.setColorAt(0.0, QColor(COL_JADE))
-            grad.setColorAt(0.55, QColor(COL_MINT))
-            grad.setColorAt(1.0, QColor(COL_GOLD))
+            grad.setColorAt(0.0, col_float if not t["is_light"] else col_accent)
+            grad.setColorAt(0.55, col_accent)
+            grad.setColorAt(1.0, col_primary)
             p.setPen(QPen(grad, 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawPath(prog_path)
 
-            # Glowing Champagne Gold orb at current time
+            # Glowing primary orb at current time
             orb_pt = self._arc_point(prog, w, h)
             orb_glow = QRadialGradient(orb_pt, 18.0)
-            orb_glow.setColorAt(0.0, QColor(230, 194, 82, 220))
-            orb_glow.setColorAt(0.45, QColor(230, 194, 82, 75))
-            orb_glow.setColorAt(1.0, QColor(230, 194, 82, 0))
+            og0 = QColor(col_primary)
+            og0.setAlpha(210)
+            og1 = QColor(col_primary)
+            og1.setAlpha(70)
+            og2 = QColor(col_primary)
+            og2.setAlpha(0)
+            orb_glow.setColorAt(0.0, og0)
+            orb_glow.setColorAt(0.45, og1)
+            orb_glow.setColorAt(1.0, og2)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(orb_glow)
             p.drawEllipse(orb_pt, 18.0, 18.0)
-            p.setBrush(QColor(COL_GOLD))
+            p.setBrush(col_primary)
             p.drawEllipse(orb_pt, 5.5, 5.5)
-            p.setBrush(QColor("#FFF8DC"))
+            p.setBrush(QColor("#FFFFFF"))
             p.drawEllipse(orb_pt, 2.2, 2.2)
 
         # Prayer nodes with duotone SVG icons, names, and tabular times
         n_prayers = len(self.ARC_PRAYERS)
+        inactive_node = t["text_secondary"] if t["is_light"] else "#CBD5E1"
         for idx, name in enumerate(self.ARC_PRAYERS):
-            t = idx / (n_prayers - 1)
-            node_pt = self._arc_point(t, w, h)
+            tf = idx / (n_prayers - 1)
+            node_pt = self._arc_point(tf, w, h)
             pt_min = self._prayers.get(name)
             passed = self._is_today and pt_min is not None and self._now_min >= pt_min
 
-            dot_col = QColor(COL_GOLD if passed else "#94A3B8")
-            p.setPen(QPen(QColor(COL_WINDOW_BG), 1.5))
+            dot_col = col_primary if passed else col_sec
+            p.setPen(QPen(col_bg, 1.5))
             p.setBrush(dot_col)
             p.drawEllipse(node_pt, 4.0, 4.0)
 
-            pm = get_pixmap(name, size=16, active=passed, color=COL_GOLD if passed else "#CBD5E1")
+            pm = get_pixmap(name, size=16, active=passed, color=t["primary"] if passed else inactive_node)
             p.drawPixmap(int(node_pt.x() - 8), int(node_pt.y() - 23), pm)
 
             # Prayer label above icon
@@ -1932,11 +2188,11 @@ class CelestialPrayerArcWidget(QFrame):
             name_font.setPointSize(9)
             name_font.setBold(passed)
             p.setFont(name_font)
-            p.setPen(QColor(COL_TEXT if passed else COL_TEXT_SEC))
+            p.setPen(col_text if passed else col_sec)
             p.drawText(
                 QRectF(node_pt.x() - 48, node_pt.y() - 40, 96, 16),
                 Qt.AlignmentFlag.AlignCenter,
-                tr_prayer(name),
+                tr_anchor(name, self._anchor_mode),
             )
 
             # Time label below node
@@ -1945,14 +2201,14 @@ class CelestialPrayerArcWidget(QFrame):
                 t_font.setPointSize(9)
                 t_font.setBold(True)
                 p.setFont(t_font)
-                p.setPen(QColor(COL_GOLD if passed else COL_TEXT_MUTED))
+                p.setPen(col_primary if passed else col_muted)
                 p.drawText(
                     QRectF(node_pt.x() - 46, node_pt.y() + 8, 92, 16),
                     Qt.AlignmentFlag.AlignCenter,
                     fmt_min(pt_min),
                 )
 
-        # Centered Champagne Gold status pill
+        # Centered Primary status pill
         pill_text = self._status_pill_text()
         pill_font = QFont(self.font())
         pill_font.setPointSize(10)
@@ -1963,16 +2219,16 @@ class CelestialPrayerArcWidget(QFrame):
         pill_h = 28.0
         pill_rect = QRectF((w - pill_w) / 2.0, 97.0, pill_w, pill_h)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(COL_GOLD))
+        p.setBrush(col_primary)
         p.drawRoundedRect(pill_rect, 14.0, 14.0)
-        p.setPen(QColor(COL_WINDOW_BG))
+        p.setPen(QColor(t["on_primary"]))
         p.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, pill_text)
 
         # Subtle location subtitle
         sub_font = QFont(self.font())
         sub_font.setPointSize(9)
         p.setFont(sub_font)
-        p.setPen(QColor(COL_TEXT_SEC))
+        p.setPen(col_sec)
         p.drawText(
             QRectF(20.0, 129.0, w - 40.0, 20.0),
             Qt.AlignmentFlag.AlignCenter,
@@ -2014,27 +2270,41 @@ class _MiniBreathRing(QWidget):
         pulse = 0.5 + 0.5 * math.sin(self._phase)
         r = 25.0 + 4.5 * pulse
 
+        t = get_theme()
+        col_accent = QColor(t["accent"])
+        col_mid = QColor(t["ring_mid"])
+        col_primary = QColor(t["primary"])
+        col_float = QColor(t["floating_bg"])
+
         # Soft outer aura
         aura = QRadialGradient(QPointF(cx, cy), r + 11.0)
-        aura.setColorAt(0.0, QColor(0, 229, 153, int(45 + 35 * pulse)))
-        aura.setColorAt(0.7, QColor(230, 194, 82, int(25 + 20 * pulse)))
-        aura.setColorAt(1.0, QColor(26, 33, 48, 0))
+        a0 = QColor(col_accent)
+        a0.setAlpha(int(45 + 35 * pulse))
+        a1 = QColor(col_primary)
+        a1.setAlpha(int(25 + 20 * pulse))
+        a2 = QColor(t["card"])
+        a2.setAlpha(0)
+        aura.setColorAt(0.0, a0)
+        aura.setColorAt(0.7, a1)
+        aura.setColorAt(1.0, a2)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(aura)
         p.drawEllipse(QPointF(cx, cy), r + 11.0, r + 11.0)
 
-        # Conical glowing ring (#00E599 -> #38BDF8 -> #E6C252 -> #00E599)
+        # Conical glowing ring (accent -> secondary_glow -> primary -> accent)
         ring = QConicalGradient(QPointF(cx, cy), 90.0 - math.degrees(self._phase))
-        ring.setColorAt(0.0, QColor(COL_MINT))
-        ring.setColorAt(0.35, QColor("#38BDF8"))
-        ring.setColorAt(0.68, QColor(COL_GOLD))
-        ring.setColorAt(1.0, QColor(COL_MINT))
+        ring.setColorAt(0.0, col_accent)
+        ring.setColorAt(0.35, col_mid)
+        ring.setColorAt(0.68, col_primary)
+        ring.setColorAt(1.0, col_accent)
 
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(ring, 5.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawEllipse(QPointF(cx, cy), r, r)
 
-        p.setPen(QPen(QColor(18, 78, 53, 190), 1.5))
+        inner_pen_col = QColor(col_float if not t["is_light"] else col_accent)
+        inner_pen_col.setAlpha(190 if not t["is_light"] else 120)
+        p.setPen(QPen(inner_pen_col, 1.5))
         p.drawEllipse(QPointF(cx, cy), r - 7.0, r - 7.0)
         p.end()
 
@@ -2053,12 +2323,10 @@ class CalmGateBentoCard(QFrame):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(7)
-        ic = QLabel()
-        ic.setPixmap(get_pixmap("calm_gate", size=18, color=COL_MINT))
-        title = QLabel("Calm Gate")
-        title.setStyleSheet(f"color: {COL_TEXT}; font-size: 13.5px; font-weight: 800;")
-        hdr.addWidget(ic)
-        hdr.addWidget(title)
+        self._ic = QLabel()
+        self._lbl_title = QLabel(tr("bento_calm_title"))
+        hdr.addWidget(self._ic)
+        hdr.addWidget(self._lbl_title)
         hdr.addStretch()
         lay.addLayout(hdr)
 
@@ -2070,24 +2338,21 @@ class CalmGateBentoCard(QFrame):
 
         info = QVBoxLayout()
         info.setSpacing(5)
-        lbl_breath = QLabel("4-2-6 Breathing")
-        lbl_breath.setStyleSheet(f"color: {COL_TEXT}; font-size: 12.5px; font-weight: 700;")
-        info.addWidget(lbl_breath)
+        self._lbl_breath = QLabel(tr("bento_calm_breath"))
+        info.addWidget(self._lbl_breath)
 
-        self.lbl_urges = QLabel("Urges Overcome: 0")
-        self.lbl_urges.setStyleSheet(
-            f"color: {COL_GOLD}; background-color: {COL_GOLD_SOFT}; "
-            f"border: 1px solid rgba(230, 194, 82, 0.45); border-radius: 9px; "
-            "padding: 2px 9px; font-size: 11px; font-weight: 800;"
-        )
+        self._last_urges = 0
+        self._last_strict_locked = False
+        self._last_strict_rem = ""
+
+        self.lbl_urges = QLabel(tr("urges_overcome", count=0))
         self.lbl_urges.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         info.addWidget(self.lbl_urges)
 
-        self.lbl_strict = QLabel("Strict Cooldown: Ready")
-        self.lbl_strict.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 11.5px; font-weight: 600;")
+        self.lbl_strict = QLabel(tr("bento_strict_ready"))
         info.addWidget(self.lbl_strict)
 
-        self.btn_test = QPushButton("Test Calm Gate")
+        self.btn_test = QPushButton(tr("btn_test_calm_gate"))
         self.btn_test.setFixedHeight(27)
         self.btn_test.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_test.clicked.connect(self.test_requested)
@@ -2095,16 +2360,40 @@ class CalmGateBentoCard(QFrame):
 
         body.addLayout(info, 1)
         lay.addLayout(body)
+        self.apply_theme()
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self._ic.setPixmap(get_pixmap("calm_gate", size=18, color=t["accent"], theme_id=theme_id))
+        self._lbl_title.setStyleSheet(f"color: {t['text']}; font-size: 13.5px; font-weight: 800;")
+        self._lbl_breath.setStyleSheet(f"color: {t['text']}; font-size: 12.5px; font-weight: 700;")
+        self.lbl_urges.setStyleSheet(
+            f"color: {t['primary']}; background-color: {t['primary_soft']}; "
+            f"border: 1px solid {t['primary_border']}; border-radius: 9px; "
+            "padding: 2px 9px; font-size: 11px; font-weight: 800;"
+        )
+        self._ring.update()
+        self.update_state(self._last_urges, self._last_strict_locked, self._last_strict_rem)
 
     def update_state(self, urges_count: int, strict_locked: bool, strict_rem_text: str = "") -> None:
-        self.lbl_urges.setText(f"Urges Overcome: {max(0, int(urges_count))}")
-        if strict_locked:
-            suffix = f" ({strict_rem_text})" if strict_rem_text else ""
-            self.lbl_strict.setText(f"Strict Cooldown: Active{suffix}")
-            self.lbl_strict.setStyleSheet(f"color: {COL_MINT}; font-size: 11.5px; font-weight: 700;")
+        t = get_theme()
+        self._last_urges = max(0, int(urges_count))
+        self._last_strict_locked = bool(strict_locked)
+        self._last_strict_rem = str(strict_rem_text or "")
+        self.lbl_urges.setText(tr("urges_overcome", count=self._last_urges))
+        if self._last_strict_locked:
+            suffix = f" ({self._last_strict_rem})" if self._last_strict_rem else ""
+            self.lbl_strict.setText(tr("bento_strict_active", suffix=suffix))
+            self.lbl_strict.setStyleSheet(f"color: {t['info_text']}; font-size: 11.5px; font-weight: 700;")
         else:
-            self.lbl_strict.setText("Strict Cooldown: Ready")
-            self.lbl_strict.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 11.5px; font-weight: 600;")
+            self.lbl_strict.setText(tr("bento_strict_ready"))
+            self.lbl_strict.setStyleSheet(f"color: {t['text_secondary']}; font-size: 11.5px; font-weight: 600;")
+
+    def retranslate(self) -> None:
+        self._lbl_title.setText(tr("bento_calm_title"))
+        self._lbl_breath.setText(tr("bento_calm_breath"))
+        self.btn_test.setText(tr("btn_test_calm_gate"))
+        self.update_state(self._last_urges, self._last_strict_locked, self._last_strict_rem)
 
     def stop_animation(self) -> None:
         self._ring.stop_animation()
@@ -2126,22 +2415,22 @@ class GameGuardBentoCard(QFrame):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(7)
-        ic = QLabel()
-        ic.setPixmap(get_pixmap("game_guard", size=18, color=COL_GOLD))
-        title = QLabel("Game Guard — Steam & Epic")
-        title.setStyleSheet(f"color: {COL_TEXT}; font-size: 13.5px; font-weight: 800;")
-        btn_cfg = QPushButton("Manage")
-        btn_cfg.setFixedHeight(22)
-        btn_cfg.setStyleSheet("padding: 1px 8px; font-size: 10.5px;")
-        btn_cfg.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_cfg.clicked.connect(self.open_requested)
-        hdr.addWidget(ic)
-        hdr.addWidget(title, 1)
-        hdr.addWidget(btn_cfg)
+        self._ic = QLabel()
+        self._lbl_title = QLabel(tr("bento_gg_title"))
+        self._btn_cfg = QPushButton(tr("btn_manage"))
+        self._btn_cfg.setFixedHeight(22)
+        self._btn_cfg.setStyleSheet("padding: 1px 8px; font-size: 10.5px;")
+        self._btn_cfg.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_cfg.clicked.connect(self.open_requested)
+        hdr.addWidget(self._ic)
+        hdr.addWidget(self._lbl_title, 1)
+        hdr.addWidget(self._btn_cfg)
         lay.addLayout(hdr)
 
-        self.lbl_summary = QLabel("Budget & Schedule · Off")
-        self.lbl_summary.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 11.5px; font-weight: 600;")
+        self._last_cfg: dict = {}
+        self._last_status: dict = {}
+
+        self.lbl_summary = QLabel(tr("bento_gg_paused"))
         lay.addWidget(self.lbl_summary)
 
         self.bar_budget = QProgressBar()
@@ -2152,27 +2441,22 @@ class GameGuardBentoCard(QFrame):
 
         tiles = QHBoxLayout()
         tiles.setSpacing(8)
-        self._tile_steam, self._lbl_steam_state = self._make_launcher_tile("steam", "Steam")
-        self._tile_epic, self._lbl_epic_state = self._make_launcher_tile("epic", "Epic Games")
+        self._tile_steam, self._ic_steam, self._lbl_steam_name, self._lbl_steam_state = self._make_launcher_tile("steam", "Steam")
+        self._tile_epic, self._ic_epic, self._lbl_epic_name, self._lbl_epic_state = self._make_launcher_tile("epic", "Epic Games")
         tiles.addWidget(self._tile_steam, 1)
         tiles.addWidget(self._tile_epic, 1)
         lay.addLayout(tiles)
 
-        self.lbl_warn = QLabel("⚠ 5 min & 1 min warnings active")
-        self.lbl_warn.setStyleSheet(
-            f"color: #FCD34D; background-color: {COL_AMBER_SOFT}; "
-            f"border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 8px; "
-            "padding: 4px 8px; font-size: 11px; font-weight: 700;"
-        )
+        self.lbl_warn = QLabel(tr("bento_gg_warn"))
         lay.addWidget(self.lbl_warn)
 
         btns = QHBoxLayout()
         btns.setSpacing(8)
-        self.btn_reset = QPushButton("Reset Today")
+        self.btn_reset = QPushButton(tr("btn_reset_today"))
         self.btn_reset.setFixedHeight(27)
         self.btn_reset.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_reset.clicked.connect(self.reset_requested)
-        self.btn_extend = QPushButton("+15m Extension")
+        self.btn_extend = QPushButton(tr("btn_extend_15m"))
         self.btn_extend.setObjectName("primary")
         self.btn_extend.setFixedHeight(27)
         self.btn_extend.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2180,46 +2464,63 @@ class GameGuardBentoCard(QFrame):
         btns.addWidget(self.btn_reset, 1)
         btns.addWidget(self.btn_extend, 1)
         lay.addLayout(btns)
+        self.apply_theme()
 
-    def _make_launcher_tile(self, icon_name: str, label: str) -> tuple[QFrame, QLabel]:
+    def _make_launcher_tile(self, icon_name: str, label: str) -> tuple[QFrame, QLabel, QLabel, QLabel]:
         tile = QFrame()
         tl = QHBoxLayout(tile)
         tl.setContentsMargins(9, 7, 9, 7)
         tl.setSpacing(7)
         ic = QLabel()
-        ic.setPixmap(get_pixmap(icon_name, size=18, color=COL_TEXT))
         tl.addWidget(ic)
 
         col = QVBoxLayout()
         col.setSpacing(1)
         lbl_name = QLabel(label)
-        lbl_name.setStyleSheet(f"color: {COL_TEXT}; font-size: 11.5px; font-weight: 700;")
-        lbl_state = QLabel("Idle")
-        lbl_state.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 10.5px; font-weight: 600;")
+        lbl_state = QLabel(tr("gg_state_off"))
         col.addWidget(lbl_name)
         col.addWidget(lbl_state)
         tl.addLayout(col, 1)
-        return tile, lbl_state
+        return tile, ic, lbl_name, lbl_state
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self._ic.setPixmap(get_pixmap("game_guard", size=18, color=t["primary"], theme_id=theme_id))
+        self._lbl_title.setStyleSheet(f"color: {t['text']}; font-size: 13.5px; font-weight: 800;")
+        self.lbl_summary.setStyleSheet(f"color: {t['text_secondary']}; font-size: 11.5px; font-weight: 600;")
+        self._ic_steam.setPixmap(get_pixmap("steam", size=18, color=t["text"], theme_id=theme_id))
+        self._ic_epic.setPixmap(get_pixmap("epic", size=18, color=t["text"], theme_id=theme_id))
+        self._lbl_steam_name.setStyleSheet(f"color: {t['text']}; font-size: 11.5px; font-weight: 700;")
+        self._lbl_epic_name.setStyleSheet(f"color: {t['text']}; font-size: 11.5px; font-weight: 700;")
+        self.lbl_warn.setStyleSheet(
+            f"color: {t['warning_text']}; background-color: {t['warning_soft']}; "
+            f"border: 1px solid {_hex_rgba(t['warning'], 115)}; border-radius: 8px; "
+            "padding: 4px 8px; font-size: 11px; font-weight: 700;"
+        )
+        self.update_state(self._last_cfg, self._last_status)
 
     def _style_tile(self, tile: QFrame, lbl: QLabel, state: str, text: str) -> None:
+        t = get_theme()
         lbl.setText(text)
         if state == "blocked":
             tile.setStyleSheet(
-                f"QFrame {{ background-color: {COL_CRIMSON_SOFT}; border: 1px solid {COL_CRIMSON}; border-radius: 10px; }}"
+                f"QFrame {{ background-color: {t['danger_soft']}; border: 1px solid {t['danger']}; border-radius: 10px; }}"
             )
-            lbl.setStyleSheet("color: #FCA5A5; font-size: 10.5px; font-weight: 700;")
+            lbl.setStyleSheet(f"color: {t['danger_text']}; font-size: 10.5px; font-weight: 700;")
         elif state == "active":
             tile.setStyleSheet(
-                f"QFrame {{ background-color: {COL_JADE}; border: 1px solid rgba(0, 229, 153, 0.55); border-radius: 10px; }}"
+                f"QFrame {{ background-color: {t['floating_bg']}; border: 1px solid {t['accent_border']}; border-radius: 10px; }}"
             )
-            lbl.setStyleSheet(f"color: {COL_MINT}; font-size: 10.5px; font-weight: 700;")
+            lbl.setStyleSheet(f"color: {t['info_text']}; font-size: 10.5px; font-weight: 700;")
         else:
             tile.setStyleSheet(
-                f"QFrame {{ background-color: {COL_TILE_BG}; border: 1px solid {COL_CARD_BORDER}; border-radius: 10px; }}"
+                f"QFrame {{ background-color: {t['surface']}; border: 1px solid {t['border']}; border-radius: 10px; }}"
             )
-            lbl.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 10.5px; font-weight: 600;")
+            lbl.setStyleSheet(f"color: {t['text_secondary']}; font-size: 10.5px; font-weight: 600;")
 
     def update_state(self, cfg: dict, status: dict) -> None:
+        self._last_cfg = dict(cfg or {})
+        self._last_status = dict(status or {})
         mode = str(cfg.get("mode", "off"))
         used_sec = int(status.get("used_seconds", cfg.get("used_seconds", 0)) or 0)
         budget_sec = int(status.get("budget_sec", int(cfg.get("daily_budget_min", 60)) * 60) or 0)
@@ -2230,13 +2531,13 @@ class GameGuardBentoCard(QFrame):
         used_m = used_sec // 60
         budget_m = budget_sec // 60
         if mode == "off":
-            self.lbl_summary.setText("Monitoring paused · Click Manage to enable")
+            self.lbl_summary.setText(tr("bento_gg_paused"))
             self.bar_budget.setValue(0)
         elif mode == "hard_block":
-            self.lbl_summary.setText("Hard Block Mode · Launchers blocked all day")
+            self.lbl_summary.setText(tr("bento_gg_hard"))
             self.bar_budget.setValue(100)
         else:
-            self.lbl_summary.setText(f"Budget & Schedule · Used: {used_m}m / {budget_m}m daily limit")
+            self.lbl_summary.setText(tr("bento_gg_budget", used=used_m, limit=budget_m))
             pct = int(100 * used_sec / max(1, budget_sec)) if budget_sec > 0 else 100
             self.bar_budget.setValue(max(0, min(100, pct)))
 
@@ -2246,12 +2547,20 @@ class GameGuardBentoCard(QFrame):
         ):
             enabled = bool(cfg.get(enabled_key, True))
             if mode == "off" or not enabled:
-                self._style_tile(tile, lbl, "off", "Off")
+                self._style_tile(tile, lbl, "off", tr("gg_state_off"))
             elif mode == "hard_block" or should_block:
-                tag = reason.replace("_", " ").title() if reason and reason != "hard_block" else "Blocked"
-                self._style_tile(tile, lbl, "blocked", f"Blocked ({tag})")
+                tag = reason.replace("_", " ").title() if reason and reason != "hard_block" else tr("gg_badge_blocked")
+                self._style_tile(tile, lbl, "blocked", tr("gg_state_blocked", reason=tag))
             else:
-                self._style_tile(tile, lbl, "active", f"Active ({rem_sec // 60}m left)")
+                self._style_tile(tile, lbl, "active", tr("gg_state_active", mins=rem_sec // 60))
+
+    def retranslate(self) -> None:
+        self._lbl_title.setText(tr("bento_gg_title"))
+        self._btn_cfg.setText(tr("btn_manage"))
+        self.lbl_warn.setText(tr("bento_gg_warn"))
+        self.btn_reset.setText(tr("btn_reset_today"))
+        self.btn_extend.setText(tr("btn_extend_15m"))
+        self.update_state(self._last_cfg, self._last_status)
 
 
 class _CircularBudgetGauge(QWidget):
@@ -2269,19 +2578,22 @@ class _CircularBudgetGauge(QWidget):
         self.update()
 
     def paintEvent(self, event) -> None:
+        t = get_theme()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(8, 8, self.width() - 16, self.height() - 16)
 
+        track_col = QColor(t["text"])
+        track_col.setAlpha(28 if t["is_light"] else 22)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, 22), 7.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(track_col, 7.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawEllipse(rect)
 
         ratio = min(1.0, self._used_sec / float(self._budget_sec))
         if ratio > 0.005:
             grad = QLinearGradient(0, 0, self.width(), self.height())
-            grad.setColorAt(0.0, QColor(COL_MINT))
-            grad.setColorAt(1.0, QColor(COL_GOLD if ratio >= 0.8 else COL_MINT))
+            grad.setColorAt(0.0, QColor(t["accent"]))
+            grad.setColorAt(1.0, QColor(t["primary"] if ratio >= 0.8 else t["accent"]))
             p.setPen(QPen(grad, 7.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawArc(rect, 90 * 16, int(-ratio * 360 * 16))
 
@@ -2291,14 +2603,14 @@ class _CircularBudgetGauge(QWidget):
         f_main.setPointSize(11)
         f_main.setBold(True)
         p.setFont(f_main)
-        p.setPen(QColor(COL_GOLD if ratio >= 0.8 else COL_TEXT))
+        p.setPen(QColor(t["primary"] if ratio >= 0.8 else t["text"]))
         p.drawText(QRectF(0, 22, self.width(), 22), Qt.AlignmentFlag.AlignCenter, f"{mm:02d}:{ss:02d}")
 
         f_sub = QFont(self.font())
         f_sub.setPointSize(8)
         p.setFont(f_sub)
-        p.setPen(QColor(COL_TEXT_SEC))
-        p.drawText(QRectF(0, 44, self.width(), 16), Qt.AlignmentFlag.AlignCenter, f"{bm}:00 limit")
+        p.setPen(QColor(t["text_secondary"]))
+        p.drawText(QRectF(0, 44, self.width(), 16), Qt.AlignmentFlag.AlignCenter, tr("bento_shorts_limit", mins=bm))
         p.end()
 
 
@@ -2316,19 +2628,19 @@ class ShortsRegulatorBentoCard(QFrame):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(7)
-        ic = QLabel()
-        ic.setPixmap(get_pixmap("shorts_regulator", size=18, color=COL_MINT))
-        title = QLabel("Shorts Regulator")
-        title.setStyleSheet(f"color: {COL_TEXT}; font-size: 13.5px; font-weight: 800;")
-        self.lbl_bridge_pill = QLabel("● Bridge Offline")
-        self.lbl_bridge_pill.setStyleSheet(
-            _badge_style(COL_TEXT_SEC, COL_TILE_BG, COL_CARD_BORDER)
-        )
-        hdr.addWidget(ic)
-        hdr.addWidget(title)
+        self._ic = QLabel()
+        self._lbl_title = QLabel(tr("bento_shorts_title"))
+        self.lbl_bridge_pill = QLabel(tr("bento_bridge_standalone"))
+        hdr.addWidget(self._ic)
+        hdr.addWidget(self._lbl_title)
         hdr.addStretch()
         hdr.addWidget(self.lbl_bridge_pill)
         lay.addLayout(hdr)
+
+        self._last_usage: dict = {}
+        self._last_bridge_running = False
+        self._last_bridge_port = 48731
+        self._last_budget_min = 15
 
         mid = QHBoxLayout()
         mid.setSpacing(10)
@@ -2336,6 +2648,7 @@ class ShortsRegulatorBentoCard(QFrame):
         grid = QGridLayout()
         grid.setSpacing(6)
         self._plat_labels: dict[str, QLabel] = {}
+        self._plat_name_labels: list[QLabel] = []
         for idx, (key, name) in enumerate((
             ("youtube_shorts", "YouTube Shorts"),
             ("instagram_reels", "Instagram Reels"),
@@ -2348,12 +2661,11 @@ class ShortsRegulatorBentoCard(QFrame):
             tl.setContentsMargins(8, 6, 8, 6)
             tl.setSpacing(1)
             ln = QLabel(name)
-            ln.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 10px; font-weight: 600;")
             lv = QLabel("00:00")
-            lv.setStyleSheet(f"color: {COL_TEXT}; font-size: 12.5px; font-weight: 800;")
             tl.addWidget(ln)
             tl.addWidget(lv)
             grid.addWidget(tile, idx // 2, idx % 2)
+            self._plat_name_labels.append(ln)
             self._plat_labels[key] = lv
 
         mid.addLayout(grid, 1)
@@ -2362,23 +2674,40 @@ class ShortsRegulatorBentoCard(QFrame):
         gauge_col.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._gauge = _CircularBudgetGauge(self)
         gauge_col.addWidget(self._gauge)
-        lbl_wind = QLabel("80% used:\nGrayscale Wind-Down")
-        lbl_wind.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_wind.setStyleSheet(f"color: {COL_TEXT_MUTED}; font-size: 9.5px;")
-        gauge_col.addWidget(lbl_wind)
+        self._lbl_wind = QLabel(tr("bento_shorts_winddown"))
+        self._lbl_wind.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        gauge_col.addWidget(self._lbl_wind)
         mid.addLayout(gauge_col)
         lay.addLayout(mid)
 
         foot = QHBoxLayout()
-        self.lbl_foot = QLabel("Desktop Bridge · 127.0.0.1:48731")
-        self.lbl_foot.setStyleSheet(f"color: {COL_TEXT_MUTED}; font-size: 10.5px;")
-        self.btn_manage = QPushButton("Extension & Rules")
+        self.lbl_foot = QLabel(tr("bento_shorts_foot_off", port=48731))
+        self.btn_manage = QPushButton(tr("btn_ext_rules"))
         self.btn_manage.setFixedHeight(26)
         self.btn_manage.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_manage.clicked.connect(self.open_requested)
         foot.addWidget(self.lbl_foot, 1)
         foot.addWidget(self.btn_manage)
         lay.addLayout(foot)
+        self.apply_theme()
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self._ic.setPixmap(get_pixmap("shorts_regulator", size=18, color=t["accent"], theme_id=theme_id))
+        self._lbl_title.setStyleSheet(f"color: {t['text']}; font-size: 13.5px; font-weight: 800;")
+        for ln in self._plat_name_labels:
+            ln.setStyleSheet(f"color: {t['text_secondary']}; font-size: 10px; font-weight: 600;")
+        for lv in self._plat_labels.values():
+            lv.setStyleSheet(f"color: {t['text']}; font-size: 12.5px; font-weight: 800;")
+        self._lbl_wind.setStyleSheet(f"color: {t['text_muted']}; font-size: 9.5px;")
+        self.lbl_foot.setStyleSheet(f"color: {t['text_muted']}; font-size: 10.5px;")
+        self._gauge.update()
+        self.update_state(
+            self._last_usage,
+            self._last_bridge_running,
+            bridge_port=self._last_bridge_port,
+            daily_budget_min=self._last_budget_min,
+        )
 
     def update_state(
         self,
@@ -2387,7 +2716,12 @@ class ShortsRegulatorBentoCard(QFrame):
         bridge_port: int = 48731,
         daily_budget_min: int = 15,
     ) -> None:
-        u = usage if isinstance(usage, dict) else {}
+        t = get_theme()
+        self._last_usage = dict(usage) if isinstance(usage, dict) else {}
+        self._last_bridge_running = bool(bridge_running)
+        self._last_bridge_port = int(bridge_port)
+        self._last_budget_min = int(daily_budget_min)
+        u = self._last_usage
         total = 0
         for key, lbl in self._plat_labels.items():
             sec = max(0, int(u.get(key, 0) or 0)) if not isinstance(u.get(key), bool) else 0
@@ -2396,17 +2730,28 @@ class ShortsRegulatorBentoCard(QFrame):
             lbl.setText(f"{mm:02d}:{ss:02d}")
         self._gauge.set_values(total, max(1, int(daily_budget_min)) * 60)
         if bridge_running:
-            self.lbl_bridge_pill.setText("● Bridge Connected")
+            self.lbl_bridge_pill.setText(tr("bento_bridge_connected"))
             self.lbl_bridge_pill.setStyleSheet(
-                _badge_style(COL_MINT, COL_MINT_SOFT, "rgba(0, 229, 153, 0.45)")
+                _badge_style(t["info_text"], t["accent_soft"], t["accent_border"])
             )
-            self.lbl_foot.setText(f"Connected Desktop Bridge · 127.0.0.1:{bridge_port}")
+            self.lbl_foot.setText(tr("bento_shorts_foot_on", port=bridge_port))
         else:
-            self.lbl_bridge_pill.setText("● Standalone")
+            self.lbl_bridge_pill.setText(tr("bento_bridge_standalone"))
             self.lbl_bridge_pill.setStyleSheet(
-                _badge_style(COL_TEXT_SEC, COL_TILE_BG, COL_CARD_BORDER)
+                _badge_style(t["text_secondary"], t["surface"], t["border"])
             )
-            self.lbl_foot.setText(f"Desktop Bridge offline · port {bridge_port}")
+            self.lbl_foot.setText(tr("bento_shorts_foot_off", port=bridge_port))
+
+    def retranslate(self) -> None:
+        self._lbl_title.setText(tr("bento_shorts_title"))
+        self._lbl_wind.setText(tr("bento_shorts_winddown"))
+        self.btn_manage.setText(tr("btn_ext_rules"))
+        self.update_state(
+            self._last_usage,
+            self._last_bridge_running,
+            bridge_port=self._last_bridge_port,
+            daily_budget_min=self._last_budget_min,
+        )
 
 
 def _render_preview_blocks(
@@ -2414,8 +2759,10 @@ def _render_preview_blocks(
     prayers: dict[str, int],
     tasks: list[dict[str, Any]],
     day_type: str,
+    anchor_mode: str | None = None,
 ) -> None:
     """Populate a read-only preview QListWidget with solved blocks."""
+    mode = get_anchor_mode() if anchor_mode is None else normalize_anchor_mode(anchor_mode)
     list_widget.clear()
     if not prayers or not {"Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"}.issubset(prayers):
         fallback_p = {"Fajr": 320, "Sunrise": 400, "Dhuhr": 720, "Asr": 900, "Maghrib": 1030, "Isha": 1110}
@@ -2429,14 +2776,179 @@ def _render_preview_blocks(
         ignore_weekdays=True,
     )
     if not solved.blocks:
-        list_widget.addItem("No tasks in this profile yet.")
+        list_widget.addItem(tr("presets_empty_profile"))
         return
     for blk in solved.blocks:
-        mode = blk.get("mode", "prayer_window")
-        badge = "Fixed" if mode == "fixed" else "Prayer"
+        bmode = blk.get("mode", "prayer_window")
+        badge = tr("badge_fixed") if bmode == "fixed" else tr("badge_prayer" if mode == "prayer" else "badge_anchor")
         line = f"{fmt_min(blk['start'])} – {fmt_min(blk['end'])}   {blk['title']}   [{badge}]"
         item = QListWidgetItem(line)
         list_widget.addItem(item)
+
+
+# ---------------------------------------------------------------------------
+# 7b. Visual Theme Swatch Picker (3x2 grid in Settings & compact onboarding)
+# ---------------------------------------------------------------------------
+
+class ThemeSwatchCard(QFrame):
+    """Clickable visual swatch card representing one Miqat theme."""
+
+    clicked = pyqtSignal(str)
+
+    def __init__(self, theme_id: str, compact: bool = False, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.theme_id = resolve_theme_id(theme_id)
+        self._compact = bool(compact)
+        self._selected = False
+        self.setObjectName("themeSwatchCard")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        pal = THEMES[self.theme_id]
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8 if compact else 10, 10, 8 if compact else 10)
+        lay.setSpacing(6 if compact else 8)
+
+        # Mini color swatch dots (sidebar, bg, primary, accent)
+        swatch_row = QHBoxLayout()
+        swatch_row.setSpacing(6)
+        dot_size = 14 if compact else 18
+        for col in (pal["sidebar"], pal["bg"], pal["primary"], pal["accent"]):
+            dot = QLabel()
+            dot.setFixedSize(dot_size, dot_size)
+            dot.setStyleSheet(
+                f"background-color: {col}; border-radius: {dot_size // 2}px; "
+                f"border: 1px solid {'rgba(15,23,42,0.22)' if pal['is_light'] else 'rgba(255,255,255,0.24)'};"
+            )
+            swatch_row.addWidget(dot)
+        swatch_row.addStretch()
+
+        self._lbl_badge = QLabel("")
+        swatch_row.addWidget(self._lbl_badge)
+        lay.addLayout(swatch_row)
+
+        name_row = QHBoxLayout()
+        name_row.setSpacing(6)
+        self._lbl_name = QLabel(tr(pal["name_key"]))
+        name_row.addWidget(self._lbl_name, 1)
+        self._lbl_active = QLabel("")
+        name_row.addWidget(self._lbl_active)
+        lay.addLayout(name_row)
+
+        self.set_selected(False)
+        self.retranslate()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.theme_id)
+        super().mousePressEvent(event)
+
+    def set_selected(self, selected: bool, host_theme_id: str | None = None) -> None:
+        self._selected = bool(selected)
+        self.apply_theme(host_theme_id)
+
+    def apply_theme(self, host_theme_id: str | None = None) -> None:
+        t = get_theme(host_theme_id)
+        pal = THEMES[self.theme_id]
+        if self._selected:
+            bg = t["active_card_bg"]
+            border = f"2px solid {t['primary']}"
+        else:
+            bg = t["surface"]
+            border = f"1px solid {t['border']}"
+        self.setStyleSheet(
+            f"""
+            QFrame#themeSwatchCard {{
+                background-color: {bg};
+                border: {border};
+                border-radius: 11px;
+            }}
+            QFrame#themeSwatchCard:hover {{
+                border: 1.5px solid {t['accent']};
+            }}
+            QLabel {{
+                background: transparent;
+                border: none;
+            }}
+            """
+        )
+        self._lbl_name.setStyleSheet(
+            f"color: {t['text']}; font-size: {'11px' if self._compact else '12.5px'}; font-weight: 700;"
+        )
+        mode_bg = t["card"]
+        self._lbl_badge.setStyleSheet(
+            f"color: {t['text_secondary']}; background-color: {mode_bg}; "
+            f"border: 1px solid {t['border']}; border-radius: 7px; padding: 1px 6px; "
+            "font-size: 9.5px; font-weight: 700;"
+        )
+        if self._selected:
+            self._lbl_active.setText(f"✓ {tr('theme_active_badge')}")
+            self._lbl_active.setStyleSheet(
+                f"color: {t['on_primary']}; background-color: {t['primary']}; "
+                "border-radius: 7px; padding: 1px 6px; font-size: 9.5px; font-weight: 800;"
+            )
+            self._lbl_active.setVisible(True)
+        else:
+            self._lbl_active.setVisible(False)
+        self._lbl_badge.setText(tr("theme_light_badge" if pal["is_light"] else "theme_dark_badge"))
+
+    def retranslate(self) -> None:
+        pal = THEMES[self.theme_id]
+        self._lbl_name.setText(tr(pal["name_key"]))
+        self._lbl_badge.setText(tr("theme_light_badge" if pal["is_light"] else "theme_dark_badge"))
+        if self._selected:
+            self._lbl_active.setText(f"✓ {tr('theme_active_badge')}")
+
+
+class ThemePickerWidget(QWidget):
+    """Grid of clickable ThemeSwatchCard widgets for all 6 Miqat themes."""
+
+    theme_selected = pyqtSignal(str)
+
+    def __init__(
+        self,
+        current_theme: str = DEFAULT_THEME_ID,
+        columns: int = 3,
+        compact: bool = False,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._current = resolve_theme_id(current_theme)
+        self._cards: dict[str, ThemeSwatchCard] = {}
+
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(8 if compact else 10)
+
+        cols = max(1, int(columns))
+        for idx, tid in enumerate(THEME_ORDER):
+            card = ThemeSwatchCard(tid, compact=compact, parent=self)
+            card.clicked.connect(self._on_card_clicked)
+            self._cards[tid] = card
+            grid.addWidget(card, idx // cols, idx % cols)
+
+        self.set_current_theme(self._current)
+
+    def _on_card_clicked(self, theme_id: str) -> None:
+        tid = resolve_theme_id(theme_id)
+        self._current = tid
+        self.apply_theme()
+        self.theme_selected.emit(tid)
+
+    def current_theme(self) -> str:
+        return self._current
+
+    def set_current_theme(self, theme_id: str, host_theme_id: str | None = None) -> None:
+        self._current = resolve_theme_id(theme_id)
+        self.apply_theme(host_theme_id)
+
+    def apply_theme(self, host_theme_id: str | None = None) -> None:
+        for tid, card in self._cards.items():
+            card.set_selected(tid == self._current, host_theme_id=host_theme_id)
+
+    def retranslate(self) -> None:
+        for card in self._cards.values():
+            card.retranslate()
 
 
 # ---------------------------------------------------------------------------
@@ -2444,100 +2956,116 @@ def _render_preview_blocks(
 # ---------------------------------------------------------------------------
 
 class FirstRunWelcomeDialog(QDialog):
-    """Nocturnal Emerald onboarding dialog for new installs."""
+    """Multi-theme onboarding dialog for new installs."""
 
-    def __init__(self, prayers: dict[str, int], parent: QWidget | None = None):
+    theme_changed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        prayers: dict[str, int],
+        parent: QWidget | None = None,
+        location: dict[str, Any] | None = None,
+    ):
         super().__init__(parent)
         self._prayers = dict(prayers or {})
-        self._presets = get_starter_presets()
+        self._location = dict(location or {})
+        self._selected_anchor_mode = "prayer"
+        self._selected_fixed_anchors: dict[str, str] = dict(DEFAULT_FIXED_ANCHORS)
+        self._presets = get_starter_presets(anchor_mode=self._selected_anchor_mode)
         self._selected_preset_id = "balanced"
         self._selected_week_preset = "sun_thu"
+        self._selected_theme_id = get_active_theme_id()
 
         self.setWindowTitle(tr("welcome_title"))
-        self.setMinimumSize(820, 560)
-        self.setStyleSheet(
-            f"""
-            QDialog {{
-                background-color: {COL_WINDOW_BG};
-                color: {COL_TEXT};
-            }}
-            QFrame#welcomeHero {{
-                background-color: {COL_SIDEBAR};
-                border: 1px solid rgba(0, 229, 153, 0.25);
-                border-radius: 14px;
-            }}
-            QFrame#welcomeCard {{
-                background-color: {COL_CARD_BG};
-                border: 1px solid {COL_CARD_BORDER};
-                border-radius: 14px;
-            }}
-            QPushButton#weekBtn {{
-                background-color: {COL_TILE_BG};
-                color: {COL_TEXT_SEC};
-                border: 1px solid {COL_CARD_BORDER};
-                border-radius: 9px;
-                padding: 8px 16px;
-                font-weight: 700;
-            }}
-            QPushButton#weekBtn:checked {{
-                background-color: {COL_JADE};
-                border: 1.5px solid {COL_MINT};
-                color: {COL_TEXT};
-            }}
-            QListWidget {{
-                background-color: #131926;
-                border: 1px solid {COL_CARD_BORDER};
-                border-radius: 10px;
-                padding: 4px;
-                color: {COL_TEXT};
-            }}
-            QListWidget::item {{
-                padding: 8px 10px;
-                border-radius: 7px;
-                margin-bottom: 3px;
-            }}
-            QListWidget::item:selected {{
-                background-color: {COL_JADE};
-                border: 1px solid {COL_MINT};
-                color: {COL_TEXT};
-            }}
-            """
-        )
+        self.setMinimumSize(880, 680)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(14)
+        root.setSpacing(10)
 
-        # Emerald Hero Header
+        # Hero Header
         hero = QFrame()
         hero.setObjectName("welcomeHero")
         hl = QHBoxLayout(hero)
-        hl.setContentsMargins(18, 14, 18, 14)
+        hl.setContentsMargins(18, 12, 18, 12)
         hl.setSpacing(14)
-        emblem = QLabel()
-        emblem.setPixmap(render_svg_pixmap(MIQAT_APP_ICON_SVG, 44))
-        hl.addWidget(emblem)
+        self._emblem = QLabel()
+        hl.addWidget(self._emblem)
         hcol = QVBoxLayout()
         hcol.setSpacing(3)
-        title = QLabel(tr("welcome_title"))
-        title.setStyleSheet(f"color: {COL_GOLD}; font-size: 20px; font-weight: 800;")
-        sub = QLabel(tr("welcome_subtitle"))
-        sub.setWordWrap(True)
-        sub.setStyleSheet(f"color: {COL_TEXT}; font-size: 12.5px;")
-        hcol.addWidget(title)
-        hcol.addWidget(sub)
+        self._lbl_title = QLabel(tr("welcome_title"))
+        self._lbl_sub = QLabel(tr("welcome_subtitle"))
+        self._lbl_sub.setWordWrap(True)
+        hcol.addWidget(self._lbl_title)
+        hcol.addWidget(self._lbl_sub)
         hl.addLayout(hcol, 1)
         root.addWidget(hero)
 
-        # Step 1: Work Week
+        # Step 1: Choose Your Rhythm (Prayer / Circadian / Fixed)
+        rhythm_card = QFrame()
+        rhythm_card.setObjectName("welcomeCard")
+        rhl = QVBoxLayout(rhythm_card)
+        rhl.setContentsMargins(14, 10, 14, 10)
+        rhl.setSpacing(8)
+        self._lbl_rhythm_step = QLabel(tr("welcome_step_rhythm"))
+        rhl.addWidget(self._lbl_rhythm_step)
+
+        r_row = QHBoxLayout()
+        r_row.setSpacing(8)
+        self._rhythm_group = QButtonGroup(self)
+        self._rhythm_group.setExclusive(True)
+        self._rhythm_btns: dict[str, QPushButton] = {}
+        rhythm_specs = (
+            ("prayer", "rhythm_prayer_title", "rhythm_prayer_desc"),
+            ("circadian", "rhythm_circadian_title", "rhythm_circadian_desc"),
+            ("fixed", "rhythm_fixed_title", "rhythm_fixed_desc"),
+        )
+        for idx, (mode_id, tkey, dkey) in enumerate(rhythm_specs):
+            btn = QPushButton(f"{tr(tkey)}\n{tr(dkey)}")
+            btn.setObjectName("weekBtn")
+            btn.setCheckable(True)
+            btn.setChecked(mode_id == "prayer")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._rhythm_group.addButton(btn, idx)
+            self._rhythm_btns[mode_id] = btn
+            r_row.addWidget(btn, 1)
+        self._rhythm_group.idClicked.connect(self._on_rhythm_btn_clicked)
+        rhl.addLayout(r_row)
+
+        # Compact Fixed Clock quick-fill row (visible only when 'fixed' is selected)
+        self._fixed_quick_row = QWidget()
+        fq_lay = QHBoxLayout(self._fixed_quick_row)
+        fq_lay.setContentsMargins(0, 2, 0, 0)
+        fq_lay.setSpacing(6)
+        self._lbl_fq = QLabel(tr("fixed_presets_lbl"))
+        fq_lay.addWidget(self._lbl_fq)
+        self._fq_group = QButtonGroup(self)
+        self._fq_group.setExclusive(True)
+        for idx, (pkey, tkey) in enumerate((
+            ("early_bird", "fixed_preset_early"),
+            ("standard", "fixed_preset_standard"),
+            ("night_owl", "fixed_preset_night"),
+        )):
+            qb = QPushButton(tr(tkey))
+            qb.setObjectName("weekBtn")
+            qb.setCheckable(True)
+            qb.setChecked(pkey == "standard")
+            qb.clicked.connect(lambda _c, pk=pkey: self._select_fixed_preset(pk))
+            self._fq_group.addButton(qb, idx)
+            fq_lay.addWidget(qb)
+        fq_lay.addStretch()
+        self._fixed_quick_row.setVisible(False)
+        rhl.addWidget(self._fixed_quick_row)
+        root.addWidget(rhythm_card)
+
+        # Step 2: Work Week
         week_card = QFrame()
         week_card.setObjectName("welcomeCard")
         wl = QHBoxLayout(week_card)
-        wl.setContentsMargins(16, 12, 16, 12)
+        wl.setContentsMargins(16, 10, 16, 10)
         wl.setSpacing(10)
-        wl_lbl = QLabel(tr("welcome_step_week"))
-        wl_lbl.setStyleSheet(f"color: {COL_TEXT}; font-weight: 700; font-size: 13px;")
-        wl.addWidget(wl_lbl)
+        self._wl_lbl = QLabel(tr("welcome_step_week"))
+        wl.addWidget(self._wl_lbl)
         wl.addStretch()
 
         self._week_group = QButtonGroup(self)
@@ -2558,6 +3086,21 @@ class FirstRunWelcomeDialog(QDialog):
         wl.addWidget(self._btn_mon_fri)
         root.addWidget(week_card)
 
+        # Compact Theme Picker
+        theme_card = QFrame()
+        theme_card.setObjectName("welcomeCard")
+        th_l = QVBoxLayout(theme_card)
+        th_l.setContentsMargins(14, 10, 14, 10)
+        th_l.setSpacing(6)
+        self._lbl_theme_step = QLabel(tr("welcome_step_theme"))
+        th_l.addWidget(self._lbl_theme_step)
+        self.theme_picker = ThemePickerWidget(
+            current_theme=self._selected_theme_id, columns=3, compact=True, parent=theme_card
+        )
+        self.theme_picker.theme_selected.connect(self._on_theme_picked)
+        th_l.addWidget(self.theme_picker)
+        root.addWidget(theme_card)
+
         # Step 2: Preset Picker + Live 3-Day Preview
         cols = QHBoxLayout()
         cols.setSpacing(12)
@@ -2567,9 +3110,8 @@ class FirstRunWelcomeDialog(QDialog):
         ll = QVBoxLayout(left)
         ll.setContentsMargins(14, 12, 14, 12)
         ll.setSpacing(8)
-        ll_lbl = QLabel(tr("welcome_step_preset"))
-        ll_lbl.setStyleSheet(f"color: {COL_TEXT}; font-weight: 700; font-size: 13px;")
-        ll.addWidget(ll_lbl)
+        self._ll_lbl = QLabel(tr("welcome_step_preset"))
+        ll.addWidget(self._ll_lbl)
 
         self.list_presets = QListWidget()
         for preset in self._presets:
@@ -2583,7 +3125,6 @@ class FirstRunWelcomeDialog(QDialog):
 
         self.lbl_preset_desc = QLabel("")
         self.lbl_preset_desc.setWordWrap(True)
-        self.lbl_preset_desc.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 11.5px;")
         ll.addWidget(self.lbl_preset_desc)
         cols.addWidget(left, 4)
 
@@ -2592,9 +3133,8 @@ class FirstRunWelcomeDialog(QDialog):
         rl = QVBoxLayout(right)
         rl.setContentsMargins(14, 12, 14, 12)
         rl.setSpacing(8)
-        rl_lbl = QLabel(tr("welcome_preview"))
-        rl_lbl.setStyleSheet(f"color: {COL_MINT}; font-weight: 700; font-size: 13px;")
-        rl.addWidget(rl_lbl)
+        self._rl_lbl = QLabel(tr("welcome_preview"))
+        rl.addWidget(self._rl_lbl)
 
         self.preview_tabs = QTabWidget()
         self._preview_lists: dict[str, QListWidget] = {}
@@ -2603,6 +3143,10 @@ class FirstRunWelcomeDialog(QDialog):
             lw.setSelectionMode(QListWidget.SelectionMode.NoSelection)
             self._preview_lists[dt] = lw
             self.preview_tabs.addTab(lw, _day_type_tab_label(dt))
+        if self._selected_anchor_mode != "prayer":
+            fri_idx = self.preview_tabs.indexOf(self._preview_lists["friday"])
+            if fri_idx >= 0:
+                self.preview_tabs.setTabVisible(fri_idx, False)
         rl.addWidget(self.preview_tabs, 1)
         cols.addWidget(right, 6)
         root.addLayout(cols, 1)
@@ -2620,6 +3164,121 @@ class FirstRunWelcomeDialog(QDialog):
         btn_row.addWidget(self.btn_start)
         root.addLayout(btn_row)
 
+        self.apply_theme(self._selected_theme_id)
+        self._refresh_preview()
+
+    def _on_theme_picked(self, theme_id: str) -> None:
+        self._selected_theme_id = resolve_theme_id(theme_id)
+        self.apply_theme(self._selected_theme_id)
+        self.theme_changed.emit(self._selected_theme_id)
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        tid = resolve_theme_id(theme_id or self._selected_theme_id)
+        t = get_theme(tid)
+        self.setStyleSheet(
+            f"""
+            QDialog {{
+                background-color: {t["bg"]};
+                color: {t["text"]};
+            }}
+            QFrame#welcomeHero {{
+                background-color: {t["sidebar"]};
+                border: 1px solid {t["accent_border"]};
+                border-radius: 14px;
+            }}
+            QFrame#welcomeCard {{
+                background-color: {t["card"]};
+                border: 1px solid {t["border"]};
+                border-radius: 14px;
+            }}
+            QPushButton#weekBtn {{
+                background-color: {t["surface"]};
+                color: {t["text_secondary"]};
+                border: 1px solid {t["border"]};
+                border-radius: 9px;
+                padding: 8px 16px;
+                font-weight: 700;
+            }}
+            QPushButton#weekBtn:checked {{
+                background-color: {t["floating_bg"]};
+                border: 1.5px solid {t["accent"]};
+                color: {t["on_floating"]};
+            }}
+            QListWidget {{
+                background-color: {t["input_bg"]};
+                border: 1px solid {t["border"]};
+                border-radius: 10px;
+                padding: 4px;
+                color: {t["text"]};
+            }}
+            QListWidget::item {{
+                padding: 8px 10px;
+                border-radius: 7px;
+                margin-bottom: 3px;
+            }}
+            QListWidget::item:selected {{
+                background-color: {t["floating_bg"]};
+                border: 1px solid {t["accent"]};
+                color: {t["on_floating"]};
+            }}
+            """
+        )
+        self._emblem.setPixmap(render_svg_pixmap(build_app_icon_svg(tid), 44))
+        self._lbl_title.setStyleSheet(f"color: {t['primary']}; font-size: 20px; font-weight: 800;")
+        self._lbl_sub.setStyleSheet(f"color: {t['sidebar_text']}; font-size: 12.5px;")
+        self._lbl_rhythm_step.setStyleSheet(f"color: {t['text']}; font-weight: 700; font-size: 13px;")
+        self._lbl_fq.setStyleSheet(f"color: {t['text_secondary']}; font-size: 11.5px; font-weight: 600;")
+        self._wl_lbl.setStyleSheet(f"color: {t['text']}; font-weight: 700; font-size: 13px;")
+        self._lbl_theme_step.setStyleSheet(f"color: {t['text']}; font-weight: 700; font-size: 13px;")
+        self._ll_lbl.setStyleSheet(f"color: {t['text']}; font-weight: 700; font-size: 13px;")
+        self.lbl_preset_desc.setStyleSheet(f"color: {t['text_secondary']}; font-size: 11.5px;")
+        self._rl_lbl.setStyleSheet(f"color: {t['info_text']}; font-weight: 700; font-size: 13px;")
+        self.theme_picker.set_current_theme(tid, host_theme_id=tid)
+
+    def _on_rhythm_btn_clicked(self, idx: int) -> None:
+        if 0 <= idx < len(ANCHOR_MODES):
+            self.set_anchor_mode(ANCHOR_MODES[idx])
+
+    def _select_fixed_preset(self, preset_key: str) -> None:
+        if preset_key in FIXED_ANCHOR_PRESETS:
+            self._selected_fixed_anchors = dict(FIXED_ANCHOR_PRESETS[preset_key])
+            self._refresh_preview()
+
+    def set_anchor_mode(self, mode: str) -> None:
+        m = normalize_anchor_mode(mode)
+        self._selected_anchor_mode = m
+        self._fixed_quick_row.setVisible(m == "fixed")
+        self._lbl_sub.setText(tr("welcome_subtitle" if m == "prayer" else "welcome_subtitle_secular"))
+        for mid, btn in self._rhythm_btns.items():
+            btn.blockSignals(True)
+            btn.setChecked(mid == m)
+            btn.blockSignals(False)
+
+        # Default secular users to Mon-Fri and prayer users to Sun-Thu
+        if m == "prayer":
+            self._selected_week_preset = "sun_thu"
+            self._btn_sun_thu.setChecked(True)
+        else:
+            self._selected_week_preset = "mon_fri"
+            self._btn_mon_fri.setChecked(True)
+
+        # Show/hide Friday tab in preview
+        fri_idx = self.preview_tabs.indexOf(self._preview_lists["friday"])
+        if fri_idx >= 0:
+            self.preview_tabs.setTabVisible(fri_idx, m == "prayer")
+
+        # Reload starter presets for the selected rhythm mode
+        self._presets = get_starter_presets(anchor_mode=m)
+        cur_row = max(0, self.list_presets.currentRow())
+        self.list_presets.blockSignals(True)
+        self.list_presets.clear()
+        for preset in self._presets:
+            item = QListWidgetItem(_preset_display_name(preset, anchor_mode=m))
+            item.setData(Qt.ItemDataRole.UserRole, preset["id"])
+            item.setToolTip(preset.get("description", ""))
+            self.list_presets.addItem(item)
+        self.list_presets.setCurrentRow(min(cur_row, max(0, self.list_presets.count() - 1)))
+        self.list_presets.blockSignals(False)
         self._refresh_preview()
 
     def _on_preset_row_changed(self, row: int) -> None:
@@ -2628,12 +3287,35 @@ class FirstRunWelcomeDialog(QDialog):
             self._selected_preset_id = str(item.data(Qt.ItemDataRole.UserRole) or "balanced")
         self._refresh_preview()
 
+    def _preview_anchors(self) -> dict[str, int]:
+        if self._selected_anchor_mode == "circadian":
+            lat = float(self._location.get("lat") or 31.9539)
+            lon = float(self._location.get("lon") or 35.9106)
+            tz = str(self._location.get("timezone") or "Asia/Amman")
+            return calc_circadian_anchors(date.today(), lat, lon, tz)
+        if self._selected_anchor_mode == "fixed":
+            return calc_fixed_anchors(self._selected_fixed_anchors)
+        return self._prayers
+
     def _refresh_preview(self) -> None:
         preset = self.selected_preset()
         self.lbl_preset_desc.setText(str(preset.get("description") or ""))
         profiles = preset.get("day_profiles", {})
+        anchors = self._preview_anchors()
         for dt in DAY_TYPES:
-            _render_preview_blocks(self._preview_lists[dt], self._prayers, profiles.get(dt, []), dt)
+            _render_preview_blocks(
+                self._preview_lists[dt],
+                anchors,
+                profiles.get(dt, []),
+                dt,
+                anchor_mode=self._selected_anchor_mode,
+            )
+
+    def selected_anchor_mode(self) -> str:
+        return self._selected_anchor_mode
+
+    def selected_fixed_anchors(self) -> dict[str, str]:
+        return dict(self._selected_fixed_anchors)
 
     def selected_work_week_preset(self) -> str:
         return self._selected_week_preset
@@ -2641,11 +3323,14 @@ class FirstRunWelcomeDialog(QDialog):
     def selected_work_days(self) -> list[int]:
         return list(WORK_WEEK_PRESETS.get(self._selected_week_preset, WORK_WEEK_PRESETS["sun_thu"]))
 
+    def selected_theme_id(self) -> str:
+        return self._selected_theme_id
+
     def selected_preset(self) -> dict[str, Any]:
-        preset = get_starter_preset(self._selected_preset_id)
+        preset = get_starter_preset(self._selected_preset_id, anchor_mode=self._selected_anchor_mode)
         if preset is not None:
             return preset
-        balanced = get_starter_preset("balanced")
+        balanced = get_starter_preset("balanced", anchor_mode=self._selected_anchor_mode)
         assert balanced is not None
         return balanced
 
@@ -2674,23 +3359,24 @@ class PresetsManagerDialog(QDialog):
 
         self.setWindowTitle(tr("presets_title"))
         self.setMinimumSize(860, 600)
+        t = get_theme()
         self.setStyleSheet(
             f"""
             QDialog {{
-                background-color: {COL_WINDOW_BG};
-                color: {COL_TEXT};
+                background-color: {t["bg"]};
+                color: {t["text"]};
             }}
             QFrame#presetCard {{
-                background-color: {COL_CARD_BG};
-                border: 1px solid {COL_CARD_BORDER};
+                background-color: {t["card"]};
+                border: 1px solid {t["border"]};
                 border-radius: 14px;
             }}
             QListWidget {{
-                background-color: #131926;
-                border: 1px solid {COL_CARD_BORDER};
+                background-color: {t["input_bg"]};
+                border: 1px solid {t["border"]};
                 border-radius: 9px;
                 padding: 4px;
-                color: {COL_TEXT};
+                color: {t["text"]};
             }}
             QListWidget::item {{
                 padding: 7px 9px;
@@ -2698,9 +3384,9 @@ class PresetsManagerDialog(QDialog):
                 margin-bottom: 2px;
             }}
             QListWidget::item:selected {{
-                background-color: {COL_JADE};
-                border: 1px solid {COL_MINT};
-                color: {COL_TEXT};
+                background-color: {t["floating_bg"]};
+                border: 1px solid {t["accent"]};
+                color: {t["on_floating"]};
             }}
             """
         )
@@ -2710,7 +3396,7 @@ class PresetsManagerDialog(QDialog):
         root.setSpacing(12)
 
         hdr = QLabel(tr("presets_title"))
-        hdr.setStyleSheet(f"color: {COL_GOLD}; font-size: 17px; font-weight: 800;")
+        hdr.setStyleSheet(f"color: {t['primary']}; font-size: 17px; font-weight: 800;")
         root.addWidget(hdr)
 
         cols = QHBoxLayout()
@@ -2780,6 +3466,7 @@ class PresetsManagerDialog(QDialog):
         self.lbl_preview_desc.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 11.5px;")
         rl.addWidget(self.lbl_preview_desc)
 
+        self._anchor_mode = normalize_anchor_mode(self._data.get("anchor_mode"))
         self.preview_tabs = QTabWidget()
         self._preview_lists: dict[str, QListWidget] = {}
         for dt in DAY_TYPES:
@@ -2787,6 +3474,10 @@ class PresetsManagerDialog(QDialog):
             lw.setSelectionMode(QListWidget.SelectionMode.NoSelection)
             self._preview_lists[dt] = lw
             self.preview_tabs.addTab(lw, _day_type_tab_label(dt))
+        if self._anchor_mode != "prayer":
+            fri_idx = self.preview_tabs.indexOf(self._preview_lists["friday"])
+            if fri_idx >= 0:
+                self.preview_tabs.setTabVisible(fri_idx, False)
         rl.addWidget(self.preview_tabs, 1)
         cols.addWidget(right, 6)
         root.addLayout(cols, 1)
@@ -2814,10 +3505,12 @@ class PresetsManagerDialog(QDialog):
         cb_row = QHBoxLayout()
         cb_row.setSpacing(10)
         self._wk_checks: dict[int, QCheckBox] = {}
-        for idx, dname in enumerate(DAY_NAMES):
-            label = f"{dname} (Jumu'ah)" if idx == 4 else dname
+        is_prayer = self._anchor_mode == "prayer"
+        for idx in range(len(DAY_NAMES)):
+            dname = tr_weekday(idx)
+            label = tr("wd_fri_jumuah", day=dname) if (idx == 4 and is_prayer) else dname
             cb = QCheckBox(label)
-            if idx == 4:
+            if idx == 4 and is_prayer:
                 cb.setEnabled(False)
                 cb.setToolTip(tr("work_week_friday_note"))
             else:
@@ -2827,14 +3520,14 @@ class PresetsManagerDialog(QDialog):
         cb_row.addStretch()
         wl.addLayout(cb_row)
 
-        note = QLabel(tr("work_week_friday_note"))
+        note = QLabel(tr("work_week_friday_note" if is_prayer else "work_week_secular_note"))
         note.setStyleSheet(f"color: {COL_TEXT_MUTED}; font-size: 11px;")
         wl.addWidget(note)
         root.addWidget(wk_card)
 
         close_row = QHBoxLayout()
         close_row.addStretch()
-        btn_close = QPushButton("Close")
+        btn_close = QPushButton(tr("btn_close"))
         btn_close.clicked.connect(self.accept)
         close_row.addWidget(btn_close)
         root.addLayout(close_row)
@@ -2847,8 +3540,8 @@ class PresetsManagerDialog(QDialog):
     def _populate_lists(self) -> None:
         self.list_builtin.blockSignals(True)
         self.list_builtin.clear()
-        for preset in get_starter_presets():
-            item = QListWidgetItem(_preset_display_name(preset))
+        for preset in get_starter_presets(anchor_mode=self._anchor_mode):
+            item = QListWidgetItem(_preset_display_name(preset, anchor_mode=self._anchor_mode))
             item.setData(Qt.ItemDataRole.UserRole, preset["id"])
             self.list_builtin.addItem(item)
         self.list_builtin.blockSignals(False)
@@ -2867,11 +3560,12 @@ class PresetsManagerDialog(QDialog):
         self.lbl_custom_empty.setVisible(self.list_custom.count() == 0)
 
     def _sync_work_week_checks(self) -> None:
+        is_prayer = self._anchor_mode == "prayer"
         sc = self._data.get("schedule_config", {})
-        wd_set = set(sc.get("work_days", WORK_WEEK_PRESETS["sun_thu"]))
+        wd_set = set(sc.get("work_days", WORK_WEEK_PRESETS["sun_thu" if is_prayer else "mon_fri"]))
         for idx, cb in self._wk_checks.items():
             cb.blockSignals(True)
-            cb.setChecked(idx in wd_set if idx != 4 else False)
+            cb.setChecked(idx in wd_set if (idx != 4 or not is_prayer) else False)
             cb.blockSignals(False)
 
     def _set_work_days(self, days: list[int]) -> None:
@@ -2884,7 +3578,8 @@ class PresetsManagerDialog(QDialog):
         self.schedule_changed.emit()
 
     def _on_work_day_toggled(self) -> None:
-        days = [idx for idx, cb in self._wk_checks.items() if idx != 4 and cb.isChecked()]
+        is_prayer = self._anchor_mode == "prayer"
+        days = [idx for idx, cb in self._wk_checks.items() if (idx != 4 or not is_prayer) and cb.isChecked()]
         sc = self._data.setdefault("schedule_config", {})
         sc["work_days"] = days
         sc["work_week_preset"] = detect_work_week_preset(days)
@@ -2901,7 +3596,7 @@ class PresetsManagerDialog(QDialog):
         self.list_custom.blockSignals(False)
         item = self.list_builtin.item(row)
         pid = str(item.data(Qt.ItemDataRole.UserRole)) if item else "balanced"
-        preset = get_starter_preset(pid)
+        preset = get_starter_preset(pid, anchor_mode=self._anchor_mode)
         self._set_preview_preset(preset)
         self.btn_delete.setEnabled(False)
 
@@ -2938,7 +3633,7 @@ class PresetsManagerDialog(QDialog):
         res = QMessageBox.question(
             self,
             tr("presets_apply"),
-            f"Replace your Work Days, Friday, and Days Off profiles with '{_preset_display_name(self._selected_preset)}'?\n\nYour history, notes, streaks, and guard settings are preserved.",
+            tr("presets_apply_confirm", name=_preset_display_name(self._selected_preset)),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if res != QMessageBox.StandardButton.Yes:
@@ -2950,7 +3645,7 @@ class PresetsManagerDialog(QDialog):
         self.schedule_changed.emit()
 
     def _save_current(self) -> None:
-        name, ok = QInputDialog.getText(self, tr("presets_save_current"), "Preset name:")
+        name, ok = QInputDialog.getText(self, tr("presets_save_current"), tr("presets_save_prompt"))
         if not ok or not name.strip():
             return
         preset = save_custom_preset(self._data, name.strip())
@@ -2995,7 +3690,7 @@ class PresetsManagerDialog(QDialog):
             return
         raw = export_preset_json(target, work_days=self._data.get("schedule_config", {}).get("work_days"))
         Path(path).write_text(raw, encoding="utf-8")
-        QMessageBox.information(self, "Exported", f"Preset saved to {path}")
+        QMessageBox.information(self, tr("presets_exported_title"), tr("presets_exported_body", path=path))
 
     def _import_preset(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, tr("presets_import"), str(Path.home()), "JSON (*.json)")
@@ -3004,7 +3699,7 @@ class PresetsManagerDialog(QDialog):
         try:
             preset = import_preset_json(Path(path).read_text(encoding="utf-8"))
         except Exception as exc:
-            QMessageBox.warning(self, "Import Failed", str(exc))
+            QMessageBox.warning(self, tr("presets_import_failed"), str(exc))
             return
         self._data.setdefault("custom_presets", {})[preset["id"]] = preset
         if self._on_save:
@@ -3015,7 +3710,7 @@ class PresetsManagerDialog(QDialog):
             if it and it.data(Qt.ItemDataRole.UserRole) == preset["id"]:
                 self.list_custom.setCurrentRow(i)
                 break
-        QMessageBox.information(self, "Imported", f"Imported preset '{preset['name']}'.")
+        QMessageBox.information(self, tr("presets_imported_title"), tr("presets_imported_body", name=preset["name"]))
 
 
 __all__ = [
@@ -3023,6 +3718,8 @@ __all__ = [
     "CollisionBanner",
     "DayTypeBar",
     "TaskEditorDialog",
+    "ThemeSwatchCard",
+    "ThemePickerWidget",
     "FirstRunWelcomeDialog",
     "PresetsManagerDialog",
     "PrayerTimelineWidget",

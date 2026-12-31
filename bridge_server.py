@@ -43,6 +43,36 @@ def _get_extension_version() -> str:
         return "2.1.0"
 
 
+def _get_active_language() -> str:
+    """Return active UI language code from ``i18n``."""
+    try:
+        from i18n import get_language  # noqa: PLC0415
+
+        return str(get_language() or "en")
+    except Exception:
+        return "en"
+
+
+def _get_active_theme() -> str:
+    """Return active UI theme ID from ``ui_theme``."""
+    try:
+        from ui_theme import get_active_theme_id  # noqa: PLC0415
+
+        return str(get_active_theme_id() or "nocturnal_emerald")
+    except Exception:
+        return "nocturnal_emerald"
+
+
+def _get_active_anchor_mode() -> str:
+    """Return active schedule rhythm mode from ``i18n``."""
+    try:
+        from i18n import get_anchor_mode  # noqa: PLC0415
+
+        return str(get_anchor_mode() or "prayer")
+    except Exception:
+        return "prayer"
+
+
 def _is_valid_port(value: Any) -> bool:
     """Return True if *value* is a valid bridge port (0 or 1024..65535)."""
     return (
@@ -334,6 +364,9 @@ class LocalBridgeServer(QObject):
                     try:
                         status = dict(bridge._status_provider())
                         status.setdefault("extension_version", _get_extension_version())
+                        status.setdefault("lang", _get_active_language())
+                        status.setdefault("theme", _get_active_theme())
+                        status.setdefault("anchor_mode", _get_active_anchor_mode())
                         # Pre-serialize so non-JSON-serializable payloads map to 500 cleanly.
                         body = json.dumps(status, ensure_ascii=False).encode("utf-8")
                     except Exception:

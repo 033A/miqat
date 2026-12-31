@@ -13,7 +13,7 @@ import wave
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import Qt, QThread, QTime, QTimer, pyqtSignal, pyqtSlot
 from bridge_server import DEFAULT_BRIDGE_PORT, LocalBridgeServer, ensure_bridge_config
 from content_blocker import (
     ContentGuardTab,
@@ -42,24 +42,41 @@ from focus_lock import (
 from i18n import (
     SUPPORTED_LANGUAGES,
     apply_qt_layout_direction,
+    get_anchor_mode,
     get_language,
     is_rtl,
+    set_anchor_mode,
     set_language,
     tr,
+    tr_anchor,
+    tr_day_type,
     tr_prayer,
+    tr_weekday,
 )
 from location_prayer import (
     ALADHAN_METHODS,
+    ANCHOR_ENGLISH_NAMES,
+    ANCHOR_KEYS,
+    ANCHOR_MODES,
+    ANCHOR_SLOTS,
     ASR_SCHOOLS,
+    DEFAULT_ANCHOR_MODE,
+    DEFAULT_FIXED_ANCHORS,
     DEFAULT_LOCATION,
+    FIXED_ANCHOR_PRESETS,
     HIGH_LAT_METHODS,
     CitySearcher,
     GlobalPrayerFetcher,
     LocationAutoDetector,
+    calc_circadian_anchors,
+    calc_fixed_anchors,
     calc_solar_fallback,
+    ensure_anchor_config,
     ensure_location_config,
     method_for_country,
+    normalize_anchor_mode,
     prayer_cache_key,
+    resolve_anchors_for_mode,
 )
 from scheduler_engine import (
     DAY_NAMES,
@@ -96,6 +113,7 @@ from timeline_ui import (
     RecommendationBanner,
     ShortsRegulatorBentoCard,
     TaskEditorDialog,
+    ThemePickerWidget,
 )
 from ui_theme import (
     COL_CARD_BG,
@@ -106,13 +124,20 @@ from ui_theme import (
     COL_TEXT_MUTED,
     COL_TEXT_SEC,
     COL_TILE_BG,
+    DEFAULT_THEME_ID,
     MIQAT_APP_ICON_SVG,
+    build_app_icon_svg,
     build_app_qss,
+    clear_icon_cache,
     create_miqat_app_icon,
     export_app_icon_svg,
+    get_active_theme_id,
     get_icon,
     get_pixmap,
+    get_theme,
     render_svg_pixmap,
+    resolve_theme_id,
+    set_active_theme,
 )
 from updater import (
     APP_VERSION,
@@ -150,6 +175,7 @@ from PyQt6.QtWidgets import (
     QSystemTrayIcon,
     QTabWidget,
     QTextEdit,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -437,23 +463,34 @@ class MiqatApp(QMainWindow):
         migrated_guard = ensure_guard_config(self.data)
         migrated_game = ensure_game_guard_config(self.data)
         migrated_loc = ensure_location_config(self.data)
+        migrated_anchor = ensure_anchor_config(self.data)
         migrated_bridge = ensure_bridge_config(self.data)
         if "language" not in self.data["settings"]:
             self.data["settings"]["language"] = "en"
             migrated_loc = True
-        if migrated_tasks or migrated_guard or migrated_game or migrated_loc or migrated_bridge:
+        migrated_theme = False
+        resolved_theme = resolve_theme_id(self.data.get("theme"))
+        if self.data.get("theme") != resolved_theme:
+            self.data["theme"] = resolved_theme
+            migrated_theme = True
+        set_active_theme(resolved_theme)
+        set_anchor_mode(self.data.get("anchor_mode", DEFAULT_ANCHOR_MODE))
+        if migrated_tasks or migrated_guard or migrated_game or migrated_loc or migrated_anchor or migrated_bridge or migrated_theme:
             self._save_data()
 
         lang = set_language(str(self.data["settings"].get("language", "en")))
         app_inst = QApplication.instance()
         if app_inst is not None:
             apply_qt_layout_direction(app_inst, lang)
+            app_inst.setStyleSheet(build_app_qss(resolved_theme))
         apply_qt_layout_direction(self, lang)
         self._update_window_title()
         self.prayer_cache = self._load_cache()
         self.selected_date = date.today()
         clear_stale_today_override(self.data, self.selected_date)
-        self.viewing_day_type, _ = resolve_day_type(self.selected_date, self.data.get("schedule_config"))
+        self.viewing_day_type, _ = resolve_day_type(
+            self.selected_date, self.data.get("schedule_config"), anchor_mode=self.anchor_mode()
+        )
         self.current_blocks: list[dict] = []
         self.current_solved: SolvedDay | None = None
         self.current_recommendations: list[Recommendation] = []
@@ -500,6 +537,7 @@ class MiqatApp(QMainWindow):
             parent=self,
         )
         self._build_ui()
+        self._sync_anchor_mode_controls()
         self._auto_sync_local_extension()
         self._load_date(self.selected_date)
         self._refresh_today_prayers()
@@ -569,21 +607,24 @@ class MiqatApp(QMainWindow):
         city = str(loc.get("city") or "Amman")
         self.setWindowTitle(tr("app_title", city=city))
 
+    def anchor_mode(self) -> str:
+        """Return active schedule rhythm mode ('prayer', 'circadian', or 'fixed')."""
+        return normalize_anchor_mode(self.data.get("anchor_mode"))
+
     def _get_prayers_sync(self, d: date) -> tuple[dict[str, int], bool]:
         loc = self._location()
+        mode = self.anchor_mode()
+        if mode != "prayer":
+            anchors, live = resolve_anchors_for_mode(
+                d, loc, mode, fixed_anchors=self.data.get("fixed_anchors")
+            )
+            return anchors, live
         ckey = prayer_cache_key(d, loc)
-        if ckey in self.prayer_cache:
-            return self._apply_offsets(self.prayer_cache[ckey]), True
-        fallback = calc_solar_fallback(
-            d,
-            lat=float(loc["lat"]),
-            lon=float(loc["lon"]),
-            tz_name=str(loc["timezone"]),
-            method=int(loc["method"]),
-            school=int(loc["school"]),
-            high_lat_method=int(loc["high_lat_method"]),
+        cached = self.prayer_cache.get(ckey)
+        anchors, live = resolve_anchors_for_mode(
+            d, loc, "prayer", cached_prayers=cached
         )
-        return self._apply_offsets(fallback), False
+        return self._apply_offsets(anchors), live
 
     def _track_thread(self, thr: QThread, slot_attr: str | None = None) -> None:
         self._bg_threads.add(thr)
@@ -675,7 +716,7 @@ class MiqatApp(QMainWindow):
                 pass
 
     def _fetch_prayers_async(self, d: date):
-        if self._shutting_down or self._force_quit:
+        if self._shutting_down or self._force_quit or self.anchor_mode() != "prayer":
             return
         loc = self._location()
         ckey = prayer_cache_key(d, loc)
@@ -705,7 +746,9 @@ class MiqatApp(QMainWindow):
         day_type: str | None = None,
         ignore_weekdays: bool = False,
     ) -> SolvedDay:
-        resolved_dt, is_ov = resolve_day_type(d, self.data.get("schedule_config"))
+        resolved_dt, is_ov = resolve_day_type(
+            d, self.data.get("schedule_config"), anchor_mode=self.anchor_mode()
+        )
         eff_dt = day_type if day_type in DAY_TYPES else resolved_dt
         tasks = get_profile_tasks(self.data, eff_dt)
         return solve_day(
@@ -747,44 +790,47 @@ class MiqatApp(QMainWindow):
         # Brand emblem + wordmark
         brand_row = QHBoxLayout()
         brand_row.setSpacing(10)
-        emblem = QLabel()
-        emblem.setPixmap(render_svg_pixmap(MIQAT_APP_ICON_SVG, 36))
-        emblem.setFixedSize(36, 36)
-        brand_row.addWidget(emblem)
+        self._lbl_emblem = QLabel()
+        self._lbl_emblem.setFixedSize(36, 36)
+        brand_row.addWidget(self._lbl_emblem)
 
         brand_col = QVBoxLayout()
         brand_col.setSpacing(0)
-        lbl_brand = QLabel("MIQAT")
-        lbl_brand.setStyleSheet(
-            f"color: {COL_GOLD}; font-size: 19px; font-weight: 900; letter-spacing: 2px;"
-        )
-        lbl_ver = QLabel(f"v{APP_VERSION}")
-        lbl_ver.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 10px; font-weight: 600;")
-        brand_col.addWidget(lbl_brand)
-        brand_col.addWidget(lbl_ver)
+        self._lbl_brand = QLabel("MIQAT")
+        self._lbl_ver = QLabel(f"v{APP_VERSION}")
+        brand_col.addWidget(self._lbl_brand)
+        brand_col.addWidget(self._lbl_ver)
         brand_row.addLayout(brand_col)
         brand_row.addStretch()
         sl.addLayout(brand_row)
         sl.addSpacing(12)
 
-        # 6 navigation items with duotone SVG icons & active gold dot
-        nav_specs = (
-            ("Timeline", "timeline"),
-            ("Focus Lock", "focus_lock"),
-            ("Content Guard", "content_guard"),
-            ("Game Guard", "game_guard"),
-            ("Shorts Regulator", "shorts_regulator"),
-            ("Settings", "settings"),
+        # 6 navigation items with duotone SVG icons & active accent dot
+        self._nav_keys = (
+            "nav_timeline",
+            "nav_focus_lock",
+            "nav_content_guard",
+            "nav_game_guard",
+            "nav_shorts_regulator",
+            "nav_settings",
+        )
+        self._nav_specs = (
+            ("nav_timeline", "timeline"),
+            ("nav_focus_lock", "focus_lock"),
+            ("nav_content_guard", "content_guard"),
+            ("nav_game_guard", "game_guard"),
+            ("nav_shorts_regulator", "shorts_regulator"),
+            ("nav_settings", "settings"),
         )
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         self._nav_buttons: list[QPushButton] = []
-        for idx, (label, icon_name) in enumerate(nav_specs):
-            btn = QPushButton(f"  {label}")
+        for idx, (label_key, icon_name) in enumerate(self._nav_specs):
+            btn = QPushButton(f"  {tr(label_key)}")
             btn.setObjectName("navBtn")
             btn.setCheckable(True)
-            btn.setIcon(get_icon(icon_name, size=19))
-            btn.setIconSize(btn.iconSize().expandedTo(emblem.size() * 0.54))
+            btn.setIcon(get_icon(icon_name, size=19, on_sidebar=True))
+            btn.setIconSize(btn.iconSize().expandedTo(self._lbl_emblem.size() * 0.54))
             btn.setFixedHeight(38)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self._nav_group.addButton(btn, idx)
@@ -800,9 +846,9 @@ class MiqatApp(QMainWindow):
         fl.setContentsMargins(10, 8, 10, 8)
         fl.setSpacing(3)
 
-        self.lbl_sidebar_bridge = QLabel("● Bridge Active")
+        self.lbl_sidebar_bridge = QLabel(tr("bridge_offline", port=DEFAULT_BRIDGE_PORT))
         self.lbl_sidebar_bridge.setStyleSheet(f"color: {COL_MINT}; font-size: 10.5px; font-weight: 700;")
-        self.lbl_sidebar_urges = QLabel("Urges Overcome: 0")
+        self.lbl_sidebar_urges = QLabel(tr("urges_overcome", count=0))
         self.lbl_sidebar_urges.setStyleSheet(f"color: {COL_GOLD}; font-size: 10.5px; font-weight: 700;")
         fl.addWidget(self.lbl_sidebar_bridge)
         fl.addWidget(self.lbl_sidebar_urges)
@@ -830,13 +876,13 @@ class MiqatApp(QMainWindow):
         ml.setContentsMargins(12, 5, 10, 5)
         self.lbl_mini = QLabel("")
         self.lbl_mini.setStyleSheet(f"color: {COL_MINT}; font-weight: 700; font-size: 12px;")
-        btn_mini_open = QPushButton("Open Timer")
-        btn_mini_open.setFixedHeight(24)
-        btn_mini_open.setObjectName("primary")
-        btn_mini_open.clicked.connect(lambda: self._switch_page(1))
+        self.btn_mini_open = QPushButton(tr("mini_open_timer"))
+        self.btn_mini_open.setFixedHeight(24)
+        self.btn_mini_open.setObjectName("primary")
+        self.btn_mini_open.clicked.connect(lambda: self._switch_page(1))
         ml.addWidget(self.lbl_mini)
         ml.addStretch()
-        ml.addWidget(btn_mini_open)
+        ml.addWidget(self.btn_mini_open)
         self.mini_bar.hide()
         main.addWidget(self.mini_bar)
 
@@ -871,6 +917,7 @@ class MiqatApp(QMainWindow):
         # Connect sidebar nav group & default to Timeline
         self._nav_group.idClicked.connect(self._switch_page)
         self._nav_buttons[0].setChecked(True)
+        self.apply_theme(self.data.get("theme"), save=False)
         self._refresh_sidebar_footer()
 
         # Keep bento cards synchronized with live Game Guard controller
@@ -886,19 +933,22 @@ class MiqatApp(QMainWindow):
             btn.blockSignals(False)
 
     def _refresh_sidebar_footer(self) -> None:
+        t = get_theme()
         if hasattr(self, "lbl_sidebar_bridge"):
             port = int(self.data.get("settings", {}).get("bridge_port", DEFAULT_BRIDGE_PORT) or DEFAULT_BRIDGE_PORT)
             if self.bridge_server.is_running:
                 bound = int(self.bridge_server.bound_port or port)
-                self.lbl_sidebar_bridge.setText(f"● Bridge Active · 127.0.0.1:{bound}")
-                self.lbl_sidebar_bridge.setStyleSheet(f"color: {COL_MINT}; font-size: 10px; font-weight: 700;")
+                self.lbl_sidebar_bridge.setText(tr("bridge_active", port=bound))
+                bridge_col = t["accent"] if not t["sidebar_is_light"] else t["info_text"]
+                self.lbl_sidebar_bridge.setStyleSheet(f"color: {bridge_col}; font-size: 10px; font-weight: 700;")
             else:
-                self.lbl_sidebar_bridge.setText(f"● Bridge Offline · {port}")
-                self.lbl_sidebar_bridge.setStyleSheet(f"color: {COL_TEXT_SEC}; font-size: 10px; font-weight: 600;")
+                self.lbl_sidebar_bridge.setText(tr("bridge_offline", port=port))
+                self.lbl_sidebar_bridge.setStyleSheet(f"color: {t['sidebar_muted']}; font-size: 10px; font-weight: 600;")
         cfg = self.data.get("content_guard", {})
         urges = max(0, int(cfg.get("urges_defeated", 0) or 0))
         if hasattr(self, "lbl_sidebar_urges"):
-            self.lbl_sidebar_urges.setText(f"Urges Overcome: {urges}")
+            self.lbl_sidebar_urges.setText(tr("urges_overcome", count=urges))
+            self.lbl_sidebar_urges.setStyleSheet(f"color: {t['primary']}; font-size: 10.5px; font-weight: 700;")
         if hasattr(self, "bento_calm_gate"):
             locked, rem = is_strict_locked(cfg)
             rem_txt = f"{rem // 3600}h {(rem % 3600) // 60}m" if locked else ""
@@ -919,7 +969,7 @@ class MiqatApp(QMainWindow):
     def _build_focus_page(self) -> QWidget:
         """Page 1: Inner sub-tabs combining Focus Timer, Pre-Lock Workspaces, and Streaks."""
         self.focus_subtabs = QTabWidget()
-        self.focus_subtabs.addTab(self._build_focus_tab(), "Focus Timer")
+        self.focus_subtabs.addTab(self._build_focus_tab(), tr("tab_focus"))
         self.focus_subtabs.addTab(self.prelock_tab, tr("tab_prelock"))
         self.focus_subtabs.addTab(self._build_streaks_tab(), tr("tab_streaks"))
         self.focus_subtabs.currentChanged.connect(
@@ -946,9 +996,9 @@ class MiqatApp(QMainWindow):
         lay = QVBoxLayout(wrap)
         lay.setContentsMargins(4, 4, 4, 8)
         lay.setSpacing(12)
-        hdr = QLabel("Shorts Regulator & Browser Extension (Miqat Guard v" + X_GUARD_EXT_VERSION + ")")
-        hdr.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COL_TEXT}; padding-left: 2px;")
-        lay.addWidget(hdr)
+        self._lbl_shorts_page_hdr = QLabel(f"{tr('bento_shorts_title')} (Miqat Guard v{X_GUARD_EXT_VERSION})")
+        self._lbl_shorts_page_hdr.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COL_TEXT}; padding-left: 2px;")
+        lay.addWidget(self._lbl_shorts_page_hdr)
         lay.addWidget(self.guard_tab.layer3_card)
         lay.addStretch()
         scroll.setWidget(wrap)
@@ -977,9 +1027,9 @@ class MiqatApp(QMainWindow):
 
         ctrl = QHBoxLayout()
         ctrl.setSpacing(6)
-        sched_title = QLabel("Today's Prayer-Anchored Schedule")
-        sched_title.setStyleSheet(f"color: {COL_TEXT}; font-size: 14px; font-weight: 800;")
-        ctrl.addWidget(sched_title)
+        self._lbl_sched_title = QLabel(tr("sched_title"))
+        self._lbl_sched_title.setStyleSheet(f"color: {COL_TEXT}; font-size: 14px; font-weight: 800;")
+        ctrl.addWidget(self._lbl_sched_title)
         ctrl.addSpacing(4)
 
         self.lbl_date = QLabel("")
@@ -993,10 +1043,10 @@ class MiqatApp(QMainWindow):
         self.btn_presets.clicked.connect(self._open_presets_manager)
         ctrl.addWidget(self.btn_presets)
 
-        btn_add_task = QPushButton(tr("btn_add_task"))
-        btn_add_task.setObjectName("accent")
-        btn_add_task.clicked.connect(self._add_task)
-        ctrl.addWidget(btn_add_task)
+        self.btn_add_task = QPushButton(tr("btn_add_task"))
+        self.btn_add_task.setObjectName("accent")
+        self.btn_add_task.clicked.connect(self._add_task)
+        ctrl.addWidget(self.btn_add_task)
         lay.addLayout(ctrl)
 
         # 3-Day-Type Profile Switcher + 1-click Today Override
@@ -1025,7 +1075,7 @@ class MiqatApp(QMainWindow):
         # Slim Now & Next status strip + progress bar (updated on 1s tick)
         status_row = QHBoxLayout()
         status_row.setSpacing(10)
-        self.lbl_now = QLabel("Loading Miqat schedule...")
+        self.lbl_now = QLabel(tr("arc_loading"))
         self.lbl_now.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {COL_TEXT};")
         self.lbl_next = QLabel("")
         self.lbl_next.setStyleSheet(f"font-size: 11.5px; color: {COL_GOLD}; font-weight: 600;")
@@ -1070,12 +1120,12 @@ class MiqatApp(QMainWindow):
         # Slim reflection row
         ref_row = QHBoxLayout()
         ref_row.setSpacing(8)
-        ref_lbl = QLabel("Reflection:")
-        ref_lbl.setStyleSheet(f"font-weight: 600; font-size: 11.5px; color: {COL_TEXT_SEC};")
+        self._lbl_reflection = QLabel(tr("lbl_reflection"))
+        self._lbl_reflection.setStyleSheet(f"font-weight: 600; font-size: 11.5px; color: {COL_TEXT_SEC};")
         self.txt_reflection = QLineEdit()
-        self.txt_reflection.setPlaceholderText("What went well today? What to fix tomorrow?")
+        self.txt_reflection.setPlaceholderText(tr("ph_reflection"))
         self.txt_reflection.textEdited.connect(self._on_reflection_edited)
-        ref_row.addWidget(ref_lbl)
+        ref_row.addWidget(self._lbl_reflection)
         ref_row.addWidget(self.txt_reflection, 1)
         lay.addLayout(ref_row)
 
@@ -1115,17 +1165,20 @@ class MiqatApp(QMainWindow):
 
         # Presets
         prow = QHBoxLayout()
-        prow.addWidget(QLabel("Presets:"))
-        for name, wk, rs, lg in (
-            ("Classic 25/5", 25, 5, 15),
-            ("Deep Work 50/10", 50, 10, 20),
-            ("Exam 45/15", 45, 15, 25),
-            ("Ultradian 90/20", 90, 20, 30),
-            ("Quick 15/3", 15, 3, 10),
+        self._lbl_focus_presets = QLabel(tr("lbl_presets"))
+        prow.addWidget(self._lbl_focus_presets)
+        self._focus_preset_buttons: list[tuple[str, QPushButton]] = []
+        for key, wk, rs, lg in (
+            ("focus_preset_classic", 25, 5, 15),
+            ("focus_preset_deep", 50, 10, 20),
+            ("focus_preset_exam", 45, 15, 25),
+            ("focus_preset_ultradian", 90, 20, 30),
+            ("focus_preset_quick", 15, 3, 10),
         ):
-            b = QPushButton(name)
+            b = QPushButton(tr(key))
             b.clicked.connect(lambda _, a=wk, r=rs, l=lg: self._apply_preset(a, r, l))
             prow.addWidget(b)
+            self._focus_preset_buttons.append((key, b))
         prow.addStretch()
         lay.addLayout(prow)
 
@@ -1137,12 +1190,14 @@ class MiqatApp(QMainWindow):
         cl.setContentsMargins(24, 24, 24, 24)
         cl.setSpacing(12)
 
-        self.lbl_pomo_phase = QLabel("WORK SESSION • CYCLE 1/4")
+        self.lbl_pomo_phase = QLabel(
+            tr("pomo_phase_cycle", phase=tr("phase_work").upper(), cycle=1, total=4)
+        )
         self.lbl_pomo_phase.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_pomo_phase.setStyleSheet("color: #38bdf8; font-weight: 700; letter-spacing: 1px;")
         cl.addWidget(self.lbl_pomo_phase)
 
-        self.lbl_pomo_link = QLabel("Linked block: None (click 'Focus' on any schedule block)")
+        self.lbl_pomo_link = QLabel(tr("lbl_linked_none"))
         self.lbl_pomo_link.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_pomo_link.setStyleSheet("color: #94a3b8; font-size: 12px;")
         cl.addWidget(self.lbl_pomo_link)
@@ -1168,24 +1223,24 @@ class MiqatApp(QMainWindow):
 
         # Controls
         btns = QHBoxLayout()
-        self.btn_pomo_start = QPushButton("▶ Start")
+        self.btn_pomo_start = QPushButton(tr("btn_start"))
         self.btn_pomo_start.setObjectName("primary")
         self.btn_pomo_start.setFixedWidth(130)
         self.btn_pomo_start.clicked.connect(self._toggle_pomo)
 
-        btn_reset = QPushButton("↺ Reset")
-        btn_reset.clicked.connect(self._reset_pomo)
+        self.btn_pomo_reset = QPushButton(tr("btn_reset"))
+        self.btn_pomo_reset.clicked.connect(self._reset_pomo)
 
-        btn_skip = QPushButton("⏭ Switch Work/Rest")
-        btn_skip.clicked.connect(self._skip_pomo_phase)
+        self.btn_pomo_skip = QPushButton(tr("btn_skip"))
+        self.btn_pomo_skip.clicked.connect(self._skip_pomo_phase)
 
         btns.addStretch()
         btns.addWidget(self.btn_pomo_start)
-        btns.addWidget(btn_reset)
-        btns.addWidget(btn_skip)
+        btns.addWidget(self.btn_pomo_reset)
+        btns.addWidget(self.btn_pomo_skip)
         btns.addStretch()
         cl.addLayout(btns)
-        self.chk_window_lock = QCheckBox("🔒 Focus Window Lock (pick allowed window when starting Work)")
+        self.chk_window_lock = QCheckBox(tr("chk_window_lock"))
         self.chk_window_lock.setChecked(True)
         cl.addWidget(self.chk_window_lock, alignment=Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(card)
@@ -1200,17 +1255,17 @@ class MiqatApp(QMainWindow):
         self.sp_work = QSpinBox()
         self.sp_work.setRange(1, 180)
         self.sp_work.setValue(s["pomo_work"])
-        self.sp_work.setSuffix(" min")
+        self.sp_work.setSuffix(tr("min_suffix"))
 
         self.sp_rest = QSpinBox()
         self.sp_rest.setRange(1, 60)
         self.sp_rest.setValue(s["pomo_rest"])
-        self.sp_rest.setSuffix(" min")
+        self.sp_rest.setSuffix(tr("min_suffix"))
 
         self.sp_long = QSpinBox()
         self.sp_long.setRange(1, 90)
         self.sp_long.setValue(s["pomo_long"])
-        self.sp_long.setSuffix(" min")
+        self.sp_long.setSuffix(tr("min_suffix"))
 
         self.sp_cycles = QSpinBox()
         self.sp_cycles.setRange(1, 10)
@@ -1219,13 +1274,17 @@ class MiqatApp(QMainWindow):
         for sp in (self.sp_work, self.sp_rest, self.sp_long, self.sp_cycles):
             sp.valueChanged.connect(self._on_pomo_settings_changed)
 
-        gl.addWidget(QLabel("Work Duration:"), 0, 0)
+        self._lbl_work_dur = QLabel(tr("lbl_work_dur"))
+        self._lbl_short_rest = QLabel(tr("lbl_short_rest"))
+        self._lbl_long_rest = QLabel(tr("lbl_long_rest"))
+        self._lbl_cycles = QLabel(tr("lbl_cycles"))
+        gl.addWidget(self._lbl_work_dur, 0, 0)
         gl.addWidget(self.sp_work, 0, 1)
-        gl.addWidget(QLabel("Short Rest:"), 0, 2)
+        gl.addWidget(self._lbl_short_rest, 0, 2)
         gl.addWidget(self.sp_rest, 0, 3)
-        gl.addWidget(QLabel("Long Rest:"), 1, 0)
+        gl.addWidget(self._lbl_long_rest, 1, 0)
         gl.addWidget(self.sp_long, 1, 1)
-        gl.addWidget(QLabel("Cycles before Long Rest:"), 1, 2)
+        gl.addWidget(self._lbl_cycles, 1, 2)
         gl.addWidget(self.sp_cycles, 1, 3)
 
         lay.addWidget(cfg)
@@ -1251,9 +1310,9 @@ class MiqatApp(QMainWindow):
         lay.addWidget(self.habit_frame)
 
         # 30-day heatmap
-        hm_title = QLabel("Last 30 Days (click any day to open it)")
-        hm_title.setStyleSheet("font-weight: 700; color: #94a3b8;")
-        lay.addWidget(hm_title)
+        self._lbl_hm_title = QLabel(tr("hm_title"))
+        self._lbl_hm_title.setStyleSheet("font-weight: 700; color: #94a3b8;")
+        lay.addWidget(self._lbl_hm_title)
 
         self.hm_frame = QFrame()
         self.hm_frame.setObjectName("card")
@@ -1263,9 +1322,10 @@ class MiqatApp(QMainWindow):
 
         # Searchable history log
         srow = QHBoxLayout()
-        srow.addWidget(QLabel("Activity Log:"))
+        self._lbl_activity_log = QLabel(tr("lbl_activity_log"))
+        srow.addWidget(self._lbl_activity_log)
         self.txt_log_search = QLineEdit()
-        self.txt_log_search.setPlaceholderText("Filter notes (e.g. SprechCard, Rocket League, uni)...")
+        self.txt_log_search.setPlaceholderText(tr("ph_log_search"))
         self.txt_log_search.textChanged.connect(self._render_log_only)
         srow.addWidget(self.txt_log_search, 1)
         lay.addLayout(srow)
@@ -1291,6 +1351,100 @@ class MiqatApp(QMainWindow):
 
         s = self.data["settings"]
 
+        # Appearance & Theme card (3x2 visual swatch grid)
+        thcard = QFrame()
+        thcard.setObjectName("card")
+        thl = QVBoxLayout(thcard)
+        thl.setContentsMargins(16, 14, 16, 14)
+        thl.setSpacing(10)
+        self._lbl_appearance_card = QLabel(tr("card_appearance"))
+        thl.addWidget(self._lbl_appearance_card)
+        self.theme_picker = ThemePickerWidget(
+            current_theme=resolve_theme_id(self.data.get("theme")),
+            columns=3,
+            compact=False,
+            parent=thcard,
+        )
+        self.theme_picker.theme_selected.connect(lambda tid: self.apply_theme(tid, save=True))
+        thl.addWidget(self.theme_picker)
+        lay.addWidget(thcard)
+
+        # Schedule Rhythm & Anchor Mode card (Prayer / Circadian / Fixed)
+        rcard = QFrame()
+        rcard.setObjectName("card")
+        rl_lay = QVBoxLayout(rcard)
+        rl_lay.setContentsMargins(16, 14, 16, 14)
+        rl_lay.setSpacing(10)
+        self._lbl_rhythm_card = QLabel(tr("card_rhythm"))
+        rl_lay.addWidget(self._lbl_rhythm_card)
+
+        r_btn_row = QHBoxLayout()
+        r_btn_row.setSpacing(8)
+        self._rhythm_group = QButtonGroup(self)
+        self._rhythm_group.setExclusive(True)
+        self._rhythm_buttons: dict[str, QPushButton] = {}
+        cur_mode = self.anchor_mode()
+        for idx, (mid, tkey, dkey) in enumerate((
+            ("prayer", "rhythm_prayer_title", "rhythm_prayer_desc"),
+            ("circadian", "rhythm_circadian_title", "rhythm_circadian_desc"),
+            ("fixed", "rhythm_fixed_title", "rhythm_fixed_desc"),
+        )):
+            rb = QPushButton(f"{tr(tkey)}\n{tr(dkey)}")
+            rb.setCheckable(True)
+            rb.setChecked(mid == cur_mode)
+            rb.setCursor(Qt.CursorShape.PointingHandCursor)
+            rb.clicked.connect(lambda _c, mode_id=mid: self.set_anchor_mode(mode_id, save=True))
+            self._rhythm_group.addButton(rb, idx)
+            self._rhythm_buttons[mid] = rb
+            r_btn_row.addWidget(rb, 1)
+        rl_lay.addLayout(r_btn_row)
+
+        # Inline Fixed Clock Anchor Editors (visible only when mode == 'fixed')
+        self._fixed_anchors_panel = QWidget()
+        fa_lay = QVBoxLayout(self._fixed_anchors_panel)
+        fa_lay.setContentsMargins(0, 6, 0, 0)
+        fa_lay.setSpacing(8)
+
+        fq_row = QHBoxLayout()
+        self._lbl_fixed_presets = QLabel(tr("fixed_presets_lbl"))
+        fq_row.addWidget(self._lbl_fixed_presets)
+        self._fixed_preset_btns: dict[str, QPushButton] = {}
+        for pkey, tkey in (
+            ("early_bird", "fixed_preset_early"),
+            ("standard", "fixed_preset_standard"),
+            ("night_owl", "fixed_preset_night"),
+        ):
+            pb = QPushButton(tr(tkey))
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.clicked.connect(lambda _c, pk=pkey: self._apply_fixed_anchor_preset(pk))
+            self._fixed_preset_btns[pkey] = pb
+            fq_row.addWidget(pb)
+        fq_row.addStretch()
+        fa_lay.addLayout(fq_row)
+
+        fa_grid = QGridLayout()
+        self._fixed_anchor_labels: dict[str, QLabel] = {}
+        self._fixed_anchor_edits: dict[str, QTimeEdit] = {}
+        fa_cfg = self.data.get("fixed_anchors", DEFAULT_FIXED_ANCHORS)
+        for idx, (slot, akey) in enumerate(zip(ANCHOR_SLOTS, ANCHOR_KEYS)):
+            lbl = QLabel(tr_anchor(slot, "fixed"))
+            self._fixed_anchor_labels[akey] = lbl
+            fa_grid.addWidget(lbl, 0, idx)
+            te = QTimeEdit()
+            te.setDisplayFormat("HH:mm")
+            try:
+                mins = parse_hhmm(str(fa_cfg.get(akey, DEFAULT_FIXED_ANCHORS[akey])))
+            except ValueError:
+                mins = parse_hhmm(DEFAULT_FIXED_ANCHORS[akey])
+            te.setTime(QTime(mins // 60, mins % 60))
+            te.timeChanged.connect(lambda _t, k=akey: self._on_fixed_anchor_edited(k))
+            self._fixed_anchor_edits[akey] = te
+            fa_grid.addWidget(te, 1, idx)
+        fa_lay.addLayout(fa_grid)
+        self._fixed_anchors_panel.setVisible(cur_mode == "fixed")
+        rl_lay.addWidget(self._fixed_anchors_panel)
+        lay.addWidget(rcard)
+
         # Schedule & Work Week card
         wkcard = QFrame()
         wkcard.setObjectName("card")
@@ -1299,23 +1453,28 @@ class MiqatApp(QMainWindow):
         wkl.setSpacing(8)
 
         wk_hdr = QHBoxLayout()
-        wk_title = QLabel(tr("work_week_card"))
-        wk_title.setStyleSheet(f"font-weight: 700; color: {COL_MINT}; font-size: 13.5px;")
-        wk_hdr.addWidget(wk_title)
+        self._lbl_wk_title = QLabel(tr("work_week_card"))
+        self._lbl_wk_title.setStyleSheet(f"font-weight: 700; color: {COL_MINT}; font-size: 13.5px;")
+        wk_hdr.addWidget(self._lbl_wk_title)
         wk_hdr.addStretch()
-        btn_wk_st = QPushButton(tr("work_week_sun_thu"))
-        btn_wk_st.clicked.connect(lambda: self._apply_work_week_days(WORK_WEEK_PRESETS["sun_thu"]))
-        btn_wk_mf = QPushButton(tr("work_week_mon_fri"))
-        btn_wk_mf.clicked.connect(lambda: self._apply_work_week_days(WORK_WEEK_PRESETS["mon_fri"]))
-        wk_hdr.addWidget(btn_wk_st)
-        wk_hdr.addWidget(btn_wk_mf)
+        self._btn_wk_st = QPushButton(tr("work_week_sun_thu"))
+        self._btn_wk_st.clicked.connect(lambda: self._apply_work_week_days(WORK_WEEK_PRESETS["sun_thu"]))
+        self._btn_wk_mf = QPushButton(tr("work_week_mon_fri"))
+        self._btn_wk_mf.clicked.connect(lambda: self._apply_work_week_days(WORK_WEEK_PRESETS["mon_fri"]))
+        wk_hdr.addWidget(self._btn_wk_st)
+        wk_hdr.addWidget(self._btn_wk_mf)
         wkl.addLayout(wk_hdr)
 
         wk_days_row = QHBoxLayout()
         wk_days_row.setSpacing(10)
         self.work_day_checks: dict[int, QCheckBox] = {}
-        for idx, dname in enumerate(DAY_NAMES):
-            cb = QCheckBox(f"{dname} (Jumu'ah)" if idx == 4 else dname)
+        for idx in range(len(DAY_NAMES)):
+            dname = tr_weekday(idx)
+            cb = QCheckBox(
+                tr("wd_fri_jumuah", day=dname)
+                if (idx == 4 and self.anchor_mode() == "prayer")
+                else dname
+            )
             if idx == 4:
                 cb.setEnabled(False)
                 cb.setToolTip(tr("work_week_friday_note"))
@@ -1327,13 +1486,13 @@ class MiqatApp(QMainWindow):
         wkl.addLayout(wk_days_row)
 
         wk_foot = QHBoxLayout()
-        wk_note = QLabel(tr("work_week_friday_note"))
-        wk_note.setStyleSheet(f"color: {COL_TEXT_MUTED}; font-size: 11px;")
-        btn_mgr = QPushButton(tr("btn_presets"))
-        btn_mgr.setObjectName("accent")
-        btn_mgr.clicked.connect(self._open_presets_manager)
-        wk_foot.addWidget(wk_note, 1)
-        wk_foot.addWidget(btn_mgr)
+        self._lbl_wk_note = QLabel(tr("work_week_friday_note"))
+        self._lbl_wk_note.setStyleSheet(f"color: {COL_TEXT_MUTED}; font-size: 11px;")
+        self._btn_wk_mgr = QPushButton(tr("btn_presets"))
+        self._btn_wk_mgr.setObjectName("accent")
+        self._btn_wk_mgr.clicked.connect(self._open_presets_manager)
+        wk_foot.addWidget(self._lbl_wk_note, 1)
+        wk_foot.addWidget(self._btn_wk_mgr)
         wkl.addLayout(wk_foot)
         lay.addWidget(wkcard)
         self._sync_work_week_ui()
@@ -1344,53 +1503,59 @@ class MiqatApp(QMainWindow):
         nl = QGridLayout(ncard)
         nl.setContentsMargins(16, 14, 16, 14)
 
-        self.chk_notif = QCheckBox("Enable Desktop Notifications (KDE Plasma / notify-send)")
+        self.chk_notif = QCheckBox(tr("chk_notif_kde"))
         self.chk_notif.setChecked(s["notifications"])
-        self.chk_rl = QCheckBox("Critical Alert at Rocket League Cutoff")
+        self.chk_rl = QCheckBox(tr("chk_rl"))
         self.chk_rl.setChecked(s["rl_cutoff_alert"])
-        self.chk_sound = QCheckBox("Enable Audio Chimes")
+        self.chk_sound = QCheckBox(tr("chk_sound"))
         self.chk_sound.setChecked(s["sound_enabled"])
-        self.chk_tray = QCheckBox("Minimize to System Tray on Close")
+        self.chk_tray = QCheckBox(tr("chk_tray"))
         self.chk_tray.setChecked(s["minimize_to_tray"])
 
         self.sp_lead = QSpinBox()
         self.sp_lead.setRange(0, 30)
         self.sp_lead.setValue(s["lead_minutes"])
-        self.sp_lead.setSuffix(" min before block")
+        self.sp_lead.setSuffix(tr("min_before_block_suffix"))
 
         for cb in (self.chk_notif, self.chk_rl, self.chk_sound, self.chk_tray):
             cb.toggled.connect(self._save_settings_from_ui)
         self.sp_lead.valueChanged.connect(self._save_settings_from_ui)
 
-        btn_test = QPushButton("Test Notification & Sound")
-        btn_test.setObjectName("accent")
-        btn_test.clicked.connect(self._test_notif)
+        self._btn_test_notif = QPushButton(tr("btn_test_notif"))
+        self._btn_test_notif.setObjectName("accent")
+        self._btn_test_notif.clicked.connect(self._test_notif)
 
+        self._lbl_lead_time = QLabel(tr("lbl_lead_time"))
         nl.addWidget(self.chk_notif, 0, 0, 1, 2)
-        nl.addWidget(QLabel("Notification Lead Time:"), 1, 0)
+        nl.addWidget(self._lbl_lead_time, 1, 0)
         nl.addWidget(self.sp_lead, 1, 1)
         nl.addWidget(self.chk_rl, 2, 0, 1, 2)
         nl.addWidget(self.chk_sound, 3, 0, 1, 2)
         nl.addWidget(self.chk_tray, 4, 0, 1, 2)
-        nl.addWidget(btn_test, 5, 0)
+        nl.addWidget(self._btn_test_notif, 5, 0)
         lay.addWidget(ncard)
 
         # Mosque minute offsets
-        ocard = QFrame()
-        ocard.setObjectName("card")
-        ol = QGridLayout(ocard)
+        self._offsets_card = QFrame()
+        self._offsets_card.setObjectName("card")
+        ol = QGridLayout(self._offsets_card)
         ol.setContentsMargins(16, 14, 16, 14)
-        ol.addWidget(QLabel("Local Mosque Offsets (minutes):"), 0, 0, 1, 5)
+        self._lbl_offsets_card = QLabel(tr("card_offsets"))
+        ol.addWidget(self._lbl_offsets_card, 0, 0, 1, 5)
         self.offset_spins: dict[str, QSpinBox] = {}
+        self._offset_labels: dict[str, QLabel] = {}
         for idx, name in enumerate(("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha")):
-            ol.addWidget(QLabel(name), 1, idx)
+            olbl = QLabel(tr_prayer(name))
+            self._offset_labels[name] = olbl
+            ol.addWidget(olbl, 1, idx)
             sp = QSpinBox()
             sp.setRange(-30, 30)
             sp.setValue(int(s["offsets"].get(name, 0)))
             sp.valueChanged.connect(self._save_settings_from_ui)
             self.offset_spins[name] = sp
             ol.addWidget(sp, 2, idx)
-        lay.addWidget(ocard)
+        self._offsets_card.setVisible(self.anchor_mode() == "prayer")
+        lay.addWidget(self._offsets_card)
 
         # Location & Prayer Calculation card
         loc = self._location()
@@ -1400,9 +1565,9 @@ class MiqatApp(QMainWindow):
         lcl.setContentsMargins(16, 14, 16, 14)
         lcl.setSpacing(8)
 
-        l_title = QLabel(tr("card_location"))
-        l_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 13.5px;")
-        lcl.addWidget(l_title)
+        self._lbl_loc_card = QLabel(tr("card_location"))
+        self._lbl_loc_card.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 13.5px;")
+        lcl.addWidget(self._lbl_loc_card)
 
         self.lbl_current_loc = QLabel(self._format_location_label(loc))
         self.lbl_current_loc.setWordWrap(True)
@@ -1435,7 +1600,8 @@ class MiqatApp(QMainWindow):
         lcl.addWidget(self.lbl_loc_status)
 
         calc_grid = QGridLayout()
-        calc_grid.addWidget(QLabel(tr("lbl_method")), 0, 0)
+        self._lbl_method = QLabel(tr("lbl_method"))
+        calc_grid.addWidget(self._lbl_method, 0, 0)
         self.cmb_method = QComboBox()
         for mid, mlabel in ALADHAN_METHODS:
             self.cmb_method.addItem(f"{mid}: {mlabel}", mid)
@@ -1445,7 +1611,8 @@ class MiqatApp(QMainWindow):
         self.cmb_method.currentIndexChanged.connect(self._save_location_prefs_from_ui)
         calc_grid.addWidget(self.cmb_method, 0, 1, 1, 3)
 
-        calc_grid.addWidget(QLabel(tr("lbl_school")), 1, 0)
+        self._lbl_school = QLabel(tr("lbl_school"))
+        calc_grid.addWidget(self._lbl_school, 1, 0)
         self.cmb_school = QComboBox()
         for sid, slabel in ASR_SCHOOLS:
             self.cmb_school.addItem(slabel, sid)
@@ -1455,7 +1622,8 @@ class MiqatApp(QMainWindow):
         self.cmb_school.currentIndexChanged.connect(self._save_location_prefs_from_ui)
         calc_grid.addWidget(self.cmb_school, 1, 1)
 
-        calc_grid.addWidget(QLabel(tr("lbl_high_lat")), 1, 2)
+        self._lbl_high_lat = QLabel(tr("lbl_high_lat"))
+        calc_grid.addWidget(self._lbl_high_lat, 1, 2)
         self.cmb_high_lat = QComboBox()
         for hid, hlabel in HIGH_LAT_METHODS:
             self.cmb_high_lat.addItem(hlabel, hid)
@@ -1465,7 +1633,8 @@ class MiqatApp(QMainWindow):
         self.cmb_high_lat.currentIndexChanged.connect(self._save_location_prefs_from_ui)
         calc_grid.addWidget(self.cmb_high_lat, 1, 3)
 
-        calc_grid.addWidget(QLabel(tr("lbl_language")), 2, 0)
+        self._lbl_language = QLabel(tr("lbl_language"))
+        calc_grid.addWidget(self._lbl_language, 2, 0)
         self.cmb_language = QComboBox()
         for code, native_name, rtl_flag in SUPPORTED_LANGUAGES:
             suffix = " (RTL)" if rtl_flag else ""
@@ -1487,33 +1656,34 @@ class MiqatApp(QMainWindow):
         ul.setSpacing(8)
 
         uhdr = QHBoxLayout()
-        u_title = QLabel("Updates (GitHub Releases)")
-        u_title.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 13.5px;")
-        self.lbl_app_version = QLabel(f"Current Version: v{APP_VERSION}")
+        self._lbl_updates_card = QLabel(tr("card_updates"))
+        self._lbl_updates_card.setStyleSheet("font-weight: 700; color: #38bdf8; font-size: 13.5px;")
+        self.lbl_app_version = QLabel(tr("lbl_version", version=APP_VERSION))
         self.lbl_app_version.setStyleSheet("color: #94a3b8; font-weight: 700; font-size: 12px;")
-        uhdr.addWidget(u_title)
+        uhdr.addWidget(self._lbl_updates_card)
         uhdr.addStretch()
         uhdr.addWidget(self.lbl_app_version)
         ul.addLayout(uhdr)
 
         repo_row = QHBoxLayout()
-        repo_row.addWidget(QLabel("GitHub Repo:"))
+        self._lbl_repo = QLabel(tr("lbl_repo"))
+        repo_row.addWidget(self._lbl_repo)
         self.txt_update_repo = QLineEdit(str(s.get("update_repo") or DEFAULT_GITHUB_REPO))
         self.txt_update_repo.setPlaceholderText("owner/repo")
         self.txt_update_repo.editingFinished.connect(self._save_settings_from_ui)
         repo_row.addWidget(self.txt_update_repo, 1)
         ul.addLayout(repo_row)
 
-        self.chk_auto_update = QCheckBox("Auto-check for updates on startup (every 6h)")
+        self.chk_auto_update = QCheckBox(tr("chk_auto_update_6h"))
         self.chk_auto_update.setChecked(bool(s.get("auto_check_updates", True)))
         self.chk_auto_update.toggled.connect(self._save_settings_from_ui)
         ul.addWidget(self.chk_auto_update)
 
         ubtns = QHBoxLayout()
-        self.btn_check_update = QPushButton("Check for Updates")
+        self.btn_check_update = QPushButton(tr("btn_check_update"))
         self.btn_check_update.setObjectName("primary")
         self.btn_check_update.clicked.connect(lambda: self._check_for_updates(silent=False))
-        self.btn_rollback_update = QPushButton("Rollback Previous Version")
+        self.btn_rollback_update = QPushButton(tr("btn_rollback"))
         self.btn_rollback_update.setObjectName("warn")
         self.btn_rollback_update.setEnabled(has_backup())
         self.btn_rollback_update.clicked.connect(self._rollback_update)
@@ -1533,18 +1703,18 @@ class MiqatApp(QMainWindow):
         bcard.setObjectName("card")
         bl = QHBoxLayout(bcard)
         bl.setContentsMargins(16, 14, 16, 14)
-        lbl_path = QLabel(f"Data file: {DATA_FILE}")
-        lbl_path.setStyleSheet("color: #94a3b8; font-size: 12px;")
-        btn_exp = QPushButton("Export JSON")
-        btn_exp.clicked.connect(self._export_json)
-        btn_imp = QPushButton("Import JSON")
-        btn_imp.clicked.connect(self._import_json)
-        bl.addWidget(lbl_path, 1)
-        bl.addWidget(btn_exp)
-        bl.addWidget(btn_imp)
+        self._lbl_data_path = QLabel(tr("lbl_data_file", path=DATA_FILE))
+        self._lbl_data_path.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self._btn_exp = QPushButton(tr("btn_export"))
+        self._btn_exp.clicked.connect(self._export_json)
+        self._btn_imp = QPushButton(tr("btn_import"))
+        self._btn_imp.clicked.connect(self._import_json)
+        bl.addWidget(self._lbl_data_path, 1)
+        bl.addWidget(self._btn_exp)
+        bl.addWidget(self._btn_imp)
         lay.addWidget(bcard)
 
-        self.lbl_tagline = QLabel(BRAND_TAGLINE)
+        self.lbl_tagline = QLabel(tr("brand_tagline"))
         self.lbl_tagline.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_tagline.setStyleSheet("color: #64748b; font-size: 11px; padding: 6px 0 2px 0;")
         lay.addWidget(self.lbl_tagline)
@@ -1557,16 +1727,16 @@ class MiqatApp(QMainWindow):
     def _setup_tray(self):
         self.tray = QSystemTrayIcon(self.app_icon, self)
         menu = QMenu()
-        act_show = QAction(tr("tray_open"), self)
-        act_show.triggered.connect(self._show_and_raise)
-        act_timer = QAction(tr("tray_timer"), self)
-        act_timer.triggered.connect(self._toggle_pomo)
-        act_quit = QAction(tr("tray_quit"), self)
-        act_quit.triggered.connect(self._quit_app)
-        menu.addAction(act_show)
-        menu.addAction(act_timer)
+        self._act_tray_show = QAction(tr("tray_open"), self)
+        self._act_tray_show.triggered.connect(self._show_and_raise)
+        self._act_tray_timer = QAction(tr("tray_timer"), self)
+        self._act_tray_timer.triggered.connect(self._toggle_pomo)
+        self._act_tray_quit = QAction(tr("tray_quit"), self)
+        self._act_tray_quit.triggered.connect(self._quit_app)
+        menu.addAction(self._act_tray_show)
+        menu.addAction(self._act_tray_timer)
         menu.addSeparator()
-        menu.addAction(act_quit)
+        menu.addAction(self._act_tray_quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_click)
         self.tray.show()
@@ -1622,12 +1792,22 @@ class MiqatApp(QMainWindow):
     def _sync_work_week_ui(self):
         if not hasattr(self, "work_day_checks"):
             return
+        is_prayer = self.anchor_mode() == "prayer"
         sc = self.data.get("schedule_config", {})
-        wd_set = set(sc.get("work_days", WORK_WEEK_PRESETS["sun_thu"]))
+        wd_set = set(sc.get("work_days", WORK_WEEK_PRESETS["sun_thu" if is_prayer else "mon_fri"]))
         for idx, cb in self.work_day_checks.items():
             cb.blockSignals(True)
-            cb.setChecked(idx in wd_set if idx != 4 else False)
+            if idx == 4:
+                cb.setEnabled(not is_prayer)
+                dname = tr_weekday(idx)
+                cb.setText(tr("wd_fri_jumuah", day=dname) if is_prayer else dname)
+                cb.setToolTip(tr("work_week_friday_note") if is_prayer else "")
+                cb.setChecked(idx in wd_set if not is_prayer else False)
+            else:
+                cb.setChecked(idx in wd_set)
             cb.blockSignals(False)
+        if hasattr(self, "_lbl_wk_note"):
+            self._lbl_wk_note.setText(tr("work_week_friday_note" if is_prayer else "work_week_secular_note"))
 
     def _apply_work_week_days(self, days: list[int]):
         sc = self.data.setdefault("schedule_config", {})
@@ -1636,34 +1816,40 @@ class MiqatApp(QMainWindow):
         self._sync_work_week_ui()
         today = date.today()
         if self.selected_date == today:
-            self.viewing_day_type, _ = resolve_day_type(today, sc)
+            self.viewing_day_type, _ = resolve_day_type(today, sc, anchor_mode=self.anchor_mode())
         self._save_data()
         self._refresh_today_prayers()
         self._render_schedule()
 
     def _on_work_day_checkbox_toggled(self):
-        days = [idx for idx, cb in self.work_day_checks.items() if idx != 4 and cb.isChecked()]
+        is_prayer = self.anchor_mode() == "prayer"
+        days = [idx for idx, cb in self.work_day_checks.items() if (idx != 4 or not is_prayer) and cb.isChecked()]
         sc = self.data.setdefault("schedule_config", {})
         sc["work_days"] = days
         sc["work_week_preset"] = detect_work_week_preset(days)
         today = date.today()
         if self.selected_date == today:
-            self.viewing_day_type, _ = resolve_day_type(today, sc)
+            self.viewing_day_type, _ = resolve_day_type(today, sc, anchor_mode=self.anchor_mode())
         self._save_data()
         self._refresh_today_prayers()
         self._render_schedule()
 
     def _on_day_type_selected(self, day_type: str):
         if day_type in DAY_TYPES:
+            if self.anchor_mode() != "prayer" and day_type == "friday":
+                return
             self.viewing_day_type = day_type
             self._render_schedule()
 
     def _on_today_override_changed(self, day_type: object):
         today = date.today()
-        ov_dt = day_type if day_type in DAY_TYPES else None
+        allowed = DAY_TYPES if self.anchor_mode() == "prayer" else ("work_day", "day_off")
+        ov_dt = day_type if day_type in allowed else None
         set_today_override(self.data, ov_dt, today)
         self.selected_date = today
-        self.viewing_day_type, _ = resolve_day_type(today, self.data.get("schedule_config"))
+        self.viewing_day_type, _ = resolve_day_type(
+            today, self.data.get("schedule_config"), anchor_mode=self.anchor_mode()
+        )
         self._save_data()
         self._refresh_today_prayers()
         self._render_schedule()
@@ -1671,7 +1857,9 @@ class MiqatApp(QMainWindow):
     def _back_to_today(self):
         today = date.today()
         self.selected_date = today
-        self.viewing_day_type, _ = resolve_day_type(today, self.data.get("schedule_config"))
+        self.viewing_day_type, _ = resolve_day_type(
+            today, self.data.get("schedule_config"), anchor_mode=self.anchor_mode()
+        )
         self._render_schedule()
         self._fetch_prayers_async(today)
 
@@ -1689,7 +1877,9 @@ class MiqatApp(QMainWindow):
         self._sync_work_week_ui()
         today = date.today()
         if self.selected_date == today:
-            self.viewing_day_type, _ = resolve_day_type(today, self.data.get("schedule_config"))
+            self.viewing_day_type, _ = resolve_day_type(
+                today, self.data.get("schedule_config"), anchor_mode=self.anchor_mode()
+            )
         self._refresh_today_prayers()
         self._render_schedule()
         self.prelock_tab.refresh_tasks()
@@ -1698,23 +1888,99 @@ class MiqatApp(QMainWindow):
         return not bool(self.data.get("first_run_complete", False))
 
     def run_first_run_wizard(self) -> bool:
-        dlg = FirstRunWelcomeDialog(self.today_prayers, parent=self)
+        dlg = FirstRunWelcomeDialog(self.today_prayers, parent=self, location=self._location())
+        dlg.theme_changed.connect(lambda tid: self.apply_theme(tid, save=False))
         accepted = dlg.exec() == dlg.DialogCode.Accepted
         if accepted:
+            mode = dlg.selected_anchor_mode()
+            self.data["anchor_mode"] = mode
+            self.data["fixed_anchors"] = dlg.selected_fixed_anchors()
             sc = self.data.setdefault("schedule_config", {})
             sc["work_days"] = dlg.selected_work_days()
             sc["work_week_preset"] = dlg.selected_work_week_preset()
             apply_preset(self.data, dlg.selected_preset())
+            self.apply_theme(dlg.selected_theme_id(), save=False)
+            self.set_anchor_mode(mode, save=False)
+        else:
+            self.apply_theme(self.data.get("theme"), save=False)
         self.data["first_run_complete"] = True
         self._save_data()
         self._sync_work_week_ui()
         today = date.today()
         self.selected_date = today
-        self.viewing_day_type, _ = resolve_day_type(today, self.data.get("schedule_config"))
+        self.viewing_day_type, _ = resolve_day_type(
+            today, self.data.get("schedule_config"), anchor_mode=self.anchor_mode()
+        )
         self._refresh_today_prayers()
         self._render_schedule()
         self.prelock_tab.refresh_tasks()
         return accepted
+
+    def _sync_anchor_mode_controls(self) -> None:
+        mode = self.anchor_mode()
+        is_prayer = mode == "prayer"
+        if hasattr(self, "_rhythm_buttons"):
+            for mid, btn in self._rhythm_buttons.items():
+                btn.blockSignals(True)
+                btn.setChecked(mid == mode)
+                btn.blockSignals(False)
+        if hasattr(self, "_fixed_anchors_panel"):
+            self._fixed_anchors_panel.setVisible(mode == "fixed")
+        if hasattr(self, "_offsets_card"):
+            self._offsets_card.setVisible(is_prayer)
+        for attr in ("_lbl_method", "cmb_method", "_lbl_school", "cmb_school", "_lbl_high_lat", "cmb_high_lat"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.setVisible(is_prayer)
+        if hasattr(self, "day_type_bar"):
+            self.day_type_bar.set_anchor_mode(mode)
+        self._sync_work_week_ui()
+
+    def _apply_fixed_anchor_preset(self, preset_key: str) -> None:
+        preset = FIXED_ANCHOR_PRESETS.get(preset_key)
+        if not preset:
+            return
+        self.data["fixed_anchors"] = dict(preset)
+        if hasattr(self, "_fixed_anchor_edits"):
+            for akey, te in self._fixed_anchor_edits.items():
+                mins = parse_hhmm(preset[akey])
+                te.blockSignals(True)
+                te.setTime(QTime(mins // 60, mins % 60))
+                te.blockSignals(False)
+        self._save_data()
+        self._refresh_today_prayers()
+        self._render_schedule()
+
+    def _on_fixed_anchor_edited(self, anchor_key: str) -> None:
+        te = self._fixed_anchor_edits.get(anchor_key)
+        if te is None:
+            return
+        t_val = te.time()
+        self.data.setdefault("fixed_anchors", dict(DEFAULT_FIXED_ANCHORS))[anchor_key] = (
+            f"{t_val.hour():02d}:{t_val.minute():02d}"
+        )
+        self._save_data()
+        if self.anchor_mode() == "fixed":
+            self._refresh_today_prayers()
+            self._render_schedule()
+
+    def set_anchor_mode(self, mode: str, save: bool = True) -> str:
+        """Switch rhythm mode live ('prayer', 'circadian', 'fixed') without restart."""
+        clean = normalize_anchor_mode(mode)
+        self.data["anchor_mode"] = clean
+        set_anchor_mode(clean)
+        if clean != "prayer" and self.viewing_day_type == "friday":
+            self.viewing_day_type, _ = resolve_day_type(
+                self.selected_date, self.data.get("schedule_config"), anchor_mode=clean
+            )
+        self._sync_anchor_mode_controls()
+        self._refresh_today_prayers()
+        self.retranslate()
+        self._last_tray_tip = ""
+        self._on_tick()
+        if save:
+            self._save_data()
+        return clean
 
     def _load_date(self, d: date):
         self.selected_date = d
@@ -1728,9 +1994,12 @@ class MiqatApp(QMainWindow):
         if clear_stale_today_override(self.data, today):
             self._save_data()
         iso = d.isoformat()
+        mode = self.anchor_mode()
         sc = self.data.get("schedule_config", {})
-        auto_today_type, _ = resolve_day_type(today, {**sc, "today_override": {"date": None, "day_type": None}})
-        active_today_type, is_today_ov = resolve_day_type(today, sc)
+        auto_today_type, _ = resolve_day_type(
+            today, {**sc, "today_override": {"date": None, "day_type": None}}, anchor_mode=mode
+        )
+        active_today_type, is_today_ov = resolve_day_type(today, sc, anchor_mode=mode)
         ov_val = active_today_type if is_today_ov else None
 
         is_live_today = d == today and self.viewing_day_type == active_today_type
@@ -1744,19 +2013,20 @@ class MiqatApp(QMainWindow):
         self.current_solved = solved
         self.current_blocks = solved.blocks
 
+        self.day_type_bar.set_anchor_mode(mode)
         self.day_type_bar.set_state(
             self.viewing_day_type,
             active_today_type,
             ov_val,
             auto_today_type,
         )
-        tag = " (Today)" if d == today else ""
+        tag = tr("date_today_tag") if d == today else ""
         self.lbl_date.setText(d.strftime("%a, %b %d, %Y") + tag)
 
         show_banner = (self.viewing_day_type != active_today_type) or (d != today)
         if show_banner:
-            prof_lbl = DAY_TYPE_LABELS.get(self.viewing_day_type, self.viewing_day_type)
-            active_lbl = DAY_TYPE_LABELS.get(active_today_type, active_today_type)
+            prof_lbl = tr_day_type(self.viewing_day_type, single=False)
+            active_lbl = tr_day_type(active_today_type, single=False)
             self.lbl_profile_edit.setText(
                 tr("editing_profile_banner", profile=prof_lbl, active=active_lbl)
             )
@@ -1792,8 +2062,10 @@ class MiqatApp(QMainWindow):
         today_now_m = datetime.now().hour * 60 + datetime.now().minute
         if hasattr(self, "prayer_arc"):
             today_prayers, today_live = self._get_prayers_sync(today)
-            self.prayer_arc.set_state(today_prayers, today_now_m, location=loc, live=today_live, is_today=True)
-        self.timeline.set_day(solved, rec, now_m)
+            self.prayer_arc.set_state(
+                today_prayers, today_now_m, location=loc, live=today_live, is_today=True, anchor_mode=mode
+            )
+        self.timeline.set_day(solved, rec, now_m, anchor_mode=mode)
         self._refresh_sidebar_footer()
 
         self.txt_reflection.blockSignals(True)
@@ -2012,6 +2284,8 @@ class MiqatApp(QMainWindow):
                 now_block = {"title": str(b.get("title", "")), "ends_in_min": int(rem_m)}
                 break
 
+        mode = self.anchor_mode()
+        name_map = ANCHOR_ENGLISH_NAMES.get(mode, ANCHOR_ENGLISH_NAMES["prayer"])
         next_prayer = None
         prayers_copy = dict(self.today_prayers)
         for p_name in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"):
@@ -2019,7 +2293,8 @@ class MiqatApp(QMainWindow):
             if pt is not None and int(pt) > now_m:
                 in_min = max(0, (int(pt) * 60 - now_sec) // 60)
                 next_prayer = {
-                    "name": p_name,
+                    "name": name_map.get(p_name, p_name),
+                    "slot": p_name,
                     "time": fmt_min(int(pt)),
                     "in_min": int(in_min),
                 }
@@ -2044,9 +2319,13 @@ class MiqatApp(QMainWindow):
         return {
             "app_version": APP_VERSION,
             "extension_version": X_GUARD_EXT_VERSION,
+            "lang": str(self.data.get("settings", {}).get("language") or get_language() or "en"),
+            "theme": resolve_theme_id(self.data.get("theme")),
+            "anchor_mode": mode,
             "city": str(loc.get("city") or "Amman"),
             "now_block": now_block,
             "next_prayer": next_prayer,
+            "next_anchor": next_prayer,
             "prayer_curfew_active": bool(prayer_curfew_active),
             "shorts_policy": {
                 "block_during_focus": block_during_focus,
@@ -2269,13 +2548,17 @@ class MiqatApp(QMainWindow):
         now = datetime.now()
         now_m = now.hour * 60 + now.minute
         end_m = now_m + math.ceil(self.pomo_left_sec / 60)
+        mode = self.anchor_mode()
         for p in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"):
             pt = self.today_prayers.get(p, -1)
             if now_m < pt <= end_m + 5:
                 fit = pt - now_m - 5
                 if fit >= 5:
                     self._fit_minutes = fit
-                    self.btn_fit_prayer.setText(f"Fit before {p} ({fit}m — ends 5m before adhan)")
+                    if mode == "prayer":
+                        self.btn_fit_prayer.setText(tr("btn_fit_prayer", prayer=tr_prayer(p), mins=fit))
+                    else:
+                        self.btn_fit_prayer.setText(tr("btn_fit_anchor", anchor=tr_anchor(p, mode), mins=fit))
                     self.btn_fit_prayer.show()
                     return
         self.btn_fit_prayer.hide()
@@ -2291,8 +2574,14 @@ class MiqatApp(QMainWindow):
         clock = f"{mm:02d}:{ss:02d}"
         self.lbl_pomo_clock.setText(clock)
         cycles = self.data["settings"]["pomo_cycles"]
-        phase_label = {"work": "WORK SESSION", "rest": "SHORT REST", "long": "LONG REST"}[self.pomo_phase]
-        self.lbl_pomo_phase.setText(f"{phase_label}  •  CYCLE {self.pomo_cycle}/{cycles}")
+        phase_label = {
+            "work": tr("phase_work"),
+            "rest": tr("phase_rest"),
+            "long": tr("phase_long"),
+        }[self.pomo_phase]
+        self.lbl_pomo_phase.setText(
+            tr("pomo_phase_cycle", phase=phase_label.upper(), cycle=self.pomo_cycle, total=cycles)
+        )
         pct = 0 if self.pomo_total_sec <= 0 else int(100 * (1 - self.pomo_left_sec / self.pomo_total_sec))
         self.pomo_bar.setValue(max(0, min(100, pct)))
         self._update_prayer_fit_button()
@@ -2300,7 +2589,7 @@ class MiqatApp(QMainWindow):
         if self.focus_lock.is_locked:
             self.focus_hud.update_time(clock, self._locked_titles)
         if self.pomo_running and self.tabs.currentIndex() != 1:
-            self.lbl_mini.setText(f"⏱ {phase_label}: {clock} remaining")
+            self.lbl_mini.setText(f"⏱ {phase_label}: {clock}")
             self.mini_bar.show()
         else:
             self.mini_bar.hide()
@@ -2365,7 +2654,7 @@ class MiqatApp(QMainWindow):
         cur, best = self._calc_streak(lambda iso: self._day_completion_pct(iso) >= 0.6)
         total_focus = sum(v.get("focus_min", 0) for v in self.data["days"].values())
         self.lbl_streak_summary.setText(
-            f"🔥 Current Streak (≥60%): {cur} days    •    🏆 Best Streak: {best} days    •    ⏱ Total Focus: {total_focus} min"
+            f"🔥 {tr('streak_summary', cur=cur, best=best, focus=total_focus)}"
         )
 
         # Clear habit grid
@@ -2375,10 +2664,10 @@ class MiqatApp(QMainWindow):
                 it.widget().deleteLater()
 
         habits = [
-            ("Fajr Prayer", "fajr"),
-            ("Jumu'ah", "jumuah"),
-            ("Deep Work", "deep_work"),
-            ("Reading", "reading"),
+            (tr("habit_fajr"), "fajr"),
+            (tr("habit_jumuah"), "jumuah"),
+            (tr("habit_deep_work"), "deep_work"),
+            (tr("habit_reading"), "reading"),
         ]
         seen_keys = {k for _, k in habits}
         for t in get_all_profile_tasks(self.data):
@@ -2388,7 +2677,7 @@ class MiqatApp(QMainWindow):
                 habits.append((t.get("title", hk), hk))
         for idx, (label, key) in enumerate(habits):
             c, b = self._calc_streak(lambda iso, k=key: self._habit_done_on(iso, k))
-            box = QLabel(f"{label}\n{c}d current  (best {b}d)")
+            box = QLabel(tr("habit_streak_box", label=label, cur=c, best=b))
             box.setStyleSheet(
                 "background: #111620; border: 1px solid #253042; border-radius: 8px; padding: 8px; font-weight: 600;"
             )
@@ -2435,7 +2724,7 @@ class MiqatApp(QMainWindow):
                 fmin = rec.get("focus_min", 0)
                 hdr = f"=== {iso} ({fmin}m focus) ==="
                 lines.append(hdr + "\n" + "\n".join(day_entries))
-        self.txt_history.setPlainText("\n\n".join(lines) if lines else "No activity notes logged yet.")
+        self.txt_history.setPlainText("\n\n".join(lines) if lines else tr("no_notes"))
 
     # ---------------- Settings & Backup ----------------
 
@@ -2577,30 +2866,350 @@ class MiqatApp(QMainWindow):
         self.lbl_loc_status.setStyleSheet("color: #f87171; font-size: 11.5px;")
         self.lbl_loc_status.setText(msg)
 
+    def apply_theme(self, theme_id: str | None = None, save: bool = True) -> str:
+        """Apply one of the 6 Miqat themes live across the entire desktop app."""
+        tid = resolve_theme_id(theme_id)
+        t = set_active_theme(tid)
+        self.data["theme"] = tid
+        clear_icon_cache()
+
+        qss = build_app_qss(tid)
+        self.setStyleSheet(qss)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.setStyleSheet(qss)
+
+        # Sidebar emblem, brand wordmark, nav icons, and footer
+        if hasattr(self, "_lbl_emblem"):
+            self._lbl_emblem.setPixmap(render_svg_pixmap(build_app_icon_svg(tid), 36))
+        if hasattr(self, "_lbl_brand"):
+            self._lbl_brand.setStyleSheet(
+                f"color: {t['primary']}; font-size: 19px; font-weight: 900; letter-spacing: 2px;"
+            )
+        if hasattr(self, "_lbl_ver"):
+            self._lbl_ver.setStyleSheet(
+                f"color: {t['sidebar_muted']}; font-size: 10px; font-weight: 600;"
+            )
+        for btn, (_key, icon_name) in zip(
+            getattr(self, "_nav_buttons", ()),
+            getattr(self, "_nav_specs", ()),
+        ):
+            btn.setIcon(get_icon(icon_name, size=19, theme_id=tid, on_sidebar=True))
+
+        # Inline-styled labels across pages
+        style_map = (
+            ("lbl_mini", f"color: {t['info_text']}; font-weight: 700; font-size: 12px;"),
+            ("_lbl_shorts_page_hdr", f"font-size: 16px; font-weight: 800; color: {t['text']}; padding-left: 2px;"),
+            ("_lbl_sched_title", f"color: {t['text']}; font-size: 14px; font-weight: 800;"),
+            ("lbl_date", f"font-size: 12px; font-weight: 700; color: {t['primary']}; padding: 0 4px;"),
+            ("lbl_profile_edit", f"color: {t['primary']}; font-size: 11.5px; font-weight: 600;"),
+            ("lbl_now", f"font-size: 12px; font-weight: 700; color: {t['text']};"),
+            ("lbl_next", f"font-size: 11.5px; color: {t['primary']}; font-weight: 600;"),
+            ("lbl_badges", f"color: {t['info_text']}; font-size: 11px; font-weight: 600;"),
+            ("_lbl_reflection", f"font-weight: 600; font-size: 11.5px; color: {t['text_secondary']};"),
+            ("lbl_pomo_phase", f"color: {t['info_text']}; font-weight: 700; letter-spacing: 1px;"),
+            ("lbl_pomo_link", f"color: {t['text_secondary']}; font-size: 12px;"),
+            ("lbl_pomo_clock", f"font-size: 68px; font-weight: 800; color: {t['text']};"),
+            (
+                "lbl_streak_summary",
+                f"background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 10px; "
+                f"padding: 12px; font-size: 14px; font-weight: 700; color: {t['text']};",
+            ),
+            ("_lbl_hm_title", f"font-weight: 700; color: {t['text_secondary']};"),
+            ("_lbl_appearance_card", f"font-weight: 700; color: {t['primary']}; font-size: 13.5px;"),
+            ("_lbl_rhythm_card", f"font-weight: 700; color: {t['info_text']}; font-size: 13.5px;"),
+            ("_lbl_fixed_presets", f"color: {t['text_secondary']}; font-size: 11.5px; font-weight: 600;"),
+            ("_lbl_wk_title", f"font-weight: 700; color: {t['info_text']}; font-size: 13.5px;"),
+            ("_lbl_wk_note", f"color: {t['text_muted']}; font-size: 11px;"),
+            ("_lbl_loc_card", f"font-weight: 700; color: {t['info_text']}; font-size: 13.5px;"),
+            ("lbl_current_loc", f"color: {t['text']}; font-size: 12.5px; font-weight: 600;"),
+            ("lbl_loc_status", f"color: {t['text_secondary']}; font-size: 11.5px;"),
+            ("_lbl_updates_card", f"font-weight: 700; color: {t['info_text']}; font-size: 13.5px;"),
+            ("lbl_app_version", f"color: {t['text_secondary']}; font-weight: 700; font-size: 12px;"),
+            ("lbl_update_status", f"color: {t['text_secondary']}; font-size: 12px;"),
+            ("_lbl_data_path", f"color: {t['text_secondary']}; font-size: 12px;"),
+            ("lbl_tagline", f"color: {t['text_muted']}; font-size: 11px; padding: 6px 0 2px 0;"),
+        )
+        for attr, css in style_map:
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.setStyleSheet(css)
+
+        # Propagate to child modules and bento cards
+        for attr in (
+            "update_banner",
+            "prayer_arc",
+            "day_type_bar",
+            "collision_banner",
+            "rec_banner",
+            "timeline",
+            "bento_calm_gate",
+            "bento_game_guard",
+            "bento_shorts",
+            "prelock_tab",
+            "focus_hud",
+            "guard_tab",
+            "game_guard_card",
+        ):
+            child = getattr(self, attr, None)
+            if child is not None and hasattr(child, "apply_theme"):
+                child.apply_theme(tid)
+
+        if hasattr(self, "theme_picker"):
+            self.theme_picker.set_current_theme(tid, host_theme_id=tid)
+
+        self._refresh_sidebar_footer()
+        self.update()
+        if save:
+            self._save_data()
+        return tid
+
+    def set_app_language(self, new_lang: str, save: bool = True) -> str:
+        """Switch UI language and RTL/LTR direction live without restarting."""
+        lang = set_language(new_lang)
+        self.data.setdefault("settings", {})["language"] = lang
+        if save:
+            self._save_data()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            apply_qt_layout_direction(app_inst, lang)
+        apply_qt_layout_direction(self, lang)
+        if hasattr(self, "cmb_language"):
+            self.cmb_language.blockSignals(True)
+            idx = self.cmb_language.findData(lang)
+            if idx >= 0:
+                self.cmb_language.setCurrentIndex(idx)
+            self.cmb_language.blockSignals(False)
+        self.retranslate()
+        return lang
+
+    def retranslate(self) -> None:
+        """Retranslate all live widgets, banners, sub-tabs, and bento cards."""
+        self._update_window_title()
+
+        # Sidebar nav & footer
+        for key, btn in zip(getattr(self, "_nav_keys", ()), getattr(self, "_nav_buttons", ())):
+            btn.setText(f"  {tr(key)}")
+        if hasattr(self, "btn_mini_open"):
+            self.btn_mini_open.setText(tr("mini_open_timer"))
+        if hasattr(self, "_lbl_shorts_page_hdr"):
+            self._lbl_shorts_page_hdr.setText(f"{tr('bento_shorts_title')} (Miqat Guard v{X_GUARD_EXT_VERSION})")
+
+        # Schedule page header & banners
+        mode = self.anchor_mode()
+        if hasattr(self, "_lbl_sched_title"):
+            title_key = {
+                "prayer": "sched_title",
+                "circadian": "sched_title_circadian",
+                "fixed": "sched_title_fixed",
+            }.get(mode, "sched_title")
+            self._lbl_sched_title.setText(tr(title_key))
+        if hasattr(self, "_lbl_rhythm_card"):
+            self._lbl_rhythm_card.setText(tr("card_rhythm"))
+        if hasattr(self, "_rhythm_buttons"):
+            for mid, tkey, dkey in (
+                ("prayer", "rhythm_prayer_title", "rhythm_prayer_desc"),
+                ("circadian", "rhythm_circadian_title", "rhythm_circadian_desc"),
+                ("fixed", "rhythm_fixed_title", "rhythm_fixed_desc"),
+            ):
+                if mid in self._rhythm_buttons:
+                    self._rhythm_buttons[mid].setText(f"{tr(tkey)}\n{tr(dkey)}")
+        if hasattr(self, "_lbl_fixed_presets"):
+            self._lbl_fixed_presets.setText(tr("fixed_presets_lbl"))
+        if hasattr(self, "_fixed_preset_btns"):
+            for pkey, tkey in (
+                ("early_bird", "fixed_preset_early"),
+                ("standard", "fixed_preset_standard"),
+                ("night_owl", "fixed_preset_night"),
+            ):
+                if pkey in self._fixed_preset_btns:
+                    self._fixed_preset_btns[pkey].setText(tr(tkey))
+        if hasattr(self, "_fixed_anchor_labels"):
+            for slot, akey in zip(ANCHOR_SLOTS, ANCHOR_KEYS):
+                if akey in self._fixed_anchor_labels:
+                    self._fixed_anchor_labels[akey].setText(tr_anchor(slot, "fixed"))
+        if hasattr(self, "_lbl_loc_card"):
+            loc_key = {
+                "prayer": "card_location",
+                "circadian": "card_location_solar",
+                "fixed": "card_location_fixed",
+            }.get(mode, "card_location")
+            self._lbl_loc_card.setText(tr(loc_key))
+        if hasattr(self, "lbl_tagline"):
+            self.lbl_tagline.setText(tr("brand_tagline" if mode == "prayer" else "brand_tagline_secular"))
+        if hasattr(self, "btn_presets"):
+            self.btn_presets.setText(tr("btn_presets"))
+        if hasattr(self, "btn_add_task"):
+            self.btn_add_task.setText(tr("btn_add_task"))
+        if hasattr(self, "btn_back_today"):
+            self.btn_back_today.setText(tr("btn_back_today"))
+        if hasattr(self, "_lbl_reflection"):
+            self._lbl_reflection.setText(tr("lbl_reflection"))
+        if hasattr(self, "txt_reflection"):
+            self.txt_reflection.setPlaceholderText(tr("ph_reflection"))
+
+        # Focus sub-tabs & timer
+        if hasattr(self, "focus_subtabs"):
+            self.focus_subtabs.setTabText(0, tr("tab_focus"))
+            self.focus_subtabs.setTabText(1, tr("tab_prelock"))
+            self.focus_subtabs.setTabText(2, tr("tab_streaks"))
+        if hasattr(self, "_lbl_focus_presets"):
+            self._lbl_focus_presets.setText(tr("lbl_presets"))
+        for key, b in getattr(self, "_focus_preset_buttons", ()):
+            b.setText(tr(key))
+        if hasattr(self, "btn_pomo_start"):
+            self.btn_pomo_start.setText(tr("btn_pause") if self.pomo_running else tr("btn_start"))
+        if hasattr(self, "btn_pomo_reset"):
+            self.btn_pomo_reset.setText(tr("btn_reset"))
+        if hasattr(self, "btn_pomo_skip"):
+            self.btn_pomo_skip.setText(tr("btn_skip"))
+        if hasattr(self, "chk_window_lock"):
+            self.chk_window_lock.setText(tr("chk_window_lock"))
+        if hasattr(self, "_lbl_work_dur"):
+            self._lbl_work_dur.setText(tr("lbl_work_dur"))
+        if hasattr(self, "_lbl_short_rest"):
+            self._lbl_short_rest.setText(tr("lbl_short_rest"))
+        if hasattr(self, "_lbl_long_rest"):
+            self._lbl_long_rest.setText(tr("lbl_long_rest"))
+        if hasattr(self, "_lbl_cycles"):
+            self._lbl_cycles.setText(tr("lbl_cycles"))
+        for sp in (getattr(self, "sp_work", None), getattr(self, "sp_rest", None), getattr(self, "sp_long", None)):
+            if sp is not None:
+                sp.setSuffix(tr("min_suffix"))
+        if hasattr(self, "lbl_pomo_link"):
+            if self.pomo_linked_block is None:
+                self.lbl_pomo_link.setText(tr("lbl_linked_none"))
+            else:
+                self.lbl_pomo_link.setText(tr("lbl_linked", title=self.pomo_linked_block[1]))
+
+        # Streaks tab
+        if hasattr(self, "_lbl_hm_title"):
+            self._lbl_hm_title.setText(tr("hm_title"))
+        if hasattr(self, "_lbl_activity_log"):
+            self._lbl_activity_log.setText(tr("lbl_activity_log"))
+        if hasattr(self, "txt_log_search"):
+            self.txt_log_search.setPlaceholderText(tr("ph_log_search"))
+
+        # Settings tab
+        if hasattr(self, "_lbl_appearance_card"):
+            self._lbl_appearance_card.setText(tr("card_appearance"))
+        if hasattr(self, "theme_picker"):
+            self.theme_picker.retranslate()
+        if hasattr(self, "_lbl_wk_title"):
+            self._lbl_wk_title.setText(tr("work_week_card"))
+        if hasattr(self, "_btn_wk_st"):
+            self._btn_wk_st.setText(tr("work_week_sun_thu"))
+        if hasattr(self, "_btn_wk_mf"):
+            self._btn_wk_mf.setText(tr("work_week_mon_fri"))
+        if hasattr(self, "_lbl_wk_note"):
+            self._lbl_wk_note.setText(tr("work_week_friday_note"))
+        if hasattr(self, "_btn_wk_mgr"):
+            self._btn_wk_mgr.setText(tr("btn_presets"))
+        for idx, cb in getattr(self, "work_day_checks", {}).items():
+            dname = tr_weekday(idx)
+            is_prayer = self.anchor_mode() == "prayer"
+            cb.setText(tr("wd_fri_jumuah", day=dname) if (idx == 4 and is_prayer) else dname)
+            if idx == 4:
+                cb.setToolTip(tr("work_week_friday_note") if is_prayer else "")
+        if hasattr(self, "_lbl_wk_note"):
+            self._lbl_wk_note.setText(
+                tr("work_week_friday_note" if self.anchor_mode() == "prayer" else "work_week_secular_note")
+            )
+        if hasattr(self, "chk_notif"):
+            self.chk_notif.setText(tr("chk_notif_kde"))
+        if hasattr(self, "_lbl_lead_time"):
+            self._lbl_lead_time.setText(tr("lbl_lead_time"))
+        if hasattr(self, "sp_lead"):
+            self.sp_lead.setSuffix(tr("min_before_block_suffix"))
+        if hasattr(self, "chk_rl"):
+            self.chk_rl.setText(tr("chk_rl"))
+        if hasattr(self, "chk_sound"):
+            self.chk_sound.setText(tr("chk_sound"))
+        if hasattr(self, "chk_tray"):
+            self.chk_tray.setText(tr("chk_tray"))
+        if hasattr(self, "_btn_test_notif"):
+            self._btn_test_notif.setText(tr("btn_test_notif"))
+        if hasattr(self, "_lbl_offsets_card"):
+            self._lbl_offsets_card.setText(tr("card_offsets"))
+        for name, olbl in getattr(self, "_offset_labels", {}).items():
+            olbl.setText(tr_prayer(name))
+        if hasattr(self, "_lbl_loc_card") and not getattr(self, "_loc_card_retranslated", False):
+            pass
+        if hasattr(self, "lbl_current_loc"):
+            self.lbl_current_loc.setText(self._format_location_label(self._location()))
+        if hasattr(self, "btn_autodetect_loc"):
+            self.btn_autodetect_loc.setText(tr("btn_autodetect"))
+        if hasattr(self, "txt_city_search"):
+            self.txt_city_search.setPlaceholderText(tr("ph_city_search"))
+        if hasattr(self, "btn_city_search"):
+            self.btn_city_search.setText(tr("btn_search"))
+        if hasattr(self, "_lbl_method"):
+            self._lbl_method.setText(tr("lbl_method"))
+        if hasattr(self, "_lbl_school"):
+            self._lbl_school.setText(tr("lbl_school"))
+        if hasattr(self, "_lbl_high_lat"):
+            self._lbl_high_lat.setText(tr("lbl_high_lat"))
+        if hasattr(self, "_lbl_language"):
+            self._lbl_language.setText(tr("lbl_language"))
+        if hasattr(self, "_lbl_updates_card"):
+            self._lbl_updates_card.setText(tr("card_updates"))
+        if hasattr(self, "lbl_app_version"):
+            self.lbl_app_version.setText(tr("lbl_version", version=APP_VERSION))
+        if hasattr(self, "_lbl_repo"):
+            self._lbl_repo.setText(tr("lbl_repo"))
+        if hasattr(self, "chk_auto_update"):
+            self.chk_auto_update.setText(tr("chk_auto_update_6h"))
+        if hasattr(self, "btn_check_update"):
+            self.btn_check_update.setText(tr("btn_check_update"))
+        if hasattr(self, "btn_rollback_update"):
+            self.btn_rollback_update.setText(tr("btn_rollback"))
+        if hasattr(self, "_lbl_data_path"):
+            self._lbl_data_path.setText(tr("lbl_data_file", path=DATA_FILE))
+        if hasattr(self, "_btn_exp"):
+            self._btn_exp.setText(tr("btn_export"))
+        if hasattr(self, "_btn_imp"):
+            self._btn_imp.setText(tr("btn_import"))
+        if hasattr(self, "lbl_tagline"):
+            self.lbl_tagline.setText(tr("brand_tagline" if self.anchor_mode() == "prayer" else "brand_tagline_secular"))
+
+        # Tray menu
+        if hasattr(self, "_act_tray_show"):
+            self._act_tray_show.setText(tr("tray_open"))
+        if hasattr(self, "_act_tray_timer"):
+            self._act_tray_timer.setText(tr("tray_timer"))
+        if hasattr(self, "_act_tray_quit"):
+            self._act_tray_quit.setText(tr("tray_quit"))
+
+        # Child modules
+        for attr in (
+            "update_banner",
+            "day_type_bar",
+            "rec_banner",
+            "prayer_arc",
+            "timeline",
+            "bento_calm_gate",
+            "bento_game_guard",
+            "bento_shorts",
+            "prelock_tab",
+            "focus_hud",
+            "guard_tab",
+            "game_guard_card",
+        ):
+            w = getattr(self, attr, None)
+            if w is not None and hasattr(w, "retranslate"):
+                w.retranslate()
+
+        self._render_schedule()
+        self._update_pomo_display()
+        self._render_streaks()
+        self._refresh_sidebar_footer()
+
     def _on_language_changed(self):
         new_lang = str(self.cmb_language.currentData() or "en")
         old_lang = str(self.data["settings"].get("language", "en"))
         if new_lang == old_lang:
             return
-        self.data["settings"]["language"] = new_lang
-        self._save_data()
-        set_language(new_lang)
-        app_inst = QApplication.instance()
-        if app_inst is not None:
-            apply_qt_layout_direction(app_inst, new_lang)
-        apply_qt_layout_direction(self, new_lang)
-        self._update_window_title()
-        self._render_schedule()
-
-        restart = QMessageBox.question(
-            self,
-            tr("lang_restart_title"),
-            tr("lang_restart_body"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if restart == QMessageBox.StandardButton.Yes:
-            self._prepare_clean_restart()
-            os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())])
+        self.set_app_language(new_lang, save=True)
 
     # ---------------- Updates & Rollback ----------------
 
@@ -2836,6 +3445,15 @@ class MiqatApp(QMainWindow):
         else:
             self.lbl_next.setText(tr("hero_done"))
             tray_tip = f"{city} Schedule — {tr('hero_done')}"
+        mode = self.anchor_mode()
+        for p_name in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"):
+            pt = self.today_prayers.get(p_name)
+            if pt is not None and int(pt) > now_m:
+                p_wait = max(0, (int(pt) * 60 - now_sec) // 60)
+                ph, pm = divmod(p_wait, 60)
+                p_eta = f"{ph}h {pm}m" if ph else f"{pm}m"
+                tray_tip = f"{tray_tip} | {tr_anchor(p_name, mode)} in {p_eta}"
+                break
 
         # Zero-rebuild live indicator update (only when minute changes)
         if self.selected_date == today and now_m != self._last_tick_min:
@@ -2913,7 +3531,7 @@ def main():
     app = QApplication(sys.argv)
     app.setDesktopFileName("miqat")
     app.setApplicationName(BRAND_NAME)
-    app.setStyleSheet(QSS)
+    app.setStyleSheet(build_app_qss())
     win = MiqatApp()
     if "--minimized" not in sys.argv:
         win.show()

@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Callable
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from i18n import tr
+from ui_theme import get_theme
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -36,7 +38,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 DEFAULT_GITHUB_REPO = "033A/miqat"
 
 APP_DIR = Path.home() / ".local" / "share" / "miqat"
@@ -557,51 +559,102 @@ class UpdateBanner(QFrame):
         self._lbl.setWordWrap(True)
         row.addWidget(self._lbl, 1)
 
-        self._btn_notes = QPushButton("Release Notes")
+        self._btn_notes = QPushButton(tr("btn_release_notes"))
         self._btn_notes.setFixedHeight(24)
         self._btn_notes.clicked.connect(self._on_notes)
         row.addWidget(self._btn_notes)
 
-        self._btn_install = QPushButton("Update & Restart")
+        self._btn_install = QPushButton(tr("btn_update_restart"))
         self._btn_install.setObjectName("accent")
         self._btn_install.setFixedHeight(24)
         self._btn_install.clicked.connect(self._on_install)
         row.addWidget(self._btn_install)
 
-        self._btn_dismiss = QPushButton("Dismiss")
+        self._btn_dismiss = QPushButton(tr("btn_dismiss"))
         self._btn_dismiss.setFixedHeight(24)
         self._btn_dismiss.clicked.connect(self._on_dismiss)
         row.addWidget(self._btn_dismiss)
 
+        self._mode = "idle"
+        self._last_msg = ""
+        self.apply_theme()
         self.hide()
+
+    def apply_theme(self, theme_id: str | None = None) -> None:
+        t = get_theme(theme_id)
+        self.setStyleSheet(
+            f"""
+            QFrame#updateBanner {{
+                background-color: {t["floating_bg"]};
+                border: 1px solid {t["accent_border"]};
+                border-left: 4px solid {t["primary"]};
+                border-radius: 12px;
+            }}
+            QLabel {{
+                background: transparent;
+                border: none;
+                color: {t["text"]};
+                font-size: 12.5px;
+                font-weight: 700;
+            }}
+            """
+        )
+        if self._mode == "error":
+            self._lbl.setStyleSheet(f"background: transparent; border: none; color: {t['danger_text']}; font-size: 12px; font-weight: 700;")
+        elif self._mode == "installing":
+            self._lbl.setStyleSheet(f"background: transparent; border: none; color: {t['info_text']}; font-size: 12.5px; font-weight: 700;")
+        else:
+            self._lbl.setStyleSheet(f"background: transparent; border: none; color: {t['text']}; font-size: 12.5px; font-weight: 700;")
 
     def show_release(self, release: ReleaseInfo) -> None:
         self._release = release
-        self._lbl.setStyleSheet("background: transparent; border: none; color: #e0f2fe; font-size: 12.5px; font-weight: 700;")
-        self._lbl.setText(f"🚀 Update available: v{release.version}")
+        self._mode = "release"
+        t = get_theme()
+        self._lbl.setStyleSheet(f"background: transparent; border: none; color: {t['text']}; font-size: 12.5px; font-weight: 700;")
+        self._lbl.setText(f"🚀 {tr('update_available', version=release.version)}")
         self._btn_notes.setEnabled(True)
         self._btn_install.setEnabled(True)
-        self._btn_install.setText("Update & Restart")
+        self._btn_install.setText(tr("btn_update_restart"))
         self._btn_dismiss.setEnabled(True)
         self.show()
 
     def set_installing(self, message: str) -> None:
-        self._lbl.setStyleSheet("background: transparent; border: none; color: #bae6fd; font-size: 12.5px; font-weight: 700;")
+        self._mode = "installing"
+        self._last_msg = message
+        t = get_theme()
+        self._lbl.setStyleSheet(f"background: transparent; border: none; color: {t['info_text']}; font-size: 12.5px; font-weight: 700;")
         self._lbl.setText(f"⏳ {message}")
         self._btn_notes.setEnabled(False)
         self._btn_install.setEnabled(False)
-        self._btn_install.setText("Updating...")
+        self._btn_install.setText(tr("update_btn_updating"))
         self._btn_dismiss.setEnabled(False)
         self.show()
 
     def set_error(self, message: str) -> None:
-        self._lbl.setStyleSheet("background: transparent; border: none; color: #fecaca; font-size: 12px; font-weight: 700;")
-        self._lbl.setText(f"⚠ Update failed: {message}")
+        self._mode = "error"
+        self._last_msg = message
+        t = get_theme()
+        self._lbl.setStyleSheet(f"background: transparent; border: none; color: {t['danger_text']}; font-size: 12px; font-weight: 700;")
+        self._lbl.setText(tr("update_failed_prefix", message=message))
         self._btn_notes.setEnabled(self._release is not None)
         self._btn_install.setEnabled(self._release is not None)
-        self._btn_install.setText("Retry Update")
+        self._btn_install.setText(tr("update_btn_retry"))
         self._btn_dismiss.setEnabled(True)
         self.show()
+
+    def retranslate(self) -> None:
+        self._btn_notes.setText(tr("btn_release_notes"))
+        self._btn_dismiss.setText(tr("btn_dismiss"))
+        if self._mode == "release" and self._release is not None:
+            self._lbl.setText(f"🚀 {tr('update_available', version=self._release.version)}")
+            self._btn_install.setText(tr("btn_update_restart"))
+        elif self._mode == "installing":
+            self._btn_install.setText(tr("update_btn_updating"))
+        elif self._mode == "error":
+            self._lbl.setText(tr("update_failed_prefix", message=self._last_msg))
+            self._btn_install.setText(tr("update_btn_retry"))
+        else:
+            self._btn_install.setText(tr("btn_update_restart"))
 
     def _on_notes(self) -> None:
         if self._release is not None:
