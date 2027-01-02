@@ -2034,6 +2034,7 @@ class TestGameGuard(unittest.TestCase):
         ]
         actions = gg.terminate_game_processes(
             matches,
+            is_windows=False,
             run_cmd=lambda c, **_kw: cmds.append(list(c)),
             kill_fn=lambda pid, sig: kills.append((pid, sig)),
             schedule_sigkill_fn=lambda pids, delay_ms: scheduled.append((list(pids), delay_ms)),
