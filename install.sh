@@ -20,6 +20,7 @@ MODULES=(
   "package_extension.py"
   "game_guard.py"
   "ui_theme.py"
+  "platform_utils.py"
 )
 EXECUTABLES=("miqat.py" "miqat-guard-helper.py" "package_extension.py")
 

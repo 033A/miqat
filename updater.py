@@ -28,6 +28,7 @@ from typing import Callable
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from i18n import tr
+from platform_utils import get_data_dir, is_frozen, safe_chmod
 from ui_theme import get_theme
 from PyQt6.QtWidgets import (
     QFrame,
@@ -41,7 +42,7 @@ from PyQt6.QtWidgets import (
 APP_VERSION = "2.3.0"
 DEFAULT_GITHUB_REPO = "033A/miqat"
 
-APP_DIR = Path.home() / ".local" / "share" / "miqat"
+APP_DIR = get_data_dir()
 BACKUPS_DIR = APP_DIR / "backups"
 BIN_DIR = Path.home() / ".local" / "bin"
 
@@ -60,6 +61,7 @@ MANAGED_MODULES: tuple[str, ...] = (
     "package_extension.py",
     "game_guard.py",
     "ui_theme.py",
+    "platform_utils.py",
 )
 EXECUTABLE_MODULES: frozenset[str] = frozenset({
     "miqat.py",
@@ -79,6 +81,7 @@ class ReleaseInfo:
     notes: str
     html_url: str
     download_url: str
+    windows_exe_url: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +132,7 @@ def parse_release_payload(payload: dict) -> ReleaseInfo:
     html_url = str(payload.get("html_url") or "").strip()
 
     download_url = ""
+    windows_exe_url = ""
     assets = payload.get("assets")
     if isinstance(assets, list):
         for asset in assets:
@@ -136,22 +140,72 @@ def parse_release_payload(payload: dict) -> ReleaseInfo:
                 continue
             name = str(asset.get("name") or "").lower()
             url = str(asset.get("browser_download_url") or "").strip()
-            if url and (name.endswith(".tar.gz") or name.endswith(".tgz")):
+            if not url:
+                continue
+            if not download_url and (name.endswith(".tar.gz") or name.endswith(".tgz")):
                 download_url = url
-                break
+            if not windows_exe_url and (name == "miqat.exe" or (name.startswith("miqat") and name.endswith(".exe"))):
+                windows_exe_url = url
 
     if not download_url:
         download_url = str(payload.get("tarball_url") or "").strip()
-    if not download_url:
-        raise ValueError("Release payload has no downloadable tarball URL.")
+    if not download_url and not windows_exe_url:
+        raise ValueError("Release payload has no downloadable archive URL.")
 
     return ReleaseInfo(
         version=version,
-        tag_name=tag,
+        tag_name=tag_name if (tag_name := tag) else tag,
         notes=notes,
         html_url=html_url,
         download_url=download_url,
+        windows_exe_url=windows_exe_url,
     )
+
+
+def is_frozen_app() -> bool:
+    """Return True when running as a frozen PyInstaller executable."""
+    return is_frozen()
+
+
+def download_windows_exe(
+    release: ReleaseInfo,
+    dest_dir: Path | None = None,
+    current_version: str = APP_VERSION,
+    progress_cb: Callable[[str], None] | None = None,
+    urlopen_fn: Callable[..., object] | None = None,
+) -> Path:
+    """Download the Windows release executable atomically without touching data.json."""
+    url = str(release.windows_exe_url or "").strip()
+    if not url:
+        raise ValueError("Release does not include a Miqat.exe Windows asset.")
+    out_dir = Path(dest_dir) if dest_dir is not None else (get_data_dir() / "updates")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / f"Miqat-v{release.version}.exe"
+    if progress_cb is not None:
+        progress_cb(f"Downloading Miqat-v{release.version}.exe...")
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/octet-stream",
+            "User-Agent": f"Miqat/{current_version}",
+        },
+    )
+    opener = urllib.request.urlopen if urlopen_fn is None else urlopen_fn
+    fd, tmp_name = tempfile.mkstemp(prefix=".miqat_exe_", dir=str(out_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with opener(req, timeout=60) as resp, os.fdopen(fd, "wb") as out_fh:  # type: ignore[attr-defined]
+            shutil.copyfileobj(resp, out_fh)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        os.replace(tmp_path, dest)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return dest
 
 
 def should_auto_check(settings: dict, now: datetime | None = None) -> bool:
@@ -253,7 +307,7 @@ def _atomic_write_bytes(dest: Path, data: bytes, mode: int) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, mode)
+        safe_chmod(tmp_path, mode)
         os.replace(tmp_path, dest)
     finally:
         if tmp_path.exists():
@@ -472,6 +526,7 @@ class UpdateInstaller(QThread):
         bin_dir: Path = BIN_DIR,
         backups_dir: Path = BACKUPS_DIR,
         current_version: str = APP_VERSION,
+        frozen: bool | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -479,8 +534,27 @@ class UpdateInstaller(QThread):
         self.bin_dir = Path(bin_dir)
         self.backups_dir = Path(backups_dir)
         self.current_version = current_version
+        self._frozen = is_frozen_app() if frozen is None else bool(frozen)
 
     def run(self):
+        if self._frozen:
+            try:
+                if self.release.windows_exe_url:
+                    exe_path = download_windows_exe(
+                        self.release,
+                        dest_dir=self.backups_dir.parent / "updates",
+                        current_version=self.current_version,
+                        progress_cb=self.progress.emit,
+                    )
+                    self.succeeded.emit(self.release.version, str(exe_path))
+                elif self.release.html_url:
+                    self.succeeded.emit(self.release.version, self.release.html_url)
+                else:
+                    self.failed.emit("No Windows executable asset found for this release.")
+            except Exception as exc:
+                self.failed.emit(str(exc))
+            return
+
         tmp_tar: Path | None = None
         try:
             self.progress.emit(f"Downloading v{self.release.version}...")

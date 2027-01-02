@@ -22,6 +22,7 @@ import game_guard as gg
 import i18n
 import location_prayer as lp
 import package_extension as pkg
+import platform_utils as pu
 import scheduler_engine as se
 import timeline_ui as tu
 import ui_theme as ut
@@ -589,11 +590,12 @@ class TestUpdater(unittest.TestCase):
     def test_miqat_updater_constants(self):
         self.assertEqual(upd.APP_VERSION, "2.3.0")
         self.assertEqual(upd.DEFAULT_GITHUB_REPO, "033A/miqat")
-        self.assertEqual(len(upd.MANAGED_MODULES), 14)
+        self.assertEqual(len(upd.MANAGED_MODULES), 15)
         self.assertIn("miqat.py", upd.MANAGED_MODULES)
         self.assertIn("miqat-guard-helper.py", upd.MANAGED_MODULES)
         self.assertIn("game_guard.py", upd.MANAGED_MODULES)
         self.assertIn("ui_theme.py", upd.MANAGED_MODULES)
+        self.assertIn("platform_utils.py", upd.MANAGED_MODULES)
         self.assertIn("miqat.py", upd.EXECUTABLE_MODULES)
         self.assertIn("miqat-guard-helper.py", upd.EXECUTABLE_MODULES)
         self.assertNotIn("amman-schedule.py", upd.MANAGED_MODULES)
@@ -701,12 +703,13 @@ class TestUpdater(unittest.TestCase):
             self.assertIn("2.1.0", (bin_dir / "miqat.py").read_text(encoding="utf-8"))
             self.assertIn("2.0.0", (bdir / "miqat.py").read_text(encoding="utf-8"))
 
-            mode_main = stat.S_IMODE((bin_dir / "miqat.py").stat().st_mode)
-            mode_helper = stat.S_IMODE((bin_dir / "miqat-guard-helper.py").stat().st_mode)
-            mode_engine = stat.S_IMODE((bin_dir / "scheduler_engine.py").stat().st_mode)
-            self.assertEqual(mode_main, 0o755)
-            self.assertEqual(mode_helper, 0o755)
-            self.assertEqual(mode_engine, 0o644)
+            if sys.platform != "win32":
+                mode_main = stat.S_IMODE((bin_dir / "miqat.py").stat().st_mode)
+                mode_helper = stat.S_IMODE((bin_dir / "miqat-guard-helper.py").stat().st_mode)
+                mode_engine = stat.S_IMODE((bin_dir / "scheduler_engine.py").stat().st_mode)
+                self.assertEqual(mode_main, 0o755)
+                self.assertEqual(mode_helper, 0o755)
+                self.assertEqual(mode_engine, 0o644)
             self.assertEqual(data_json.read_text(encoding="utf-8"), '{"marker": "keep-me"}')
 
             # Rollback restores v2.0.0 cleanly and preserves executable bits
@@ -714,7 +717,8 @@ class TestUpdater(unittest.TestCase):
             self.assertEqual(bname, bdir.name)
             self.assertIn("miqat.py", restored)
             self.assertIn("2.0.0", (bin_dir / "miqat.py").read_text(encoding="utf-8"))
-            self.assertEqual(stat.S_IMODE((bin_dir / "miqat.py").stat().st_mode), 0o755)
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE((bin_dir / "miqat.py").stat().st_mode), 0o755)
             self.assertEqual(data_json.read_text(encoding="utf-8"), '{"marker": "keep-me"}')
 
     def test_broken_py_aborts_install_and_blocks_traversal(self):
@@ -2097,12 +2101,13 @@ class TestBridgeShortsUsage(unittest.TestCase):
                 self.assertEqual(json.loads(raw)["error"], "invalid_json")
 
             # Valid payload sanitizes fields and triggers callback
+            today_iso = date.today().isoformat()
             st, raw = req(
                 "POST",
                 "/api/v1/shorts-usage",
                 {"Host": f"127.0.0.1:{port}", "X-Bridge-Token": token},
                 body=json.dumps({
-                    "date": "2026-12-31",
+                    "date": today_iso,
                     "youtube_shorts": 125.9,
                     "instagram_reels": True,
                     "tiktok": -10,
@@ -2115,11 +2120,13 @@ class TestBridgeShortsUsage(unittest.TestCase):
             self.assertEqual(
                 resp_json["usage"],
                 {
-                    "date": "2026-12-31",
+                    "date": today_iso,
                     "youtube_shorts": 125,
                     "instagram_reels": 0,
                     "tiktok": 0,
                     "facebook_reels": 86400,
+                    "bonusMin": 0,
+                    "blockedToday": 0,
                 },
             )
             self.assertEqual(len(received), 1)
@@ -2675,6 +2682,756 @@ class TestAnchorModes(unittest.TestCase):
                 MIQAT.X_GUARD_EXT_DIR = orig_ext_dir
                 MIQAT.DATA_FILE = orig_data
                 MIQAT.CACHE_FILE = orig_cache
+
+
+class TestContentGuardHardening(unittest.TestCase):
+    """Tests for expanded blocklist, search-query filter, custom gating, policies, watchdog, quit gate."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PyQt6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_mylust_and_footjob_blocked_and_benign_allowed(self):
+        self.assertIn("mylust.com", cb.DEFAULT_ADULT_DOMAINS)
+        self.assertIn("footjob", cb.DEFAULT_NSFW_KEYWORDS)
+
+        for target in ("mylust.com", "www.mylust.com", "https://sub.mylust.com/video/123"):
+            blocked, dom = cb.is_blocked_domain(target)
+            self.assertTrue(blocked, f"Expected domain blocked: {target}")
+            self.assertEqual(dom, "mylust.com")
+            b2, reason, matched = cb.match_blocked_url_or_query(target)
+            self.assertTrue(b2)
+            self.assertEqual(reason, "domain")
+            self.assertEqual(matched, "mylust.com")
+
+        for url in (
+            "https://www.google.com/search?q=footjob",
+            "https://duckduckgo.com/?q=foot+job+video",
+            "https://search.yahoo.com/search?p=foot%20job",
+            "https://www.bing.com/search?q=foot-job",
+            "https://x.com/search?q=footjob&src=typed_query",
+        ):
+            b, reason, matched = cb.match_blocked_url_or_query(url)
+            self.assertTrue(b, f"Expected query blocked: {url}")
+            self.assertEqual(reason, "search_query")
+            self.assertIn(matched, ("footjob", "foot job"))
+
+        for benign in (
+            "https://www.google.com/search?q=python+tutorial",
+            "https://example.com/search?p=amman+weather",
+            "https://github.com/033A/miqat",
+        ):
+            b, reason, matched = cb.match_blocked_url_or_query(benign)
+            self.assertFalse(b, f"Unexpected false positive on {benign}: {reason}/{matched}")
+
+    def test_custom_domain_and_keyword_add_instant_remove_gated(self):
+        from unittest import mock
+
+        data = {}
+        cb.ensure_guard_config(data)
+        saves = []
+        tab = cb.ContentGuardTab(data=data, on_save=lambda: saves.append(1), embed_layer3=False)
+        try:
+            # Adding domain & keyword is instant (does NOT invoke CalmGateDialog)
+            with mock.patch.object(cb, "CalmGateDialog") as gate_cls:
+                tab.txt_domain.setText("bad-custom.example")
+                tab._add_domain()
+                tab.txt_keyword.setText("customfetish")
+                tab._add_keyword()
+                gate_cls.assert_not_called()
+            self.assertIn("bad-custom.example", data["content_guard"]["custom_domains"])
+            self.assertIn("customfetish", data["content_guard"]["custom_keywords"])
+
+            # Removing domain or keyword with RESULT_KEPT_GUARD cancels and increments urges_defeated
+            tab.lst_domains.setCurrentRow(0)
+            tab.lst_keywords.setCurrentRow(0)
+            fake_keep = mock.MagicMock()
+            fake_keep.exec.return_value = cb.RESULT_KEPT_GUARD
+            with mock.patch.object(cb, "CalmGateDialog", return_value=fake_keep) as gate_cls:
+                tab._remove_domain()
+                tab._remove_keyword()
+                self.assertEqual(gate_cls.call_count, 2)
+            self.assertIn("bad-custom.example", data["content_guard"]["custom_domains"])
+            self.assertIn("customfetish", data["content_guard"]["custom_keywords"])
+            self.assertEqual(data["content_guard"]["urges_defeated"], 2)
+
+            # Removing with RESULT_UNLOCK succeeds
+            fake_unlock = mock.MagicMock()
+            fake_unlock.exec.return_value = cb.RESULT_UNLOCK
+            with mock.patch.object(cb, "CalmGateDialog", return_value=fake_unlock):
+                tab._remove_domain()
+                tab._remove_keyword()
+            self.assertNotIn("bad-custom.example", data["content_guard"]["custom_domains"])
+            self.assertNotIn("customfetish", data["content_guard"]["custom_keywords"])
+        finally:
+            tab.shutdown()
+            tab.deleteLater()
+            self.app.processEvents()
+
+    def test_managed_browser_policy_builders_and_helper_roundtrip(self):
+        edge = cb.build_edge_policy(extension_id="a" * 32)
+        self.assertIn("edge://extensions", edge["URLBlocklist"])
+        self.assertEqual(edge["ExtensionSettings"]["a" * 32]["installation_mode"], "force_installed")
+
+        chrome = cb.build_chrome_policy(extension_id="b" * 32)
+        self.assertIn("chrome://extensions", chrome["URLBlocklist"])
+        self.assertEqual(chrome["ExtensionSettings"]["b" * 32]["installation_mode"], "force_installed")
+
+        ff_lock = cb.build_firefox_policy(extension_id="miqat-guard@033a.github.io")
+        self.assertTrue(ff_lock["policies"]["BlockAboutAddons"])
+        self.assertTrue(ff_lock["policies"]["ExtensionSettings"]["miqat-guard@033a.github.io"]["locked"])
+
+        ff_force = cb.build_firefox_policy(
+            extension_id="miqat-guard@033a.github.io",
+            install_url="https://addons.mozilla.org/firefox/downloads/latest/miqat-guard/addon.xpi",
+        )
+        self.assertEqual(
+            ff_force["policies"]["ExtensionSettings"]["miqat-guard@033a.github.io"]["installation_mode"],
+            "force_installed",
+        )
+
+        # Roundtrip through helper preserving unrelated Firefox policy keys
+        import importlib.util
+
+        helper_path = BIN_DIR / "miqat-guard-helper.py"
+        spec = importlib.util.spec_from_file_location("miqat_guard_helper_test", helper_path)
+        helper_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            paths = {
+                "edge": tmp_dir / "edge" / "miqat_guard.json",
+                "chrome": tmp_dir / "chrome" / "miqat_guard.json",
+                "firefox": tmp_dir / "firefox" / "policies.json",
+            }
+            paths["firefox"].parent.mkdir(parents=True, exist_ok=True)
+            paths["firefox"].write_text(
+                json.dumps({"policies": {"DisableTelemetry": True, "ExtensionSettings": {"other@ext": {"installation_mode": "allowed"}}}}),
+                encoding="utf-8",
+            )
+            bundle = {"edge": edge, "chrome": chrome, "firefox": ff_lock}
+            written = helper_mod.apply_browser_policies(bundle, paths=paths)
+            self.assertEqual(set(written), {"edge", "chrome", "firefox"})
+            self.assertTrue(paths["edge"].is_file())
+            self.assertTrue(paths["chrome"].is_file())
+            ff_after = json.loads(paths["firefox"].read_text(encoding="utf-8"))
+            self.assertTrue(ff_after["policies"]["DisableTelemetry"])
+            self.assertIn("other@ext", ff_after["policies"]["ExtensionSettings"])
+            self.assertTrue(ff_after["policies"]["BlockAboutAddons"])
+            self.assertIn("miqat-guard@033a.github.io", ff_after["policies"]["ExtensionSettings"])
+
+            st = cb.get_browser_policy_status(
+                edge_path=paths["edge"],
+                chrome_path=paths["chrome"],
+                firefox_path=paths["firefox"],
+            )
+            self.assertTrue(st["any_active"])
+            self.assertEqual(set(st["active_browsers"]), {"Edge", "Chrome", "Firefox"})
+
+            removed = helper_mod.remove_browser_policies(paths=paths)
+            self.assertEqual(set(removed), {"edge", "chrome", "firefox"})
+            self.assertFalse(paths["edge"].exists())
+            self.assertFalse(paths["chrome"].exists())
+            ff_restored = json.loads(paths["firefox"].read_text(encoding="utf-8"))
+            self.assertTrue(ff_restored["policies"]["DisableTelemetry"])
+            self.assertNotIn("BlockAboutAddons", ff_restored["policies"])
+            self.assertNotIn("miqat-guard@033a.github.io", ff_restored["policies"]["ExtensionSettings"])
+            self.assertIn("other@ext", ff_restored["policies"]["ExtensionSettings"])
+
+    def test_watchdog_service_unit_install_and_remove(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc_path = cb.get_watchdog_service_path(home=Path(tmp))
+            unit = cb.build_watchdog_service_unit(python_exe="/usr/bin/python3", script_path="/home/u/.local/bin/miqat.py")
+            self.assertIn("Restart=always", unit)
+            self.assertIn("RestartSec=2", unit)
+            self.assertIn("/home/u/.local/bin/miqat.py", unit)
+
+            ok, _msg = cb.install_watchdog_service(service_path=svc_path, run_systemctl=False)
+            self.assertTrue(ok)
+            self.assertTrue(svc_path.is_file())
+            self.assertTrue(cb.get_watchdog_status(service_path=svc_path)["installed"])
+
+            ok_rm, _msg_rm = cb.remove_watchdog_service(service_path=svc_path, run_systemctl=False)
+            self.assertTrue(ok_rm)
+            self.assertFalse(svc_path.exists())
+            self.assertFalse(cb.get_watchdog_status(service_path=svc_path)["installed"])
+
+    def test_tamper_lock_blocks_close_and_gates_quit(self):
+        from unittest import mock
+        from PyQt6.QtGui import QCloseEvent
+
+        orig_app_dir = MIQAT.APP_DIR
+        orig_legacy = MIQAT.LEGACY_APP_DIR
+        orig_ext_dir = MIQAT.X_GUARD_EXT_DIR
+        orig_data = MIQAT.DATA_FILE
+        orig_cache = MIQAT.CACHE_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            MIQAT.APP_DIR = tmp_dir
+            MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.X_GUARD_EXT_DIR = tmp_dir / "no_ext"
+            MIQAT.DATA_FILE = tmp_dir / "data.json"
+            MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
+            MIQAT.DATA_FILE.write_text(
+                json.dumps({
+                    "days": {},
+                    "settings": {"bridge_port": 0, "notifications": False, "minimize_to_tray": False},
+                    "content_guard": {"tamper_lock_enabled": True, "calm_gate_enabled": False},
+                }),
+                encoding="utf-8",
+            )
+            win = None
+            try:
+                with (
+                    mock.patch.object(MIQAT.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(MIQAT.LocationAutoDetector, "start", lambda self: None),
+                    mock.patch.object(MIQAT.CitySearcher, "start", lambda self: None),
+                ):
+                    win = MIQAT.MiqatApp()
+                    self.assertTrue(win.is_tamper_lock_active())
+
+                    # closeEvent must ignore close and minimize to tray even with minimize_to_tray=False
+                    ev = QCloseEvent()
+                    win.closeEvent(ev)
+                    self.assertFalse(ev.isAccepted())
+
+                    # _quit_app must ALWAYS invoke 5-level CalmGateDialog even when calm_gate_enabled=False
+                    fake_keep = mock.MagicMock()
+                    fake_keep.exec.return_value = cb.RESULT_KEPT_GUARD
+                    with (
+                        mock.patch.object(cb, "CalmGateDialog", return_value=fake_keep) as gate_cls,
+                        mock.patch.object(MIQAT.QApplication, "quit") as mock_quit,
+                    ):
+                        win._quit_app()
+                        gate_cls.assert_called_once()
+                        self.assertGreaterEqual(gate_cls.call_args.kwargs.get("levels", 0), 5)
+                        mock_quit.assert_not_called()
+
+                    # _build_bridge_status exposes custom lists & tamper_lock_enabled
+                    win.data["content_guard"]["custom_domains"] = ["custom.example"]
+                    win.data["content_guard"]["custom_keywords"] = ["badterm"]
+                    snap = win._build_bridge_status()
+                    self.assertEqual(snap["guard"]["custom_domains"], ["custom.example"])
+                    self.assertEqual(snap["guard"]["custom_keywords"], ["badterm"])
+                    self.assertTrue(snap["guard"]["tamper_lock_enabled"])
+            finally:
+                if win is not None:
+                    win.stop_background_threads()
+                    win.game_guard.shutdown()
+                    win.bridge_server.stop()
+                    win.guard_tab.shutdown()
+                    win.tray.hide()
+                    win._force_quit = True
+                    win.close()
+                    win.deleteLater()
+                self.app.processEvents()
+                MIQAT.APP_DIR = orig_app_dir
+                MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.X_GUARD_EXT_DIR = orig_ext_dir
+                MIQAT.DATA_FILE = orig_data
+                MIQAT.CACHE_FILE = orig_cache
+
+    def test_extension_js_blocks_mylust_and_footjob_in_node(self):
+        import shutil
+        import subprocess
+
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        bg = cb.build_x_guard_background_js()
+        cs = cb.build_x_guard_content_js()
+        self.assertIn("mylust.com", bg)
+        self.assertIn("footjob", bg)
+        self.assertIn("footjob", cs)
+        self.assertIn("evaluateTabForContentBlock", bg)
+        self.assertIn("scanSearchQuery", cs)
+
+        # Extract pure matching helpers from background.js and test directly in Node
+        js_harness = bg.split("function enforceFocusLockOnActiveTab")[0]
+        script = (
+            "const chrome = { storage: { local: { get: () => {}, set: () => {} }, onChanged: { addListener: () => {} } }, "
+            "runtime: { getURL: (p) => 'chrome-extension://id/' + p, onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} }, onMessage: { addListener: () => {} }, onUpdateAvailable: { addListener: () => {} } }, "
+            "alarms: { create: () => {}, onAlarm: { addListener: () => {} } }, "
+            "tabs: { update: () => {}, onUpdated: { addListener: () => {} }, onActivated: { addListener: () => {} }, onRemoved: { addListener: () => {} } } };\n"
+            + js_harness
+            + "\nconst r1 = matchBlockedUrlOrQuery('https://www.mylust.com/videos/1', [], []);\n"
+            + "const r2 = matchBlockedUrlOrQuery('https://www.google.com/search?q=footjob', [], []);\n"
+            + "const r3 = matchBlockedUrlOrQuery('https://duckduckgo.com/?q=foot+job', [], []);\n"
+            + "const r4 = matchBlockedUrlOrQuery('https://example.com/search?q=python+docs', [], []);\n"
+            + "const r5 = matchBlockedUrlOrQuery('https://custom-site.test/home', ['custom-site.test'], []);\n"
+            + "console.log(JSON.stringify({ r1, r2, r3, r4, r5 }));\n"
+        )
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["r1"]["reason"], "domain")
+        self.assertEqual(out["r1"]["value"], "mylust.com")
+        self.assertEqual(out["r2"]["reason"], "search_query")
+        self.assertEqual(out["r2"]["value"], "footjob")
+        self.assertEqual(out["r3"]["reason"], "search_query")
+        self.assertIsNone(out["r4"])
+        self.assertEqual(out["r5"]["reason"], "domain")
+        self.assertEqual(out["r5"]["value"], "custom-site.test")
+
+
+class TestShortsDailyRollover(unittest.TestCase):
+    """Verify midnight local-date rollover across bridge, desktop app, bento UI, and extension JS."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PyQt6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_bridge_resets_stale_yesterday_shorts_payload(self):
+        import http.client
+        from datetime import timedelta
+
+        today_iso = date.today().isoformat()
+        yesterday_iso = (date.today() - timedelta(days=1)).isoformat()
+        token = "c" * 32
+        received: list[dict] = []
+
+        srv = bs.LocalBridgeServer(
+            token=token,
+            status_provider=lambda: {"app_version": upd.APP_VERSION},
+            port=0,
+            on_shorts_usage=lambda p: (received.append(dict(p)) or dict(p)),
+        )
+        self.assertTrue(srv.start(), f"Bridge failed to start: {srv.last_error}")
+        try:
+            port = srv.bound_port
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request(
+                "POST",
+                "/api/v1/shorts-usage",
+                body=json.dumps({
+                    "date": yesterday_iso,
+                    "youtube_shorts": 450,
+                    "instagram_reels": 300,
+                    "tiktok": 120,
+                    "facebook_reels": 900,
+                    "bonusMin": 10,
+                    "blockedToday": 7,
+                }),
+                headers={"Host": f"127.0.0.1:{port}", "X-Bridge-Token": token},
+            )
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            payload = json.loads(raw)
+            self.assertEqual(
+                payload["usage"],
+                {
+                    "date": today_iso,
+                    "youtube_shorts": 0,
+                    "instagram_reels": 0,
+                    "tiktok": 0,
+                    "facebook_reels": 0,
+                    "bonusMin": 0,
+                    "blockedToday": 0,
+                },
+            )
+            self.assertEqual(received[0], payload["usage"])
+        finally:
+            srv.stop()
+
+    def test_miqat_load_status_tick_and_bento_reset_stale_shorts_usage(self):
+        from datetime import timedelta
+        from unittest import mock
+
+        today_iso = date.today().isoformat()
+        yesterday_iso = (date.today() - timedelta(days=1)).isoformat()
+        stale = {
+            "date": yesterday_iso,
+            "youtube_shorts": 500,
+            "instagram_reels": 400,
+            "tiktok": 300,
+            "facebook_reels": 900,
+            "bonusMin": 10,
+            "blockedToday": 5,
+        }
+        expected_fresh = {
+            "date": today_iso,
+            "youtube_shorts": 0,
+            "instagram_reels": 0,
+            "tiktok": 0,
+            "facebook_reels": 0,
+            "bonusMin": 0,
+            "blockedToday": 0,
+        }
+
+        orig_app_dir = MIQAT.APP_DIR
+        orig_legacy = MIQAT.LEGACY_APP_DIR
+        orig_ext_dir = MIQAT.X_GUARD_EXT_DIR
+        orig_data = MIQAT.DATA_FILE
+        orig_cache = MIQAT.CACHE_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            MIQAT.APP_DIR = tmp_dir
+            MIQAT.LEGACY_APP_DIR = tmp_dir / "no_legacy"
+            MIQAT.X_GUARD_EXT_DIR = tmp_dir / "no_ext"
+            MIQAT.DATA_FILE = tmp_dir / "data.json"
+            MIQAT.CACHE_FILE = tmp_dir / "prayer_cache.json"
+            MIQAT.DATA_FILE.write_text(
+                json.dumps({
+                    "days": {},
+                    "settings": {"bridge_port": 0, "notifications": False},
+                    "content_guard": {"shorts_usage_today": dict(stale)},
+                }),
+                encoding="utf-8",
+            )
+            win = None
+            try:
+                with (
+                    mock.patch.object(MIQAT.GlobalPrayerFetcher, "start", lambda self: None),
+                    mock.patch.object(MIQAT.UpdateChecker, "start", lambda self: None),
+                    mock.patch.object(MIQAT.LocationAutoDetector, "start", lambda self: None),
+                    mock.patch.object(MIQAT.CitySearcher, "start", lambda self: None),
+                ):
+                    win = MIQAT.MiqatApp()
+                    # _load_data reset yesterday's shorts_usage_today immediately
+                    self.assertEqual(win.data["content_guard"]["shorts_usage_today"], expected_fresh)
+
+                    # Re-inject stale usage and verify _build_bridge_status resets it
+                    win.data["content_guard"]["shorts_usage_today"] = dict(stale)
+                    win._build_bridge_status()
+                    self.assertEqual(win.data["content_guard"]["shorts_usage_today"], expected_fresh)
+
+                    # Re-inject stale usage and verify _on_tick resets and saves it
+                    win.data["content_guard"]["shorts_usage_today"] = dict(stale)
+                    win._on_tick()
+                    self.assertEqual(win.data["content_guard"]["shorts_usage_today"], expected_fresh)
+                    disk = json.loads(MIQAT.DATA_FILE.read_text(encoding="utf-8"))
+                    self.assertEqual(disk["content_guard"]["shorts_usage_today"], expected_fresh)
+
+                    # Stale bridge callback cannot overwrite today with yesterday's counts
+                    stored = win._record_shorts_usage_from_bridge(dict(stale))
+                    self.assertEqual(stored, expected_fresh)
+                    self.assertEqual(win.data["content_guard"]["shorts_usage_today"], expected_fresh)
+
+                    # Bento card defensively renders 00:00 if handed a stale dict
+                    win.bento_shorts.update_state(dict(stale), bridge_running=True, bridge_port=48731)
+                    for lbl in win.bento_shorts._plat_labels.values():
+                        self.assertEqual(lbl.text(), "00:00")
+            finally:
+                if win is not None:
+                    win.stop_background_threads()
+                    win.game_guard.shutdown()
+                    win.bridge_server.stop()
+                    win.guard_tab.shutdown()
+                    win.tray.hide()
+                    win._force_quit = True
+                    win.close()
+                    win.deleteLater()
+                self.app.processEvents()
+                MIQAT.APP_DIR = orig_app_dir
+                MIQAT.LEGACY_APP_DIR = orig_legacy
+                MIQAT.X_GUARD_EXT_DIR = orig_ext_dir
+                MIQAT.DATA_FILE = orig_data
+                MIQAT.CACHE_FILE = orig_cache
+
+    def test_extension_js_rollover_helpers_in_node(self):
+        import re
+        import shutil
+        import subprocess
+
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+
+        bg = cb.build_x_guard_background_js()
+        sr = cb.build_x_guard_shorts_regulator_js()
+        pop = cb.build_x_guard_popup_js()
+
+        def _extract_js_fn(src: str, name: str) -> str:
+            idx = src.find(f"function {name}(")
+            self.assertGreaterEqual(idx, 0, f"Missing function {name}")
+            brace_start = src.find("{", idx)
+            depth = 0
+            for pos in range(brace_start, len(src)):
+                if src[pos] == "{":
+                    depth += 1
+                elif src[pos] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[idx : pos + 1]
+            self.fail(f"Unclosed braces for function {name}")
+
+        self.assertIn("shorts_daily_rollover", bg)
+        for name, src in (("background.js", bg), ("shorts_regulator.js", sr), ("popup.js", pop)):
+            self.assertNotIn("toISOString", src, f"{name} must not use toISOString for daily keys")
+            self.assertIn("function getLocalDateKey()", src, f"{name} missing getLocalDateKey")
+            self.assertIn("function normalizeUsageForToday(", src, f"{name} missing normalizeUsageForToday")
+
+            fn_key = _extract_js_fn(src, "getLocalDateKey")
+            fn_norm = _extract_js_fn(src, "normalizeUsageForToday")
+
+            probe = (
+                fn_key
+                + "\n"
+                + fn_norm
+                + "\nconst today = getLocalDateKey();\n"
+                + 'const stale = normalizeUsageForToday({ date: "2020-01-01", youtube_shorts: 100, instagram_reels: 200, tiktok: 300, facebook_reels: 900, bonusMin: 10, blockedToday: 5 });\n'
+                + "const fresh = normalizeUsageForToday({ date: today, facebook_reels: 42, bonusMin: 5, blockedToday: 3 });\n"
+                + "console.log(JSON.stringify({ today, stale, fresh }));\n"
+            )
+            proc = subprocess.run(["node", "-e", probe], capture_output=True, text=True, check=True)
+            out = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(
+                out["stale"],
+                {
+                    "date": out["today"],
+                    "youtube_shorts": 0,
+                    "instagram_reels": 0,
+                    "tiktok": 0,
+                    "facebook_reels": 0,
+                    "bonusMin": 0,
+                    "blockedToday": 0,
+                },
+                f"Stale rollover failed in {name}",
+            )
+            self.assertEqual(out["fresh"]["date"], out["today"])
+            self.assertEqual(out["fresh"]["facebook_reels"], 42)
+            self.assertEqual(out["fresh"]["bonusMin"], 5)
+            self.assertEqual(out["fresh"]["blockedToday"], 3)
+
+
+class TestTabOnlyBlocking(unittest.TestCase):
+    """Verify offending tab closes safely without ever killing browser windows/processes."""
+
+    def test_close_blocked_tab_safely_in_node(self):
+        import shutil
+        import subprocess
+
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+
+        bg = cb.build_x_guard_background_js()
+        self.assertIn("CLOSE_THIS_TAB", bg)
+        self.assertIn("SHORTS_REDIRECT", bg)
+        self.assertIn('"close_tab"', bg)
+        self.assertIn("recordContentBlockStats", bg)
+
+        pop_html = cb.build_x_guard_popup_html()
+        pop_js = cb.build_x_guard_popup_js()
+        self.assertIn('id="blockActionSelect"', pop_html)
+        self.assertIn('value="close_tab"', pop_html)
+        self.assertIn('value="calm_gate"', pop_html)
+        self.assertIn("blockActionSelect", pop_js)
+
+        def _extract_js_fn(src: str, name: str) -> str:
+            idx = src.find(f"function {name}(")
+            self.assertGreaterEqual(idx, 0, f"Missing function {name}")
+            brace_start = src.find("{", idx)
+            depth = 0
+            for pos in range(brace_start, len(src)):
+                if src[pos] == "{":
+                    depth += 1
+                elif src[pos] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[idx : pos + 1]
+            self.fail(f"Unclosed braces for function {name}")
+
+        fn_close = _extract_js_fn(bg, "closeBlockedTabSafely")
+        probe = (
+            "function runScenario(tabsList) {\n"
+            "  const removed = [];\n"
+            "  const updated = [];\n"
+            "  const chrome = {\n"
+            "    runtime: { lastError: null, getURL: (p) => 'chrome-extension://id/' + p },\n"
+            "    tabs: {\n"
+            "      query: (_q, cb) => cb(tabsList),\n"
+            "      remove: (id) => { removed.push(id); return Promise.resolve(); },\n"
+            "      update: (id, props) => { updated.push({ id, props }); },\n"
+            "    },\n"
+            "  };\n"
+            + fn_close
+            + "\n  closeBlockedTabSafely(42, 10, 'chrome-extension://id/calm_gate.html');\n"
+            "  return { removed, updated };\n"
+            "}\n"
+            "console.log(JSON.stringify({\n"
+            "  multi: runScenario([{ id: 1 }, { id: 42 }, { id: 99 }]),\n"
+            "  single: runScenario([{ id: 42 }]),\n"
+            "}));\n"
+        )
+        proc = subprocess.run(["node", "-e", probe], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["multi"]["removed"], [42])
+        self.assertEqual(out["multi"]["updated"], [])
+        self.assertEqual(out["single"]["removed"], [])
+        self.assertEqual(out["single"]["updated"][0]["id"], 42)
+        self.assertIn("calm_gate.html", out["single"]["updated"][0]["props"]["url"])
+
+    def test_desktop_guards_never_kill_or_close_browser_windows(self):
+        guard = cb.KWinContentGuard()
+        for act in ("close", "minimize"):
+            js = guard._build_js(["pornhub", "footjob"], action=act)
+            self.assertNotIn("closeWindow", js, f"KWinContentGuard({act}) must never call closeWindow")
+            self.assertNotIn("pkill", js)
+            self.assertNotIn("SIGKILL", js)
+
+        for proc in ("msedge", "microsoft-edge", "chrome", "google-chrome", "chromium", "firefox", "brave"):
+            self.assertTrue(cb.is_browser_process(proc), f"Expected browser detected: {proc}")
+            self.assertTrue(fl.is_browser_window_class(proc), f"Expected focus_lock browser detected: {proc}")
+
+        fl_src = (BIN_DIR / "focus_lock.py").read_text(encoding="utf-8")
+        self.assertNotIn("closeWindow", fl_src)
+        self.assertNotIn("pkill", fl_src)
+
+
+class TestWindowsCrossPlatformSupport(unittest.TestCase):
+    """Windows-mocked unit tests runnable on both Linux and windows-latest CI."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PyQt6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_platform_paths_and_subprocess_kwargs(self):
+        win_data = pu.get_data_dir(
+            platform_override="win32",
+            env={"APPDATA": r"C:\Users\Ali\AppData\Roaming"},
+        )
+        self.assertEqual(str(win_data).replace("\\", "/"), "C:/Users/Ali/AppData/Roaming/Miqat")
+
+        linux_data = pu.get_data_dir(platform_override="linux", home=Path("/home/ali"))
+        self.assertEqual(linux_data, Path("/home/ali/.local/share/miqat"))
+
+        win_hosts = pu.get_hosts_path(platform_override="win32", env={"SystemRoot": r"C:\Windows"})
+        self.assertEqual(
+            str(win_hosts).replace("\\", "/"),
+            "C:/Windows/System32/drivers/etc/hosts",
+        )
+        self.assertEqual(pu.get_hosts_path(platform_override="linux"), Path("/etc/hosts"))
+
+        win_kw = pu.get_subprocess_kwargs(platform_override="win32")
+        self.assertIn("creationflags", win_kw)
+        self.assertEqual(pu.get_subprocess_kwargs(platform_override="linux"), {})
+
+        auto_cmd = pu.get_autostart_command(
+            frozen=True,
+            executable=r"C:\Apps\Miqat.exe",
+            platform_override="win32",
+        )
+        self.assertIn("Miqat.exe", auto_cmd)
+        self.assertIn("--minimized", auto_cmd)
+
+    def test_windows_game_guard_tasklist_csv_and_taskkill(self):
+        cfg = {}
+        gg.ensure_game_guard_config(cfg)
+        cfg["game_guard"]["custom_keywords"] = ["rocketleague"]
+
+        sample_csv = (
+            '"steam.exe","4120","Console","1","45,120 K"\n'
+            '"EpicGamesLauncher.exe","5100","Console","1","82,000 K"\n'
+            '"RocketLeague.exe","6200","Console","1","900,000 K"\n'
+            '"msedge.exe","1234","Console","1","120,000 K"\n'
+            '"chrome.exe","2345","Console","1","110,000 K"\n'
+            '"firefox.exe","3456","Console","1","90,000 K"\n'
+            '"code.exe","4567","Console","1","200,000 K"\n'
+            '"Miqat.exe","5678","Console","1","55,000 K"\n'
+        )
+        matches = gg.parse_tasklist_csv(sample_csv, cfg["game_guard"], self_pid=9999)
+        found_names = {m["comm"].lower() for m in matches}
+        self.assertEqual(found_names, {"steam.exe", "epicgameslauncher.exe", "rocketleague.exe"})
+
+        cmds: list[list[str]] = []
+        actions = gg.terminate_game_processes(
+            matches,
+            is_windows=True,
+            run_cmd=lambda c, **_kw: cmds.append(list(c)),
+        )
+        self.assertIn(["taskkill", "/F", "/IM", "steam.exe"], cmds)
+        self.assertIn(["taskkill", "/F", "/IM", "EpicGamesLauncher.exe"], cmds)
+        self.assertIn(["taskkill", "/F", "/IM", "RocketLeague.exe"], cmds)
+        self.assertEqual(len(actions), 3)
+
+    def test_windows_hosts_registry_policies_and_watchdog_builders(self):
+        hosts_ps1 = cb.build_windows_hosts_script(
+            "apply",
+            domains_file=Path(r"C:\Temp\domains.txt"),
+            hosts_path=Path(r"C:\Windows\System32\drivers\etc\hosts"),
+        )
+        self.assertIn(cb.HOSTS_START_MARKER, hosts_ps1)
+        self.assertIn("ipconfig /flushdns", hosts_ps1)
+
+        bundle = {
+            "edge": cb.build_edge_policy(extension_id="a" * 32),
+            "chrome": cb.build_chrome_policy(extension_id="b" * 32),
+            "firefox": cb.build_firefox_policy(),
+        }
+        reg_cmds = cb.build_windows_registry_policy_commands(bundle, remove=False)
+        self.assertTrue(any(cb.WIN_EDGE_POLICY_KEY in c and "ExtensionSettings" in c for c in reg_cmds))
+        self.assertTrue(any(cb.WIN_CHROME_POLICY_KEY in c and "ExtensionSettings" in c for c in reg_cmds))
+        self.assertTrue(any(c[2].endswith(r"\URLBlocklist") and "edge://extensions" in c for c in reg_cmds))
+        for c in reg_cmds:
+            if "ExtensionSettings" in c:
+                val = c[c.index("/d") + 1]
+                self.assertNotIn("\n", val)
+                self.assertIsInstance(json.loads(val), dict)
+
+        rm_cmds = cb.build_windows_registry_policy_commands(None, remove=True)
+        self.assertTrue(any(c[:3] == ["reg", "delete", cb.WIN_EDGE_POLICY_KEY] for c in rm_cmds))
+
+        pol_ps1 = cb.build_windows_policy_ps1(bundle, remove=False)
+        self.assertIn("policies.json", pol_ps1)
+
+        wd_add = pu.build_windows_watchdog_commands(True, command=r'"C:\Apps\Miqat.exe" --minimized')
+        wd_del = pu.build_windows_watchdog_commands(False)
+        self.assertEqual(wd_add[0][0], "schtasks")
+        self.assertIn("/Create", wd_add[0])
+        self.assertIn("/Delete", wd_del[0])
+
+    def test_updater_windows_exe_asset_and_frozen_mode(self):
+        import io
+
+        rel = upd.parse_release_payload({
+            "tag_name": "v2.4.0",
+            "body": "Windows exe release",
+            "html_url": "https://github.com/033A/miqat/releases/tag/v2.4.0",
+            "tarball_url": "https://api.github.com/repos/033A/miqat/tarball/v2.4.0",
+            "assets": [
+                {
+                    "name": "Miqat.exe",
+                    "browser_download_url": "https://github.com/033A/miqat/releases/download/v2.4.0/Miqat.exe",
+                }
+            ],
+        })
+        self.assertTrue(rel.windows_exe_url.endswith("/Miqat.exe"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            data_file = tmp_dir / "data.json"
+            data_file.write_text('{"keep": true}', encoding="utf-8")
+
+            class _FakeResp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            exe_path = upd.download_windows_exe(
+                rel,
+                dest_dir=tmp_dir / "updates",
+                urlopen_fn=lambda _req, timeout=60: _FakeResp(b"MZfake-exe-bytes"),
+            )
+            self.assertTrue(exe_path.is_file())
+            self.assertEqual(exe_path.read_bytes(), b"MZfake-exe-bytes")
+            self.assertEqual(json.loads(data_file.read_text(encoding="utf-8")), {"keep": True})
+
+    def test_export_app_icon_ico_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = ut.export_app_icon_ico(Path(tmp) / "miqat.ico")
+            self.assertTrue(out.is_file())
+            raw = out.read_bytes()
+            self.assertGreater(len(raw), 100)
+            self.assertEqual(raw[:4], b"\x00\x00\x01\x00")
 
 
 if __name__ == "__main__":

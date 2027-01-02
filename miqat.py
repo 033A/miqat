@@ -15,6 +15,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, QThread, QTime, QTimer, pyqtSignal, pyqtSlot
 from bridge_server import DEFAULT_BRIDGE_PORT, LocalBridgeServer, ensure_bridge_config
+from platform_utils import IS_WINDOWS, get_data_dir, is_frozen, play_wav_async
 from content_blocker import (
     ContentGuardTab,
     X_GUARD_EXT_DIR,
@@ -22,6 +23,7 @@ from content_blocker import (
     ensure_guard_config,
     install_x_guard_extension,
     is_strict_locked,
+    normalize_shorts_usage_for_today,
 )
 from game_guard import (
     GameGuardCard,
@@ -151,7 +153,8 @@ from updater import (
     rollback_last_update,
     should_auto_check,
 )
-from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtCore import QUrl
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -185,7 +188,7 @@ BRAND_SLUG = "miqat"
 BRAND_TAGLINE = "Free Forever · Open Source · Prayer-Anchored Focus & Content Guard"
 GITHUB_REPO = "033A/miqat"
 
-APP_DIR = Path.home() / ".local" / "share" / "miqat"
+APP_DIR = get_data_dir()
 LEGACY_APP_DIR = Path.home() / ".local" / "share" / "amman-schedule"
 DATA_FILE = APP_DIR / "data.json"
 CACHE_FILE = APP_DIR / "prayer_cache.json"
@@ -292,16 +295,15 @@ def _write_chime(path: Path, notes: list[tuple[float, float]]):
 
 
 def play_chime(kind: str = "work"):
-    path = str(WORK_CHIME if kind == "work" else REST_CHIME)
-    for player in (["pw-play", path], ["paplay", path], ["aplay", "-q", path]):
-        try:
-            subprocess.Popen(player, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-        except FileNotFoundError:
-            continue
+    path = WORK_CHIME if kind == "work" else REST_CHIME
+    play_wav_async(path)
 
 
 def send_desktop_notification(title: str, body: str, urgency: str = "normal", tray=None):
+    if IS_WINDOWS:
+        if tray:
+            tray.showMessage(title, body, QSystemTrayIcon.MessageIcon.Information, 6000)
+        return
     try:
         subprocess.Popen(
             ["notify-send", "-a", "Miqat", "-u", urgency, title, body],
@@ -565,6 +567,11 @@ class MiqatApp(QMainWindow):
                     d["settings"].setdefault(k, v if not isinstance(v, dict) else dict(v))
                 if d["settings"].get("update_repo") == "033A/amman-schedule":
                     d["settings"]["update_repo"] = DEFAULT_GITHUB_REPO
+                cg = d.get("content_guard")
+                if isinstance(cg, dict):
+                    clean_u, was_reset = normalize_shorts_usage_for_today(cg.get("shorts_usage_today"))
+                    if was_reset or cg.get("shorts_usage_today") != clean_u:
+                        cg["shorts_usage_today"] = clean_u
                 return d
             except Exception:
                 pass
@@ -957,7 +964,7 @@ class MiqatApp(QMainWindow):
             port = int(self.data.get("settings", {}).get("bridge_port", DEFAULT_BRIDGE_PORT) or DEFAULT_BRIDGE_PORT)
             bound = int(self.bridge_server.bound_port or port) if self.bridge_server.is_running else port
             self.bento_shorts.update_state(
-                cfg.get("shorts_usage_today", {}),
+                self._ensure_today_shorts_usage(),
                 bridge_running=bool(self.bridge_server.is_running),
                 bridge_port=bound,
             )
@@ -1765,12 +1772,25 @@ class MiqatApp(QMainWindow):
         self._force_quit = True
         self.tray.hide()
 
+    def is_tamper_lock_active(self) -> bool:
+        """Return True when browser tamper lock or strict cooldown lock is active."""
+        cfg = self.data.get("content_guard") or {}
+        if bool(cfg.get("tamper_lock_enabled", False)):
+            return True
+        locked, _rem = is_strict_locked(cfg)
+        return bool(locked)
+
     def _quit_app(self):
+        if not self._force_quit and self.is_tamper_lock_active():
+            if hasattr(self, "guard_tab") and not self.guard_tab.confirm_tamper_unlock("quit Miqat"):
+                return
         self._prepare_clean_restart()
         QApplication.quit()
 
     def closeEvent(self, event):
-        if not self._force_quit and self.data["settings"].get("minimize_to_tray", True):
+        if not self._force_quit and (
+            self.data["settings"].get("minimize_to_tray", True) or self.is_tamper_lock_active()
+        ):
             event.ignore()
             self.hide()
             if not self._tray_hint_shown:
@@ -2316,6 +2336,7 @@ class MiqatApp(QMainWindow):
                     prayer_curfew_active = True
                     break
 
+        self._ensure_today_shorts_usage(save_if_reset=False)
         return {
             "app_version": APP_VERSION,
             "extension_version": X_GUARD_EXT_VERSION,
@@ -2342,6 +2363,10 @@ class MiqatApp(QMainWindow):
                 "strict_until_epoch": until_epoch,
                 "calm_levels": int(cfg.get("calm_gate_levels", 5)),
                 "urges_defeated": int(cfg.get("urges_defeated", 0)),
+                "custom_domains": list(cfg.get("custom_domains") or []),
+                "custom_keywords": list(cfg.get("custom_keywords") or []),
+                "tamper_lock_enabled": bool(cfg.get("tamper_lock_enabled", False)),
+                "browser_tab_only": True,
             },
         }
 
@@ -2352,17 +2377,33 @@ class MiqatApp(QMainWindow):
             "focus_lock_active": bool(self.focus_lock.is_locked),
         }
 
+    def _ensure_today_shorts_usage(self, save_if_reset: bool = False) -> dict:
+        """Reset shorts_usage_today to zeros if its date does not match local today."""
+        cfg = self.data.setdefault("content_guard", {})
+        clean, was_reset = normalize_shorts_usage_for_today(cfg.get("shorts_usage_today"))
+        if was_reset or cfg.get("shorts_usage_today") != clean:
+            cfg["shorts_usage_today"] = clean
+            if save_if_reset:
+                self._save_data()
+            if was_reset:
+                if hasattr(self, "guard_tab"):
+                    self.guard_tab.update_shorts_usage(clean)
+                if hasattr(self, "bento_shorts"):
+                    port = int(self.data.get("settings", {}).get("bridge_port", DEFAULT_BRIDGE_PORT) or DEFAULT_BRIDGE_PORT)
+                    bound = int(self.bridge_server.bound_port or port) if self.bridge_server.is_running else port
+                    self.bento_shorts.update_state(
+                        clean,
+                        bridge_running=bool(self.bridge_server.is_running),
+                        bridge_port=bound,
+                    )
+        return dict(clean)
+
     def _record_shorts_usage_from_bridge(self, usage: dict) -> dict:
-        """Persist sanitized short-form video watch seconds thread-safely."""
+        """Persist sanitized short-form video watch seconds thread-safely (rejecting stale dates)."""
         with self._bridge_lock:
             cfg = self.data.setdefault("content_guard", {})
-            stored = {
-                "date": str(usage.get("date") or date.today().isoformat()),
-                "youtube_shorts": max(0, int(usage.get("youtube_shorts", 0) or 0)),
-                "instagram_reels": max(0, int(usage.get("instagram_reels", 0) or 0)),
-                "tiktok": max(0, int(usage.get("tiktok", 0) or 0)),
-                "facebook_reels": max(0, int(usage.get("facebook_reels", 0) or 0)),
-            }
+            today_str = date.today().isoformat()
+            stored, _was_reset = normalize_shorts_usage_for_today(usage, today_str=today_str)
             cfg["shorts_usage_today"] = stored
             return dict(stored)
 
@@ -3295,6 +3336,24 @@ class MiqatApp(QMainWindow):
 
     def _on_update_installed(self, version: str, backup_path: str):
         self._save_data()
+        if is_frozen():
+            self.btn_check_update.setEnabled(True)
+            self.btn_rollback_update.setEnabled(False)
+            if backup_path.startswith("http"):
+                self.lbl_update_status.setText(f"Update v{version} ready on GitHub Releases.")
+                QDesktopServices.openUrl(QUrl(backup_path))
+                return
+            exe_path = Path(backup_path)
+            self.lbl_update_status.setStyleSheet("color: #10b981; font-size: 12px;")
+            self.lbl_update_status.setText(f"Downloaded Miqat v{version} to {exe_path}")
+            QMessageBox.information(
+                self,
+                f"Update Downloaded — v{version}",
+                f"Miqat v{version} was downloaded to:\n{exe_path}\n\nClose Miqat and run the new executable to finish updating. Your data.json will not be touched.",
+            )
+            if exe_path.parent.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(exe_path.parent)))
+            return
         self.btn_rollback_update.setEnabled(has_backup())
         self._prepare_clean_restart()
         os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())])
@@ -3404,6 +3463,10 @@ class MiqatApp(QMainWindow):
     def _on_tick(self):
         now = datetime.now()
         today = date.today()
+        cfg = self.data.get("content_guard") or {}
+        cur_shorts = cfg.get("shorts_usage_today")
+        if not isinstance(cur_shorts, dict) or cur_shorts.get("date") != today.isoformat():
+            self._ensure_today_shorts_usage(save_if_reset=True)
         if not self.today_blocks or (now.hour == 0 and now.minute == 0 and now.second < 2):
             if clear_stale_today_override(self.data, today):
                 self._save_data()
@@ -3524,12 +3587,14 @@ AmmanScheduleApp = MiqatApp
 
 
 def main():
-    try:
-        export_app_icon_svg()
-    except OSError:
-        pass
+    if not IS_WINDOWS:
+        try:
+            export_app_icon_svg()
+        except OSError:
+            pass
     app = QApplication(sys.argv)
-    app.setDesktopFileName("miqat")
+    if not IS_WINDOWS:
+        app.setDesktopFileName("miqat")
     app.setApplicationName(BRAND_NAME)
     app.setStyleSheet(build_app_qss())
     win = MiqatApp()

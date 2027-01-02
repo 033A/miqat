@@ -6,11 +6,13 @@ Pure PyQt6 + Python stdlib (zero external image or font dependencies).
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QByteArray, QRectF, Qt
-from PyQt6.QtGui import QIcon, QPainter, QPixmap
+from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt
+from PyQt6.QtGui import QIcon, QImage, QPainter, QPixmap
+from platform_utils import IS_WINDOWS, get_data_dir
 
 try:
     from PyQt6.QtSvg import QSvgRenderer  # type: ignore[import-not-found]
@@ -625,14 +627,61 @@ def create_miqat_app_icon(theme_id: str | None = None) -> QIcon:
 
 
 def export_app_icon_svg(target_path: Path | None = None) -> Path:
-    """Write the scalable Miqat SVG app icon to hicolor icons dir (or target_path)."""
-    out = (
-        Path(target_path)
-        if target_path is not None
-        else Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "miqat.svg"
-    )
+    """Write the scalable Miqat SVG app icon to hicolor icons dir (or data dir on Windows)."""
+    if target_path is not None:
+        out = Path(target_path)
+    elif IS_WINDOWS:
+        out = get_data_dir() / "miqat.svg"
+    else:
+        out = Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "miqat.svg"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(MIQAT_APP_ICON_SVG, encoding="utf-8")
+    return out
+
+
+def export_app_icon_ico(
+    target_path: Path | str,
+    sizes: tuple[int, ...] = (16, 32, 48, 64, 128, 256),
+    theme_id: str | None = None,
+) -> Path:
+    """Generate a multi-resolution PNG-in-ICO Windows icon from the inline SVG emblem.
+
+    Uses only PyQt6 and Python stdlib (zero Pillow dependency).
+    """
+    out = Path(target_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    svg = build_app_icon_svg(theme_id)
+    png_blobs: list[tuple[int, bytes]] = []
+    for sz in sizes:
+        img = QImage(sz, sz, QImage.Format.Format_ARGB32)
+        img.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if QSvgRenderer is not None:
+            renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+            if renderer.isValid():
+                renderer.render(painter, QRectF(0, 0, sz, sz))
+        painter.end()
+        buf = QByteArray()
+        qbuf = QBuffer(buf)
+        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(qbuf, "PNG")
+        qbuf.close()
+        png_blobs.append((sz, bytes(buf)))
+
+    # ICO header: reserved(2), type=1(2), count(2)
+    header = struct.pack("<HHH", 0, 1, len(png_blobs))
+    entries = bytearray()
+    payload = bytearray()
+    offset = 6 + 16 * len(png_blobs)
+    for sz, blob in png_blobs:
+        dim = 0 if sz >= 256 else sz
+        entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(blob), offset)
+        payload += blob
+        offset += len(blob)
+
+    out.write_bytes(header + bytes(entries) + bytes(payload))
     return out
 
 

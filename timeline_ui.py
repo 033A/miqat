@@ -2717,7 +2717,20 @@ class ShortsRegulatorBentoCard(QFrame):
         daily_budget_min: int = 15,
     ) -> None:
         t = get_theme()
-        self._last_usage = dict(usage) if isinstance(usage, dict) else {}
+        today_str = date.today().isoformat()
+        raw_usage = dict(usage) if isinstance(usage, dict) else {}
+        raw_date = str(raw_usage.get("date", "") or "").strip()
+        if raw_date and raw_date != today_str:
+            raw_usage = {
+                "date": today_str,
+                "youtube_shorts": 0,
+                "instagram_reels": 0,
+                "tiktok": 0,
+                "facebook_reels": 0,
+                "bonusMin": 0,
+                "blockedToday": 0,
+            }
+        self._last_usage = raw_usage
         self._last_bridge_running = bool(bridge_running)
         self._last_bridge_port = int(bridge_port)
         self._last_budget_min = int(daily_budget_min)

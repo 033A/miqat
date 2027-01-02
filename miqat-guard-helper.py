@@ -11,6 +11,7 @@ Zero third-party dependencies (Python stdlib only).
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -21,6 +22,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 HOSTS_PATH = Path("/etc/hosts")
+EDGE_POLICY_PATH = Path("/etc/opt/edge/policies/managed/miqat_guard.json")
+CHROME_POLICY_PATH = Path("/etc/opt/chrome/policies/managed/miqat_guard.json")
+FIREFOX_POLICY_PATH = Path("/etc/firefox/policies/policies.json")
+DEFAULT_FIREFOX_EXT_ID = "miqat-guard@033a.github.io"
+_ALLOWED_POLICY_BROWSERS = ("edge", "chrome", "firefox")
+_MAX_POLICY_FILE_BYTES = 1024 * 1024
 HOSTS_START_MARKER = "# MIQAT-BLOCK-START"
 HOSTS_END_MARKER = "# MIQAT-BLOCK-END"
 LEGACY_HOSTS_START_MARKER = "# AMMAN-SCHEDULE-BLOCK-START"
@@ -511,6 +518,185 @@ def cmd_clear_dns(conn_raw: str) -> str:
     return f"Restored automatic DHCP DNS on UUID {uuid}."
 
 
+def _restorecon(target: Path) -> None:
+    restorecon = shutil.which("restorecon")
+    if not restorecon:
+        return
+    try:
+        subprocess.run(
+            [restorecon, str(target)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def _write_json_atomic(path: Path, payload: dict, is_system_path: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o755)
+    fd, tmp_name = tempfile.mkstemp(prefix=".miqat_policy_", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    if is_system_path:
+        _restorecon(path)
+
+
+def _policy_targets(paths: dict[str, Path] | None = None) -> dict[str, Path]:
+    if paths is None:
+        return {
+            "edge": EDGE_POLICY_PATH,
+            "chrome": CHROME_POLICY_PATH,
+            "firefox": FIREFOX_POLICY_PATH,
+        }
+    return {
+        "edge": Path(paths.get("edge", EDGE_POLICY_PATH)),
+        "chrome": Path(paths.get("chrome", CHROME_POLICY_PATH)),
+        "firefox": Path(paths.get("firefox", FIREFOX_POLICY_PATH)),
+    }
+
+
+def apply_browser_policies(
+    bundle: dict,
+    paths: dict[str, Path] | None = None,
+) -> list[str]:
+    """Atomically write allowlisted Edge/Chrome/Firefox managed tamper-lock policies."""
+    if not isinstance(bundle, dict) or not bundle:
+        raise ValueError("Policy bundle must be a non-empty JSON object.")
+    bad_keys = [k for k in bundle.keys() if k not in _ALLOWED_POLICY_BROWSERS]
+    if bad_keys:
+        raise ValueError(f"Unsupported browser policy target(s): {', '.join(bad_keys)}")
+
+    targets = _policy_targets(paths)
+    is_system = paths is None
+    written: list[str] = []
+
+    for browser in ("edge", "chrome"):
+        if browser not in bundle:
+            continue
+        pol = bundle[browser]
+        if not isinstance(pol, dict):
+            raise ValueError(f"Policy for '{browser}' must be a JSON object.")
+        _write_json_atomic(targets[browser], pol, is_system_path=is_system)
+        written.append(browser)
+
+    if "firefox" in bundle:
+        ff_in = bundle["firefox"]
+        if not isinstance(ff_in, dict) or not isinstance(ff_in.get("policies"), dict):
+            raise ValueError("Firefox policy must be a JSON object containing a 'policies' object.")
+        ff_path = targets["firefox"]
+        existing: dict = {"policies": {}}
+        if ff_path.is_file():
+            try:
+                loaded = json.loads(ff_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("policies"), dict):
+                    existing = loaded
+            except Exception:
+                existing = {"policies": {}}
+        merged = dict(existing.get("policies", {}))
+        new_pol = ff_in["policies"]
+        if "BlockAboutAddons" in new_pol:
+            merged["BlockAboutAddons"] = bool(new_pol["BlockAboutAddons"])
+        if isinstance(new_pol.get("ExtensionSettings"), dict):
+            ext_map = dict(merged.get("ExtensionSettings", {})) if isinstance(merged.get("ExtensionSettings"), dict) else {}
+            for ext_id, ext_cfg in new_pol["ExtensionSettings"].items():
+                if isinstance(ext_id, str) and isinstance(ext_cfg, dict):
+                    ext_map[ext_id] = ext_cfg
+            if ext_map:
+                merged["ExtensionSettings"] = ext_map
+        existing["policies"] = merged
+        _write_json_atomic(ff_path, existing, is_system_path=is_system)
+        written.append("firefox")
+
+    return written
+
+
+def remove_browser_policies(
+    paths: dict[str, Path] | None = None,
+    firefox_ext_id: str = DEFAULT_FIREFOX_EXT_ID,
+) -> list[str]:
+    """Remove Miqat managed tamper-lock policies, preserving unrelated Firefox policies."""
+    targets = _policy_targets(paths)
+    is_system = paths is None
+    updated: list[str] = []
+
+    for browser in ("edge", "chrome"):
+        path = targets[browser]
+        if path.exists():
+            path.unlink()
+            updated.append(browser)
+
+    ff_path = targets["firefox"]
+    if ff_path.is_file():
+        try:
+            loaded = json.loads(ff_path.read_text(encoding="utf-8"))
+        except Exception:
+            loaded = None
+        if isinstance(loaded, dict) and isinstance(loaded.get("policies"), dict):
+            pol = dict(loaded["policies"])
+            changed = False
+            if "BlockAboutAddons" in pol:
+                pol.pop("BlockAboutAddons", None)
+                changed = True
+            ext_map = pol.get("ExtensionSettings")
+            if isinstance(ext_map, dict) and firefox_ext_id in ext_map:
+                ext_map = dict(ext_map)
+                ext_map.pop(firefox_ext_id, None)
+                if ext_map:
+                    pol["ExtensionSettings"] = ext_map
+                else:
+                    pol.pop("ExtensionSettings", None)
+                changed = True
+            if changed:
+                if pol:
+                    loaded["policies"] = pol
+                    _write_json_atomic(ff_path, loaded, is_system_path=is_system)
+                else:
+                    ff_path.unlink()
+                updated.append("firefox")
+
+    return updated
+
+
+def cmd_apply_browser_policy(bundle_file: str, paths: dict[str, Path] | None = None) -> str:
+    path = Path(bundle_file)
+    if not path.is_file():
+        raise FileNotFoundError(f"Policy bundle file not found: {bundle_file}")
+    if path.stat().st_size > _MAX_POLICY_FILE_BYTES:
+        raise ValueError("Policy bundle file exceeds maximum allowed size.")
+    bundle = json.loads(path.read_text(encoding="utf-8"))
+    written = apply_browser_policies(bundle, paths=paths)
+    return f"Applied managed browser policy lock for: {', '.join(written)}."
+
+
+def cmd_remove_browser_policy(
+    firefox_ext_id: str = DEFAULT_FIREFOX_EXT_ID,
+    paths: dict[str, Path] | None = None,
+) -> str:
+    cleaned_id = str(firefox_ext_id or DEFAULT_FIREFOX_EXT_ID).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.@\-]{3,128}", cleaned_id):
+        cleaned_id = DEFAULT_FIREFOX_EXT_ID
+    removed = remove_browser_policies(paths=paths, firefox_ext_id=cleaned_id)
+    if not removed:
+        return "No Miqat managed browser policy files found."
+    return f"Removed managed browser policy lock for: {', '.join(removed)}."
+
+
 def _usage() -> str:
     return (
         "Usage:\n"
@@ -521,13 +707,23 @@ def _usage() -> str:
         "  miqat-guard-helper.py clear-dns\n"
         "  miqat-guard-helper.py clear-dns <uuid|connection_name|auto>\n"
         "  miqat-guard-helper.py apply-all <domains_file> <uuid|connection_name|auto> <provider>\n"
-        "  miqat-guard-helper.py remove-all <uuid|connection_name|auto>"
+        "  miqat-guard-helper.py remove-all <uuid|connection_name|auto>\n"
+        "  miqat-guard-helper.py apply-browser-policy <bundle_json>\n"
+        "  miqat-guard-helper.py remove-browser-policy [firefox_ext_id]"
     )
 
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if not args:
+        if cmd == "apply-browser-policy" and len(args) == 2:
+            print(cmd_apply_browser_policy(args[1]))
+            return 0
+        if cmd == "remove-browser-policy" and len(args) in (1, 2):
+            ext_id = args[1] if len(args) == 2 else DEFAULT_FIREFOX_EXT_ID
+            print(cmd_remove_browser_policy(ext_id))
+            return 0
+
         print(_usage(), file=sys.stderr)
         return 2
 
@@ -574,6 +770,14 @@ def main(argv: list[str] | None = None) -> int:
             if errors:
                 print("\n".join(errors), file=sys.stderr)
                 return 1
+            return 0
+
+        if cmd == "apply-browser-policy" and len(args) == 2:
+            print(cmd_apply_browser_policy(args[1]))
+            return 0
+        if cmd == "remove-browser-policy" and len(args) in (1, 2):
+            ext_id = args[1] if len(args) == 2 else DEFAULT_FIREFOX_EXT_ID
+            print(cmd_remove_browser_policy(ext_id))
             return 0
 
         print(_usage(), file=sys.stderr)

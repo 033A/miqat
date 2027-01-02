@@ -23,12 +23,51 @@ DEFAULT_BRIDGE_PORT = 48731
 
 _MAX_BODY_BYTES = 16384
 _MAX_SHORTS_SECONDS = 86400
+_MAX_BONUS_MIN = 1440
+_MAX_BLOCKED_COUNT = 100000
 _SHORTS_KEYS = (
     "youtube_shorts",
     "instagram_reels",
     "tiktok",
     "facebook_reels",
 )
+
+
+def _clamp_nonneg_int(val: Any, upper: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        return 0
+    return max(0, min(upper, int(val)))
+
+
+def sanitize_shorts_usage_payload(
+    body: dict[str, Any] | None,
+    today_str: str | None = None,
+) -> dict[str, Any]:
+    """Sanitize incoming shorts-usage payload and reset any date older than local today."""
+    today = (today_str or date.today().isoformat()).strip()[:32]
+    fresh: dict[str, Any] = {
+        "date": today,
+        "youtube_shorts": 0,
+        "instagram_reels": 0,
+        "tiktok": 0,
+        "facebook_reels": 0,
+        "bonusMin": 0,
+        "blockedToday": 0,
+    }
+    if not isinstance(body, dict):
+        return fresh
+    raw_date = body.get("date")
+    clean_date = raw_date.strip()[:32] if isinstance(raw_date, str) else ""
+    if clean_date and clean_date < today:
+        return fresh
+    if not clean_date:
+        clean_date = today
+    sanitized: dict[str, Any] = {"date": clean_date}
+    for key in _SHORTS_KEYS:
+        sanitized[key] = _clamp_nonneg_int(body.get(key, 0), _MAX_SHORTS_SECONDS)
+    sanitized["bonusMin"] = _clamp_nonneg_int(body.get("bonusMin", 0), _MAX_BONUS_MIN)
+    sanitized["blockedToday"] = _clamp_nonneg_int(body.get("blockedToday", 0), _MAX_BLOCKED_COUNT)
+    return sanitized
 _HEX_CHARS = frozenset("0123456789abcdef")
 _ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
 
@@ -420,21 +459,7 @@ class LocalBridgeServer(QObject):
                     if not ok_body or body is None:
                         self._send_json(400, {"error": "invalid_json"}, cors_origin)
                         return
-                    raw_date = body.get("date")
-                    clean_date = raw_date.strip()[:32] if isinstance(raw_date, str) else ""
-                    if not clean_date:
-                        clean_date = date.today().isoformat()
-                    sanitized: dict[str, Any] = {"date": clean_date}
-                    for key in _SHORTS_KEYS:
-                        val = body.get(key, 0)
-                        if (
-                            isinstance(val, bool)
-                            or not isinstance(val, (int, float))
-                            or not math.isfinite(val)
-                        ):
-                            sanitized[key] = 0
-                        else:
-                            sanitized[key] = max(0, min(_MAX_SHORTS_SECONDS, int(val)))
+                    sanitized = sanitize_shorts_usage_payload(body)
                     try:
                         with bridge._shorts_lock:
                             if bridge._on_shorts_usage is not None:

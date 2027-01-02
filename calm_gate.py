@@ -31,12 +31,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from i18n import tr
+from platform_utils import get_data_dir, play_wav_async
 
 RESULT_CANCEL = 0
 RESULT_UNLOCK = 1
 RESULT_KEPT_GUARD = 2
 
-CALM_SOUNDS_DIR = Path.home() / ".local" / "share" / "miqat" / "calm_sounds"
+CALM_SOUNDS_DIR = get_data_dir() / "calm_sounds"
 
 # Low-stimulation calming pads + pentatonic bell frequencies
 CALM_PADS: tuple[dict, ...] = (
@@ -158,15 +159,7 @@ def play_calm_sound(key: str, sound_paths: dict[str, Path], muted: bool = False)
     path = sound_paths.get(key)
     if path is None or not path.is_file():
         return
-    p_str = str(path)
-    for cmd in (["pw-play", p_str], ["paplay", p_str], ["aplay", "-q", p_str]):
-        try:
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-        except FileNotFoundError:
-            continue
-        except Exception:
-            return
+    play_wav_async(path)
 
 
 # ---------------------------------------------------------------------------

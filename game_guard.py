@@ -11,6 +11,7 @@ Provides:
 
 from __future__ import annotations
 
+import csv
 import os
 import signal
 import subprocess
@@ -35,6 +36,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from i18n import get_anchor_mode, tr, tr_anchor
+from platform_utils import IS_WINDOWS, get_subprocess_kwargs
 from ui_theme import get_theme
 
 # ---------------------------------------------------------------------------
@@ -66,7 +68,11 @@ ALLOWLIST_BROWSERS: frozenset[str] = frozenset(
         "brave",
         "brave-browser",
         "msedge",
+        "msedge.exe",
         "microsoft-edge",
+        "chrome.exe",
+        "firefox.exe",
+        "brave.exe",
         "vivaldi",
         "vivaldi-bin",
         "opera",
@@ -83,6 +89,7 @@ ALLOWLIST_BROWSERS: frozenset[str] = frozenset(
 ALLOWLIST_EDITORS: frozenset[str] = frozenset(
     {
         "code",
+        "code.exe",
         "codium",
         "cursor",
         "vim",
@@ -117,12 +124,17 @@ ALLOWLIST_TERMINALS: frozenset[str] = frozenset(
         "sh",
         "tmux",
         "screen",
+        "windowsterminal.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
     }
 )
 
 ALLOWLIST_MIQAT_SCRIPTS: frozenset[str] = frozenset(
     {
         "miqat.py",
+        "miqat.exe",
         "amman-schedule.py",
         "miqat-guard-helper.py",
     }
@@ -167,6 +179,7 @@ _STEAM_EXACT_EXECS: frozenset[str] = frozenset(
         "steam",
         "steam.sh",
         "steam.exe",
+        "steamservice.exe",
         "steamwebhelper",
         "steamwebhelper.exe",
         "reaper",
@@ -181,6 +194,9 @@ _HEROIC_EXACT_EXECS: frozenset[str] = frozenset(
         "heroic.exe",
         "heroic.appimage",
         "heroicgameslauncher",
+        "epicgameslauncher",
+        "epicgameslauncher.exe",
+        "epicwebhelper.exe",
     }
 )
 
@@ -388,13 +404,60 @@ def classify_process(
     return None
 
 
+def parse_tasklist_csv(
+    csv_text: str,
+    cfg: dict,
+    self_pid: int | None = None,
+) -> list[dict]:
+    """Parse Windows `tasklist /FO CSV /NH` output and classify matching game processes."""
+    effective_self = os.getpid() if self_pid is None else self_pid
+    matches: list[dict] = []
+    if not csv_text:
+        return matches
+    for row in csv.reader(csv_text.splitlines()):
+        if len(row) < 2:
+            continue
+        image_name = row[0].strip()
+        pid_raw = row[1].strip()
+        if not image_name or not pid_raw.isdigit():
+            continue
+        pid = int(pid_raw)
+        if pid <= 0 or pid == effective_self:
+            continue
+        hit = classify_process(pid, image_name, image_name, cfg, self_pid=effective_self)
+        if hit is not None:
+            matches.append(hit)
+    matches.sort(key=lambda item: item["pid"])
+    return matches
+
+
 def scan_game_processes(
     cfg: dict,
     proc_root: Path = Path("/proc"),
     self_pid: int | None = None,
+    *,
+    run_cmd: Callable[..., object] | None = None,
+    is_windows: bool | None = None,
 ) -> list[dict]:
-    """Scan `proc_root` for running game launcher / game processes matching `cfg`."""
+    """Scan running processes for game launchers/games (Linux /proc or Windows tasklist)."""
     effective_self = os.getpid() if self_pid is None else self_pid
+    use_win = IS_WINDOWS if is_windows is None else bool(is_windows)
+    if use_win:
+        exec_cmd = subprocess.run if run_cmd is None else run_cmd
+        try:
+            proc = exec_cmd(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                **get_subprocess_kwargs("win32" if use_win else None),
+            )
+            stdout = getattr(proc, "stdout", "") or ""
+            return parse_tasklist_csv(stdout, cfg, self_pid=effective_self)
+        except (OSError, subprocess.SubprocessError):
+            return []
+
     matches: list[dict] = []
     try:
         entries = list(proc_root.iterdir())
@@ -633,8 +696,9 @@ def terminate_game_processes(
     run_cmd: Callable[..., object] | None = None,
     kill_fn: Callable[[int, int], None] | None = None,
     schedule_sigkill_fn: Callable[[list[int], int], None] | None = None,
+    is_windows: bool | None = None,
 ) -> list[str]:
-    """Terminate matched game processes cleanly (Flatpak kill + SIGTERM + SIGKILL escalation).
+    """Terminate matched game processes (taskkill on Windows; Flatpak + SIGTERM/SIGKILL on Linux).
 
     `schedule_sigkill_fn`, when provided, is called with `(surviving_pids, 3000)`.
     """
@@ -642,8 +706,37 @@ def terminate_game_processes(
         return []
 
     exec_cmd = subprocess.run if run_cmd is None else run_cmd
-    send_kill = os.kill if kill_fn is None else kill_fn
     actions: list[str] = []
+    use_win = IS_WINDOWS if is_windows is None else bool(is_windows)
+
+    if use_win:
+        seen_images: set[str] = set()
+        for match in matches:
+            comm = str(match.get("comm") or "").strip()
+            if not comm:
+                continue
+            key = comm.lower()
+            if key in seen_images:
+                continue
+            if _is_allowlisted_exec(key) or key in ALLOWLIST_MIQAT_SCRIPTS:
+                continue
+            seen_images.add(key)
+            exe_name = comm if key.endswith(".exe") else comm
+            try:
+                exec_cmd(
+                    ["taskkill", "/F", "/IM", exe_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                    **get_subprocess_kwargs("win32"),
+                )
+                actions.append(f"taskkill /F /IM {exe_name}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                actions.append(f"taskkill /F /IM {exe_name} failed: {exc}")
+        return actions
+
+    send_kill = os.kill if kill_fn is None else kill_fn
 
     seen_flatpaks: set[str] = set()
     for match in matches:
@@ -854,7 +947,7 @@ class GameGuardController(QObject):
                 except OSError:
                     continue
                 try:
-                    os.kill(pid, signal.SIGKILL)
+                    os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
                 except (ProcessLookupError, PermissionError, OSError):
                     continue
 

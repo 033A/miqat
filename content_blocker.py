@@ -22,14 +22,22 @@ import secrets
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import zlib
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote_plus, urlsplit
 
 from PyQt6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, pyqtClassInfo, pyqtSignal, pyqtSlot
-from PyQt6.QtDBus import QDBusConnection, QDBusMessage
+try:
+    from PyQt6.QtDBus import QDBusConnection, QDBusMessage  # type: ignore[import-not-found]
+
+    HAS_QT_DBUS = True
+except Exception:
+    QDBusConnection = None  # type: ignore[assignment]
+    QDBusMessage = None  # type: ignore[assignment]
+    HAS_QT_DBUS = False
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication,
@@ -52,9 +60,23 @@ from PyQt6.QtWidgets import (
 )
 from calm_gate import CalmGateDialog, RESULT_KEPT_GUARD, RESULT_UNLOCK
 from i18n import get_anchor_mode, tr
+from platform_utils import (
+    IS_WINDOWS,
+    WINDOWS_WATCHDOG_TASK,
+    build_windows_watchdog_commands,
+    get_autostart_command,
+    get_data_dir,
+    get_hosts_path,
+    get_subprocess_kwargs,
+    safe_chmod,
+    set_windows_autostart,
+)
 from ui_theme import get_theme
 
-APP_DIR = Path.home() / ".local" / "share" / "miqat"
+APP_DIR = get_data_dir()
+WIN_EDGE_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Microsoft\Edge"
+WIN_CHROME_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Google\Chrome"
+WIN_FIREFOX_POLICY_PATH = Path(r"C:\Program Files\Mozilla Firefox\distribution\policies.json")
 HELPER_PATH = Path(__file__).resolve().parent / "miqat-guard-helper.py"
 X_GUARD_EXT_DIR = APP_DIR / "miqat-guard-extension"
 X_GUARD_EXT_VERSION = "2.3.0"
@@ -93,6 +115,27 @@ BROWSER_CLASS_KEYWORDS: tuple[str, ...] = (
     "epiphany",
 )
 
+PROTECTED_BROWSER_PROCESSES: tuple[str, ...] = (
+    "msedge",
+    "microsoft-edge",
+    "chrome",
+    "google-chrome",
+    "chromium",
+    "firefox",
+    "brave",
+    "brave-browser",
+)
+
+
+def is_browser_process(name_or_class: str) -> bool:
+    """Return True if a process name or window class belongs to a web browser."""
+    low = str(name_or_class or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in PROTECTED_BROWSER_PROCESSES) or any(
+        tok in low for tok in BROWSER_CLASS_KEYWORDS
+    )
+
 EXCLUDED_WINDOW_TITLES: tuple[str, ...] = (
     "Miqat",
     "Miqat Focus HUD",
@@ -119,88 +162,165 @@ DNS_PROVIDERS: dict[str, dict] = {
     },
 }
 
-DEFAULT_ADULT_DOMAINS: list[str] = [
+DEFAULT_ADULT_DOMAINS: list[str] = sorted({
     "4tube.com",
     "8tube.xxx",
     "adultfriendfinder.com",
+    "ah-me.com",
+    "alohatube.com",
+    "anyporn.com",
+    "anysex.com",
     "bangbros.com",
     "beeg.com",
     "bongacams.com",
+    "bravotube.net",
     "brazzers.com",
+    "bunkr.cr",
+    "bunkr.si",
     "cam4.com",
     "camsoda.com",
     "chaturbate.com",
     "cliphunter.com",
+    "clips4sale.com",
+    "coomer.party",
     "coomer.su",
     "daftsex.com",
+    "danbooru.donmai.us",
     "drtuber.com",
     "e-hentai.org",
     "efukt.com",
     "empflix.com",
     "eporner.com",
     "erome.com",
+    "erothots.co",
+    "exhentai.org",
     "extremetube.com",
     "fapello.com",
     "fapster.xxx",
+    "fapvid.com",
+    "fansly.com",
+    "flirt4free.com",
+    "footfetishdaily.com",
     "fuq.com",
+    "fux.com",
     "gelbooru.com",
     "gotporn.com",
     "hanime.tv",
+    "hclips.com",
+    "hdzog.com",
     "heavy-r.com",
+    "hellporno.com",
     "hentaihaven.xxx",
+    "hotmovs.com",
     "hqporner.com",
+    "iceporn.com",
+    "imlive.com",
+    "inporn.com",
+    "iwantclips.com",
+    "iwara.tv",
     "ixxx.com",
+    "jable.tv",
     "javhd.com",
+    "javmost.com",
+    "jerkmate.com",
     "jizzbunker.com",
     "keezmovies.com",
     "kemono.su",
     "livejasmin.com",
+    "madthumbs.com",
+    "manyvids.com",
+    "megatube.xxx",
     "missav.com",
+    "missav.ws",
     "motherless.com",
+    "moviefap.com",
     "myfreecams.com",
+    "mylust.com",
     "naughtyamerica.com",
     "nhentai.net",
+    "njav.tv",
     "nubilefilms.com",
+    "nudevista.com",
     "nuvid.com",
+    "ok.xxx",
     "onlyfans.com",
+    "pervclips.com",
     "porn.com",
+    "porn00.org",
+    "porn300.com",
     "porndig.com",
+    "porndoe.com",
+    "porngo.com",
+    "pornhat.com",
     "pornhd.com",
+    "pornhd8k.com",
     "pornhub.com",
+    "pornhubpremium.com",
+    "pornktube.com",
     "pornmd.com",
+    "pornmz.com",
     "pornone.com",
+    "pornoxo.com",
+    "pornrabbit.com",
     "porntrex.com",
+    "porntube.com",
+    "pornwhite.com",
+    "pornzog.com",
     "realitykings.com",
     "redgifs.com",
     "redtube.com",
     "rule34.xxx",
+    "rule34video.com",
+    "sankakucomplex.com",
+    "scrolller.com",
+    "sexvid.xxx",
+    "shameless.com",
     "simpcity.su",
+    "slutload.com",
     "spankbang.com",
     "spankwire.com",
+    "stileproject.com",
     "stripchat.com",
     "sunporno.com",
     "supjav.com",
     "sxyprn.com",
+    "sxyprn.net",
     "thumbzilla.com",
     "tnaflix.com",
     "tube8.com",
+    "tubedupe.com",
     "tubegalore.com",
+    "tubepornclassic.com",
     "txxx.com",
     "upornia.com",
+    "vjav.com",
+    "voyeurhit.com",
     "vporn.com",
+    "wankz.com",
+    "watchmygf.me",
+    "wikifeet.com",
+    "wikifeetx.com",
     "xhamster.com",
     "xnxx.com",
+    "xnxx2.com",
+    "xnxx3.com",
+    "xozilla.com",
     "xtube.com",
     "xvideos.com",
+    "xvideos2.com",
+    "xvideos3.com",
     "xxxbunker.com",
+    "xxxfiles.com",
     "xxxvideos.com",
     "yespornplease.com",
+    "yespornplease.sx",
     "youjizz.com",
     "youporn.com",
-]
+    "zbporn.com",
+})
 
 # Carefully curated to avoid false positives on university medical/science PDFs
-DEFAULT_NSFW_KEYWORDS: list[str] = [
+DEFAULT_NSFW_KEYWORDS: list[str] = list(dict.fromkeys([
     "pornhub",
     "xvideos",
     "xnxx",
@@ -234,6 +354,7 @@ DEFAULT_NSFW_KEYWORDS: list[str] = [
     "missav",
     "supjav",
     "erome",
+    "erothots",
     "coomer",
     "kemono",
     "redgifs",
@@ -248,10 +369,79 @@ DEFAULT_NSFW_KEYWORDS: list[str] = [
     "upornia",
     "beeg",
     "efukt",
+    "mylust",
+    "wikifeet",
+    "footjob",
+    "foot job",
+    "footfetish",
+    "foot fetish",
+    "handjob",
+    "hand job",
+    "blowjob",
+    "blow job",
+    "titjob",
+    "boobjob",
+    "rimjob",
+    "deepthroat",
+    "creampie",
+    "cumshot",
+    "bukkake",
+    "gangbang",
+    "threesome",
+    "bdsm",
+    "femdom",
+    "cuckold",
+    "pegging",
+    "fisting",
+    "squirt",
+    "squirting",
+    "camgirl",
+    "camwhore",
+    "onlyfans leak",
+    "leaked nudes",
+    "nude video",
+    "sex tape",
+    "sextape",
+    "hardcore porn",
+    "amateur porn",
+    "milf porn",
+    "teen porn",
+    "anal sex",
+    "oral sex",
+    "stepmom porn",
+    "stepsis porn",
+    "hentai video",
+    "jav uncensored",
+    "porn tube",
+    "free porn",
+    "live sex cam",
+    "xxx video",
     "porn.com",
     "nsfw",
     "xxx",
-]
+]))
+
+SEARCH_QUERY_PARAMS: tuple[str, ...] = (
+    "q",
+    "search",
+    "p",
+    "query",
+    "k",
+    "text",
+    "wd",
+    "search_query",
+    "keyword",
+    "keywords",
+    "s",
+)
+
+EDGE_POLICY_PATH = Path("/etc/opt/edge/policies/managed/miqat_guard.json")
+CHROME_POLICY_PATH = Path("/etc/opt/chrome/policies/managed/miqat_guard.json")
+FIREFOX_POLICY_PATH = Path("/etc/firefox/policies/policies.json")
+EDGE_UPDATE_URL = "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+CHROME_UPDATE_URL = "https://clients2.google.com/service/update2/crx"
+DEFAULT_FIREFOX_EXT_ID = "miqat-guard@033a.github.io"
+WATCHDOG_SERVICE_NAME = "miqat.service"
 
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)"
@@ -309,7 +499,15 @@ def ensure_guard_config(data: dict) -> bool:
             "instagram_reels": 0,
             "tiktok": 0,
             "facebook_reels": 0,
+            "bonusMin": 0,
+            "blockedToday": 0,
         },
+        "tamper_lock_enabled": False,
+        "edge_extension_id": "",
+        "chrome_extension_id": "",
+        "firefox_extension_id": DEFAULT_FIREFOX_EXT_ID,
+        "firefox_install_url": "",
+        "watchdog_enabled": False,
     }
     for key, val in defaults.items():
         if key not in cfg:
@@ -350,31 +548,26 @@ def ensure_guard_config(data: dict) -> bool:
         "calm_gate_enabled",
         "shorts_block_during_focus",
         "shorts_block_before_prayer",
+        "tamper_lock_enabled",
+        "watchdog_enabled",
     ):
         if not isinstance(cfg.get(bool_key), bool):
             cfg[bool_key] = bool(defaults[bool_key])
             modified = True
+    for str_key in ("edge_extension_id", "chrome_extension_id", "firefox_extension_id", "firefox_install_url"):
+        if not isinstance(cfg.get(str_key), str):
+            cfg[str_key] = str(defaults[str_key])
+            modified = True
     usage_today = cfg.get("shorts_usage_today")
     if not isinstance(usage_today, dict):
-        cfg["shorts_usage_today"] = dict(defaults["shorts_usage_today"])
+        clean_u, _ = normalize_shorts_usage_for_today(None)
+        cfg["shorts_usage_today"] = clean_u
         modified = True
     else:
-        raw_date = usage_today.get("date")
-        if not isinstance(raw_date, str):
-            usage_today["date"] = ""
+        clean_u, _was_reset = normalize_shorts_usage_for_today(usage_today)
+        if usage_today != clean_u:
+            cfg["shorts_usage_today"] = clean_u
             modified = True
-        for plat in SHORTS_PLATFORMS:
-            raw_val = usage_today.get(plat, 0)
-            if isinstance(raw_val, bool):
-                sec_val = 0
-            else:
-                try:
-                    sec_val = max(0, int(raw_val))
-                except (TypeError, ValueError):
-                    sec_val = 0
-            if usage_today.get(plat) != sec_val or isinstance(raw_val, bool):
-                usage_today[plat] = sec_val
-                modified = True
     try:
         lvl = int(cfg.get("calm_gate_levels", 5))
     except (TypeError, ValueError):
@@ -436,6 +629,735 @@ def normalize_domain(raw: str) -> str | None:
     if not _HOSTNAME_RE.match(host):
         return None
     return host
+
+
+def normalize_shorts_usage_for_today(
+    usage: dict | None,
+    today_str: str | None = None,
+) -> tuple[dict, bool]:
+    """Return (normalized_usage, was_reset) for local today, zeroing any stale date."""
+    today = (today_str or date.today().isoformat()).strip()[:32]
+    fresh = {
+        "date": today,
+        "youtube_shorts": 0,
+        "instagram_reels": 0,
+        "tiktok": 0,
+        "facebook_reels": 0,
+        "bonusMin": 0,
+        "blockedToday": 0,
+    }
+    if not isinstance(usage, dict):
+        return fresh, True
+    raw_date = usage.get("date")
+    clean_date = raw_date.strip()[:32] if isinstance(raw_date, str) else ""
+    if clean_date != today:
+        return fresh, True
+
+    def _clamp_int(val: object, upper: int) -> int:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            try:
+                if isinstance(val, bool):
+                    return 0
+                num = float(val)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return 0
+        else:
+            num = float(val)
+        if not math.isfinite(num):
+            return 0
+        return max(0, min(upper, int(num)))
+
+    clean = {
+        "date": today,
+        "youtube_shorts": _clamp_int(usage.get("youtube_shorts", 0), 86400),
+        "instagram_reels": _clamp_int(usage.get("instagram_reels", 0), 86400),
+        "tiktok": _clamp_int(usage.get("tiktok", 0), 86400),
+        "facebook_reels": _clamp_int(usage.get("facebook_reels", 0), 86400),
+        "bonusMin": _clamp_int(usage.get("bonusMin", 0), 1440),
+        "blockedToday": _clamp_int(usage.get("blockedToday", 0), 100000),
+    }
+    return clean, False
+
+
+def normalize_keyword(raw: str) -> str | None:
+    """Normalize a blocklist keyword: trim, lowercase, collapse whitespace, min length 2."""
+    if not isinstance(raw, str):
+        return None
+    if any(ch in raw for ch in ("\r", "\n", "\x00", "\t")):
+        return None
+    cleaned = re.sub(r"\s+", " ", raw.strip().lower())
+    if len(cleaned) < 2:
+        return None
+    return cleaned
+
+
+def _extract_raw_hostname(host_or_url: str) -> str:
+    if not isinstance(host_or_url, str):
+        return ""
+    text = host_or_url.strip()
+    if not text:
+        return ""
+    candidate = text if "://" in text else f"http://{text}"
+    try:
+        host = urlsplit(candidate).hostname or ""
+    except ValueError:
+        return ""
+    host = host.rstrip(".").lower()
+    if host.startswith("www.") and "." in host[4:]:
+        host = host[4:]
+    return host
+
+
+def is_blocked_domain(
+    host_or_url: str,
+    custom_domains: list[str] | None = None,
+    domains: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Return (blocked, matched_domain) checking exact and subdomain suffix matches."""
+    host = _extract_raw_hostname(host_or_url)
+    if not host:
+        return (False, "")
+    pool: set[str] = set()
+    if domains is not None:
+        src = domains
+    else:
+        src = list(DEFAULT_ADULT_DOMAINS) + list(custom_domains or [])
+    for item in src:
+        norm = normalize_domain(item)
+        if norm:
+            pool.add(norm)
+    for dom in sorted(pool):
+        if host == dom or host.endswith("." + dom):
+            return (True, dom)
+    return (False, "")
+
+
+def _normalize_match_text(text: str) -> tuple[str, str]:
+    """Return (spaced_lower, compact_alnum) forms for robust keyword matching."""
+    low = unquote_plus(text).lower()
+    spaced = re.sub(r"[^a-z0-9.]+", " ", low).strip()
+    compact = re.sub(r"[^a-z0-9]+", "", low)
+    return spaced, compact
+
+
+def _keyword_matches_text(kw: str, spaced: str, compact: str) -> bool:
+    if not kw:
+        return False
+    kw_low = kw.strip().lower()
+    if not kw_low:
+        return False
+    if "." in kw_low:
+        return kw_low in spaced
+    kw_spaced = re.sub(r"[^a-z0-9]+", " ", kw_low).strip()
+    kw_compact = re.sub(r"[^a-z0-9]+", "", kw_low)
+    if not kw_spaced:
+        return False
+    # Exact word/phrase boundary match in spaced form
+    pattern = r"(?:^|\s)" + re.escape(kw_spaced) + r"(?:\s|$)"
+    if re.search(pattern, spaced):
+        return True
+    # Also match compound/concatenated forms (e.g. footjob <-> foot+job <-> foot-job)
+    if len(kw_compact) >= 5 and kw_compact in compact:
+        return True
+    return False
+
+
+def match_blocked_url_or_query(
+    url: str,
+    domains: list[str] | None = None,
+    keywords: list[str] | None = None,
+) -> tuple[bool, str, str]:
+    """Check URL hostname, search query params, and path/fragment against blocklists.
+
+    Returns (blocked, reason_type, matched_value) where reason_type is one of
+    'domain', 'search_query', 'url_keyword', or ''.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return (False, "", "")
+    text = url.strip()
+    blocked_dom, matched_dom = is_blocked_domain(text, domains=domains)
+    if blocked_dom:
+        return (True, "domain", matched_dom)
+
+    kw_pool: list[str] = []
+    kw_src = keywords if keywords is not None else DEFAULT_NSFW_KEYWORDS
+    for item in kw_src:
+        norm = normalize_keyword(item)
+        if norm and norm not in kw_pool:
+            kw_pool.append(norm)
+
+    candidate = text if "://" in text else f"http://{text}"
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return (False, "", "")
+
+    if parsed.query:
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+        for param in SEARCH_QUERY_PARAMS:
+            values = qs.get(param) or qs.get(param.upper()) or []
+            for val in values:
+                spaced, compact = _normalize_match_text(val)
+                if not spaced and not compact:
+                    continue
+                for kw in kw_pool:
+                    if _keyword_matches_text(kw, spaced, compact):
+                        return (True, "search_query", kw)
+
+    path_frag = f"{parsed.path or ''} {parsed.fragment or ''}".strip()
+    if path_frag:
+        spaced, compact = _normalize_match_text(path_frag)
+        for kw in kw_pool:
+            if _keyword_matches_text(kw, spaced, compact):
+                return (True, "url_keyword", kw)
+
+    return (False, "", "")
+
+
+def is_url_blocked(
+    url: str,
+    custom_domains: list[str] | None = None,
+    custom_keywords: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Convenience wrapper checking default + custom domains and keywords."""
+    doms = list(DEFAULT_ADULT_DOMAINS) + list(custom_domains or [])
+    kws = list(DEFAULT_NSFW_KEYWORDS) + list(custom_keywords or [])
+    blocked, _reason, matched = match_blocked_url_or_query(url, domains=doms, keywords=kws)
+    return (blocked, matched)
+
+
+# ---------------------------------------------------------------------------
+# Managed Browser Policy Builders & Systemd Watchdog Helpers
+# ---------------------------------------------------------------------------
+
+def _sanitize_chromium_ext_id(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if re.fullmatch(r"[a-p]{32}", val):
+        return val
+    return ""
+
+
+def _sanitize_firefox_ext_id(raw: str) -> str:
+    val = str(raw or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_.@\-]{3,128}", val):
+        return val
+    return ""
+
+
+def build_edge_policy(
+    extension_id: str = "",
+    block_extensions_page: bool = True,
+) -> dict:
+    """Build a valid Microsoft Edge managed policy JSON dict for tamper locking."""
+    policy: dict = {}
+    if block_extensions_page:
+        policy["URLBlocklist"] = [
+            "edge://extensions",
+            "edge://extensions/*",
+        ]
+    ext_id = _sanitize_chromium_ext_id(extension_id)
+    if ext_id:
+        policy["ExtensionSettings"] = {
+            ext_id: {
+                "installation_mode": "force_installed",
+                "update_url": EDGE_UPDATE_URL,
+            }
+        }
+    return policy
+
+
+def build_chrome_policy(
+    extension_id: str = "",
+    block_extensions_page: bool = True,
+) -> dict:
+    """Build a valid Google Chrome managed policy JSON dict for tamper locking."""
+    policy: dict = {}
+    if block_extensions_page:
+        policy["URLBlocklist"] = [
+            "chrome://extensions",
+            "chrome://extensions/*",
+        ]
+    ext_id = _sanitize_chromium_ext_id(extension_id)
+    if ext_id:
+        policy["ExtensionSettings"] = {
+            ext_id: {
+                "installation_mode": "force_installed",
+                "update_url": CHROME_UPDATE_URL,
+            }
+        }
+    return policy
+
+
+def build_firefox_policy(
+    extension_id: str = DEFAULT_FIREFOX_EXT_ID,
+    install_url: str = "",
+    block_about_addons: bool = True,
+) -> dict:
+    """Build a valid Mozilla Firefox Enterprise policies.json dict for tamper locking."""
+    inner: dict = {}
+    if block_about_addons:
+        inner["BlockAboutAddons"] = True
+    ext_id = _sanitize_firefox_ext_id(extension_id)
+    url = str(install_url or "").strip()
+    if ext_id:
+        if url.startswith("https://") or url.startswith("file://"):
+            inner["ExtensionSettings"] = {
+                ext_id: {
+                    "installation_mode": "force_installed",
+                    "install_url": url,
+                }
+            }
+        else:
+            inner["ExtensionSettings"] = {
+                ext_id: {
+                    "installation_mode": "normal_installed",
+                    "locked": True,
+                }
+            }
+    return {"policies": inner}
+
+
+def detect_installed_browsers() -> dict[str, bool]:
+    """Detect whether Edge, Chrome, and/or Firefox are installed on the system."""
+    has_edge = bool(
+        shutil.which("microsoft-edge")
+        or shutil.which("microsoft-edge-stable")
+        or Path("/opt/microsoft/msedge").exists()
+        or Path("/etc/opt/edge").exists()
+    )
+    has_chrome = bool(
+        shutil.which("google-chrome")
+        or shutil.which("google-chrome-stable")
+        or Path("/opt/google/chrome").exists()
+        or Path("/etc/opt/chrome").exists()
+    )
+    has_firefox = bool(
+        shutil.which("firefox")
+        or Path("/usr/lib64/firefox").exists()
+        or Path("/usr/lib/firefox").exists()
+        or Path("/etc/firefox").exists()
+    )
+    return {"edge": has_edge, "chrome": has_chrome, "firefox": has_firefox}
+
+
+def build_browser_policy_bundle(
+    cfg: dict | None = None,
+    detected: dict[str, bool] | None = None,
+) -> dict:
+    """Build managed policy bundle dict keyed by detected browser ('edge', 'chrome', 'firefox')."""
+    c = cfg if isinstance(cfg, dict) else {}
+    det = detected if isinstance(detected, dict) else detect_installed_browsers()
+    bundle: dict = {}
+    if det.get("edge"):
+        bundle["edge"] = build_edge_policy(extension_id=str(c.get("edge_extension_id", "")))
+    if det.get("chrome"):
+        bundle["chrome"] = build_chrome_policy(extension_id=str(c.get("chrome_extension_id", "")))
+    if det.get("firefox"):
+        bundle["firefox"] = build_firefox_policy(
+            extension_id=str(c.get("firefox_extension_id", DEFAULT_FIREFOX_EXT_ID)),
+            install_url=str(c.get("firefox_install_url", "")),
+        )
+    if not bundle:
+        bundle["edge"] = build_edge_policy(extension_id=str(c.get("edge_extension_id", "")))
+        bundle["chrome"] = build_chrome_policy(extension_id=str(c.get("chrome_extension_id", "")))
+        bundle["firefox"] = build_firefox_policy(
+            extension_id=str(c.get("firefox_extension_id", DEFAULT_FIREFOX_EXT_ID)),
+            install_url=str(c.get("firefox_install_url", "")),
+        )
+    return bundle
+
+
+def build_windows_hosts_script(
+    action: str,
+    domains_file: Path | None = None,
+    hosts_path: Path | None = None,
+) -> str:
+    """Build a PowerShell script that atomically updates Windows hosts and flushes DNS."""
+    hpath = str(hosts_path if hosts_path is not None else get_hosts_path("win32"))
+    h_esc = hpath.replace("'", "''")
+    start_m = HOSTS_START_MARKER
+    end_m = HOSTS_END_MARKER
+    leg_start = LEGACY_HOSTS_START_MARKER
+    leg_end = LEGACY_HOSTS_END_MARKER
+
+    strip_fn = (
+        f"$hostsPath = '{h_esc}'\n"
+        "$raw = if (Test-Path $hostsPath) { Get-Content -Raw -Encoding UTF8 $hostsPath } else { '' }\n"
+        "$pattern = '(?s)\\r?\\n?' + [regex]::Escape('" + start_m + "') + '.*?' + [regex]::Escape('" + end_m + "') + '\\r?\\n?'\n"
+        "$legPat = '(?s)\\r?\\n?' + [regex]::Escape('" + leg_start + "') + '.*?' + [regex]::Escape('" + leg_end + "') + '\\r?\\n?'\n"
+        "$cleaned = [regex]::Replace([regex]::Replace($raw, $legPat, \"`r`n\"), $pattern, \"`r`n\").TrimEnd()\n"
+    )
+    if action == "remove":
+        return (
+            "$ErrorActionPreference = 'Stop'\n"
+            + strip_fn
+            + "$tmp = $hostsPath + '.miqat.tmp'\n"
+            + "Set-Content -Path $tmp -Value ($cleaned + \"`r`n\") -Encoding UTF8 -NoNewline\n"
+            + "Move-Item -Force $tmp $hostsPath\n"
+            + "ipconfig /flushdns | Out-Null\n"
+        )
+    d_esc = str(domains_file or "").replace("'", "''")
+    return (
+        "$ErrorActionPreference = 'Stop'\n"
+        + strip_fn
+        + f"$domains = Get-Content -Encoding UTF8 '{d_esc}' | ForEach-Object {{ $_.Trim() }} | Where-Object {{ $_ -ne '' }}\n"
+        + f"$lines = @('{start_m}')\n"
+        + "foreach ($d in $domains) { $lines += \"0.0.0.0 $d\"; $lines += \"0.0.0.0 www.$d\" }\n"
+        + f"$lines += '{end_m}'\n"
+        + "$block = ($lines -join \"`r`n\")\n"
+        + "$final = if ($cleaned) { $cleaned + \"`r`n`r`n\" + $block + \"`r`n\" } else { $block + \"`r`n\" }\n"
+        + "$tmp = $hostsPath + '.miqat.tmp'\n"
+        + "Set-Content -Path $tmp -Value $final -Encoding UTF8 -NoNewline\n"
+        + "Move-Item -Force $tmp $hostsPath\n"
+        + "ipconfig /flushdns | Out-Null\n"
+    )
+
+
+def build_windows_registry_policy_commands(
+    bundle: dict | None,
+    remove: bool = False,
+) -> list[list[str]]:
+    """Build reg.exe commands for Edge and Chrome HKLM managed tamper-lock policies."""
+    cmds: list[list[str]] = []
+    key_map = (("edge", WIN_EDGE_POLICY_KEY), ("chrome", WIN_CHROME_POLICY_KEY))
+    if remove:
+        for _browser, base_key in key_map:
+            cmds.append(["reg", "delete", base_key, "/v", "ExtensionSettings", "/f"])
+            cmds.append(["reg", "delete", f"{base_key}\\URLBlocklist", "/f"])
+        return cmds
+
+    src = bundle if isinstance(bundle, dict) else {}
+    for browser, base_key in key_map:
+        pol = src.get(browser)
+        if not isinstance(pol, dict):
+            continue
+        ext_settings = pol.get("ExtensionSettings")
+        if isinstance(ext_settings, dict) and ext_settings:
+            single_line = json.dumps(ext_settings, separators=(",", ":"))
+            cmds.append([
+                "reg", "add", base_key, "/v", "ExtensionSettings", "/t", "REG_SZ", "/d", single_line, "/f"
+            ])
+        blocklist = pol.get("URLBlocklist")
+        if isinstance(blocklist, list):
+            for idx, pattern in enumerate(blocklist, 1):
+                if isinstance(pattern, str) and pattern.strip():
+                    cmds.append([
+                        "reg", "add", f"{base_key}\\URLBlocklist", "/v", str(idx), "/t", "REG_SZ", "/d", pattern.strip(), "/f"
+                    ])
+    return cmds
+
+
+def build_windows_policy_ps1(
+    bundle: dict | None,
+    remove: bool = False,
+    firefox_policy_path: Path = WIN_FIREFOX_POLICY_PATH,
+    firefox_ext_id: str = DEFAULT_FIREFOX_EXT_ID,
+) -> str:
+    """Build an elevated PowerShell script applying/removing Edge, Chrome, and Firefox policies."""
+    lines = ["$ErrorActionPreference = 'Continue'"]
+    for cmd in build_windows_registry_policy_commands(bundle, remove=remove):
+        quoted = " ".join("'" + arg.replace("'", "''") + "'" for arg in cmd)
+        lines.append(f"& {quoted} | Out-Null")
+    ff_esc = str(firefox_policy_path).replace("'", "''")
+    if remove:
+        lines.append(f"$ffPath = '{ff_esc}'")
+        lines.append(
+            "if (Test-Path $ffPath) { try { "
+            "$doc = Get-Content -Raw -Encoding UTF8 $ffPath | ConvertFrom-Json; "
+            "if ($doc.policies) { "
+            "$doc.policies.PSObject.Properties.Remove('BlockAboutAddons'); "
+            f"if ($doc.policies.ExtensionSettings) {{ $doc.policies.ExtensionSettings.PSObject.Properties.Remove('{firefox_ext_id}') }} "
+            "$doc | ConvertTo-Json -Depth 10 | Set-Content -Path $ffPath -Encoding UTF8 "
+            "} } catch {} }"
+        )
+    elif isinstance(bundle, dict) and isinstance(bundle.get("firefox"), dict):
+        ff_json = json.dumps(bundle["firefox"], indent=2).replace("'", "''")
+        lines.append(f"$ffPath = '{ff_esc}'")
+        lines.append("$ffDir = Split-Path -Parent $ffPath")
+        lines.append("if (Test-Path (Split-Path -Parent $ffDir)) {")
+        lines.append("  New-Item -ItemType Directory -Force -Path $ffDir | Out-Null")
+        lines.append(f"  Set-Content -Path $ffPath -Value '{ff_json}' -Encoding UTF8")
+        lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def run_windows_elevated_powershell(ps1_path: Path) -> tuple[bool, str]:
+    """Launch a PowerShell script with Windows UAC elevation (runas)."""
+    if not IS_WINDOWS:
+        return (False, "Windows UAC elevation is only available on Windows.")
+    try:
+        import ctypes
+
+        params = f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{ps1_path}"'
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", params, None, 0)
+        if int(rc) > 32:
+            return (True, "Elevated PowerShell command launched via UAC.")
+        return (False, f"UAC elevation canceled or failed (code {rc}).")
+    except Exception as exc:
+        return (False, f"Failed to launch elevated PowerShell: {exc}")
+
+
+def get_browser_policy_status(
+    edge_path: Path = EDGE_POLICY_PATH,
+    chrome_path: Path = CHROME_POLICY_PATH,
+    firefox_path: Path = FIREFOX_POLICY_PATH,
+    firefox_ext_id: str = DEFAULT_FIREFOX_EXT_ID,
+) -> dict:
+    """Inspect managed browser policy files/registry read-only and report active tamper locks."""
+    if IS_WINDOWS and edge_path == EDGE_POLICY_PATH and chrome_path == CHROME_POLICY_PATH:
+        edge_on = False
+        chrome_on = False
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            for label, subkey in (
+                ("edge", r"SOFTWARE\Policies\Microsoft\Edge"),
+                ("chrome", r"SOFTWARE\Policies\Google\Chrome"),
+            ):
+                active = False
+                for candidate in (subkey, subkey + r"\URLBlocklist"):
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, candidate, 0, winreg.KEY_READ):
+                            active = True
+                            break
+                    except OSError:
+                        continue
+                if label == "edge":
+                    edge_on = active
+                else:
+                    chrome_on = active
+        except Exception:
+            pass
+        firefox_path = WIN_FIREFOX_POLICY_PATH
+    else:
+        edge_on = edge_path.is_file()
+        chrome_on = chrome_path.is_file()
+    firefox_on = False
+    if firefox_path.is_file():
+        try:
+            doc = json.loads(firefox_path.read_text(encoding="utf-8"))
+            policies = doc.get("policies", {}) if isinstance(doc, dict) else {}
+            if isinstance(policies, dict):
+                ext_settings = policies.get("ExtensionSettings", {})
+                firefox_on = bool(
+                    policies.get("BlockAboutAddons")
+                    or (isinstance(ext_settings, dict) and firefox_ext_id in ext_settings)
+                )
+        except Exception:
+            firefox_on = False
+    active_list = [
+        name for name, on in (("Edge", edge_on), ("Chrome", chrome_on), ("Firefox", firefox_on)) if on
+    ]
+    return {
+        "edge": edge_on,
+        "chrome": chrome_on,
+        "firefox": firefox_on,
+        "any_active": bool(active_list),
+        "active_browsers": active_list,
+    }
+
+
+def get_watchdog_service_path(home: Path | None = None) -> Path:
+    """Return path to ~/.config/systemd/user/miqat.service."""
+    base = Path(home) if home is not None else Path.home()
+    return base / ".config" / "systemd" / "user" / WATCHDOG_SERVICE_NAME
+
+
+def build_watchdog_service_unit(
+    python_exe: str | None = None,
+    script_path: str | None = None,
+) -> str:
+    """Build a systemd user service unit keeping Miqat running via Restart=always."""
+    py = str(python_exe or sys.executable or "/usr/bin/python3")
+    script = str(script_path or (Path(__file__).resolve().parent / "miqat.py"))
+    return (
+        "[Unit]\n"
+        "Description=Miqat Prayer-Anchored Focus & Content Guard\n"
+        "After=graphical-session.target\n"
+        "PartOf=graphical-session.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f'ExecStart="{py}" "{script}"\n'
+        "Restart=always\n"
+        "RestartSec=2\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=graphical-session.target\n"
+    )
+
+
+def get_watchdog_status(service_path: Path | None = None) -> dict:
+    """Inspect whether the systemd user watchdog unit (Linux) or Scheduled Task (Windows) is active."""
+    if IS_WINDOWS and service_path is None:
+        try:
+            proc = subprocess.run(
+                ["schtasks", "/Query", "/TN", WINDOWS_WATCHDOG_TASK],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+                **get_subprocess_kwargs("win32"),
+            )
+            ok = proc.returncode == 0
+            return {"installed": ok, "enabled": ok, "path": f"schtasks:{WINDOWS_WATCHDOG_TASK}"}
+        except (OSError, subprocess.SubprocessError):
+            return {"installed": False, "enabled": False, "path": f"schtasks:{WINDOWS_WATCHDOG_TASK}"}
+    path = service_path if service_path is not None else get_watchdog_service_path()
+    installed = False
+    if path.is_file():
+        try:
+            txt = path.read_text(encoding="utf-8")
+            installed = "Restart=always" in txt and "RestartSec=2" in txt
+        except OSError:
+            installed = False
+    enabled = False
+    if installed and service_path is None:
+        sc = shutil.which("systemctl")
+        if sc:
+            try:
+                proc = subprocess.run(
+                    [sc, "--user", "is-enabled", WATCHDOG_SERVICE_NAME],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                enabled = proc.returncode == 0 and proc.stdout.strip() in ("enabled", "static")
+            except Exception:
+                enabled = False
+    return {"installed": installed, "enabled": enabled, "path": str(path)}
+
+
+def install_watchdog_service(
+    service_path: Path | None = None,
+    python_exe: str | None = None,
+    script_path: str | None = None,
+    run_systemctl: bool = True,
+) -> tuple[bool, str]:
+    """Write ~/.config/systemd/user/miqat.service (Linux) or register schtasks + Run key (Windows)."""
+    if IS_WINDOWS and service_path is None:
+        cmd_str = get_autostart_command(executable=python_exe, script_path=script_path, platform_override="win32")
+        ok_auto, _ = set_windows_autostart(True, command=cmd_str)
+        last_err = ""
+        for cmd in build_windows_watchdog_commands(True, command=cmd_str):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    check=False,
+                    **get_subprocess_kwargs("win32"),
+                )
+                if proc.returncode != 0:
+                    last_err = (proc.stderr or proc.stdout).strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = str(exc)
+        if last_err:
+            return (ok_auto, f"Watchdog task error: {last_err}")
+        return (True, f"Windows watchdog task '{WINDOWS_WATCHDOG_TASK}' installed.")
+    path = service_path if service_path is not None else get_watchdog_service_path()
+    unit = build_watchdog_service_unit(python_exe=python_exe, script_path=script_path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".miqat_svc_", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(unit)
+                fh.flush()
+                os.fsync(fh.fileno())
+            safe_chmod(tmp_path, 0o644)
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    except OSError as exc:
+        return (False, f"Failed to write watchdog unit: {exc}")
+
+    if run_systemctl:
+        sc = shutil.which("systemctl")
+        if sc:
+            try:
+                subprocess.run(
+                    [sc, "--user", "daemon-reload"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                proc = subprocess.run(
+                    [sc, "--user", "enable", WATCHDOG_SERVICE_NAME],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout).strip()
+                    return (True, f"Watchdog unit written to {path} (systemctl enable note: {detail})")
+            except Exception as exc:
+                return (True, f"Watchdog unit written to {path} (systemctl unavailable: {exc})")
+    return (True, f"Watchdog service installed at {path}")
+
+
+def remove_watchdog_service(
+    service_path: Path | None = None,
+    run_systemctl: bool = True,
+) -> tuple[bool, str]:
+    """Disable and remove systemd watchdog (Linux) or Scheduled Task + Run key (Windows)."""
+    if IS_WINDOWS and service_path is None:
+        set_windows_autostart(False)
+        for cmd in build_windows_watchdog_commands(False):
+            try:
+                subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    check=False,
+                    **get_subprocess_kwargs("win32"),
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return (False, f"Failed to remove Windows watchdog task: {exc}")
+        return (True, f"Windows watchdog task '{WINDOWS_WATCHDOG_TASK}' removed.")
+    path = service_path if service_path is not None else get_watchdog_service_path()
+    if run_systemctl:
+        sc = shutil.which("systemctl")
+        if sc:
+            try:
+                subprocess.run(
+                    [sc, "--user", "disable", "--now", WATCHDOG_SERVICE_NAME],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError as exc:
+        return (False, f"Failed to remove watchdog unit: {exc}")
+    if run_systemctl:
+        sc = shutil.which("systemctl")
+        if sc:
+            try:
+                subprocess.run(
+                    [sc, "--user", "daemon-reload"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+    return (True, f"Watchdog service removed from {path}")
 
 
 def render_hosts_block(domains: list[str]) -> str:
@@ -761,10 +1683,11 @@ def get_dns_status() -> dict:
     }
 
 
-def get_hosts_status(hosts_path: Path = Path("/etc/hosts")) -> dict:
-    """Read hosts_path and return status dict for the Miqat Content Guard block."""
+def get_hosts_status(hosts_path: Path | None = None) -> dict:
+    """Read hosts_path (defaulting to OS hosts file) and return status dict."""
+    target = hosts_path if hosts_path is not None else get_hosts_path()
     try:
-        text = hosts_path.read_text(encoding="utf-8")
+        text = target.read_text(encoding="utf-8")
     except OSError:
         return {"active": False, "count": 0, "domains": []}
     has_block, domains = parse_hosts_block_status(text)
@@ -1094,6 +2017,11 @@ def build_x_guard_ext_i18n_js() -> str:
     "notice_budget": "Short-form daily budget set to {n} min.",
     "notice_platform": "{platform} set to {mode}.",
     "notice_resumed": "Protection resumed.",
+    "block_action_lbl": "Block Action",
+    "block_action_close": "Close Tab",
+    "block_action_calm": "Show Calm Gate Page",
+    "notice_block_action_close": "Blocked tabs will close safely (last tab stays open).",
+    "notice_block_action_calm": "Blocked tabs will open the Calm Gate page.",
     "cg_page_title": "Miqat Calm Gate — Take a Moment",
     "cg_topbar": "Miqat Calm Gate — Cool-Down",
     "cg_sound_on": "Sound On",
@@ -1149,6 +2077,12 @@ def build_x_guard_ext_i18n_js() -> str:
     "fb_ended_close": "Focus Lock ended. You may safely close this tab.",
     "fb_back": "Go Back",
     "fb_return": "Return to Page",
+    "cb_page_title": "Blocked by Content Guard — Miqat Guard",
+    "cb_badge": "🛡️ Miqat Content Guard Active",
+    "cb_h1": "Content Blocked",
+    "cb_sub": "This page or search query matched Miqat's adult/NSFW protection rules.",
+    "cb_reason_lbl": "Matched Rule",
+    "x_shield_search": "🛡️ Explicit Search Blocked by Miqat Guard",
     "sb_page_title": "Short-Form Video Paused — Miqat Guard",
     "sb_badge_default": "Short-Form Guard",
     "sb_paused_heading": "{platform} Paused",
@@ -1269,6 +2203,11 @@ def build_x_guard_ext_i18n_js() -> str:
     "notice_budget": "تم ضبط ميزانية المقاطع القصيرة اليومية على {n} د.",
     "notice_platform": "تم ضبط {platform} على {mode}.",
     "notice_resumed": "تم استئناف الحماية.",
+    "block_action_lbl": "إجراء الحظر",
+    "block_action_close": "إغلاق التبويب",
+    "block_action_calm": "عرض صفحة بوابة الهدوء",
+    "notice_block_action_close": "سيتم إغلاق التبويب المحظور فقط (آخر تبويب يبقى مفتوحًا).",
+    "notice_block_action_calm": "سيتم عرض صفحة بوابة الهدوء بدلًا من الإغلاق.",
     "cg_page_title": "بوابة هدوء ميقات — خذ لحظة",
     "cg_topbar": "بوابة هدوء ميقات — تهدئة",
     "cg_sound_on": "الصوت مفعّل",
@@ -1324,6 +2263,12 @@ def build_x_guard_ext_i18n_js() -> str:
     "fb_ended_close": "انتهى قفل التركيز. يمكنك إغلاق هذا التبويب بأمان.",
     "fb_back": "رجوع",
     "fb_return": "العودة إلى الصفحة",
+    "cb_page_title": "محظور بواسطة حارس المحتوى — حارس ميقات",
+    "cb_badge": "🛡️ حارس المحتوى في ميقات نشط",
+    "cb_h1": "تم حظر المحتوى",
+    "cb_sub": "طابقت هذه الصفحة أو عبارة البحث قواعد الحماية من المحتوى غير اللائق.",
+    "cb_reason_lbl": "القاعدة المطابقة",
+    "x_shield_search": "🛡️ تم حظر بحث غير لائق بواسطة حارس ميقات",
     "sb_page_title": "المقاطع القصيرة متوقفة — حارس ميقات",
     "sb_badge_default": "حارس المقاطع القصيرة",
     "sb_paused_heading": "تم إيقاف {platform} مؤقتًا",
@@ -1444,6 +2389,11 @@ def build_x_guard_ext_i18n_js() -> str:
     "notice_budget": "Kurzvideo-Tagesbudget auf {n} Min. gesetzt.",
     "notice_platform": "{platform} auf {mode} gesetzt.",
     "notice_resumed": "Schutz fortgesetzt.",
+    "block_action_lbl": "Blockier-Aktion",
+    "block_action_close": "Tab schließen",
+    "block_action_calm": "Calm-Gate-Seite anzeigen",
+    "notice_block_action_close": "Blockierte Tabs werden sicher geschlossen (letzter Tab bleibt offen).",
+    "notice_block_action_calm": "Blockierte Tabs zeigen die Calm-Gate-Seite.",
     "cg_page_title": "Miqat Ruhe-Tor — Einen Moment innehalten",
     "cg_topbar": "Miqat Ruhe-Tor — Abkühlung",
     "cg_sound_on": "Ton an",
@@ -1499,6 +2449,12 @@ def build_x_guard_ext_i18n_js() -> str:
     "fb_ended_close": "Fokus-Sperre beendet. Du kannst diesen Tab schließen.",
     "fb_back": "Zurück",
     "fb_return": "Zur Seite",
+    "cb_page_title": "Durch Inhaltsschutz blockiert — Miqat Guard",
+    "cb_badge": "🛡️ Miqat Inhaltsschutz aktiv",
+    "cb_h1": "Inhalt blockiert",
+    "cb_sub": "Diese Seite oder Suchanfrage entspricht den NSFW-Schutzregeln von Miqat.",
+    "cb_reason_lbl": "Ausgelöste Regel",
+    "x_shield_search": "🛡️ Explizite Suche durch Miqat Guard blockiert",
     "sb_page_title": "Kurzvideos pausiert — Miqat Guard",
     "sb_badge_default": "Kurzvideo-Schutz",
     "sb_paused_heading": "{platform} pausiert",
@@ -1619,6 +2575,11 @@ def build_x_guard_ext_i18n_js() -> str:
     "notice_budget": "Günlük kısa video bütçesi {n} dk yapıldı.",
     "notice_platform": "{platform}, {mode} olarak ayarlandı.",
     "notice_resumed": "Koruma sürdürüldü.",
+    "block_action_lbl": "Engelleme Eylemi",
+    "block_action_close": "Sekmeyi Kapat",
+    "block_action_calm": "Sakin Kapı Sayfasını Göster",
+    "notice_block_action_close": "Engellenen sekmeler güvenle kapatılır (son sekme açık kalır).",
+    "notice_block_action_calm": "Engellenen sekmelerde Sakin Kapı sayfası açılır.",
     "cg_page_title": "Miqat Sakin Kapı — Bir An Dur",
     "cg_topbar": "Miqat Sakin Kapı — Sakinleşme",
     "cg_sound_on": "Ses Açık",
@@ -1674,6 +2635,12 @@ def build_x_guard_ext_i18n_js() -> str:
     "fb_ended_close": "Odak Kilidi bitti. Bu sekmeyi kapatabilirsiniz.",
     "fb_back": "Geri Dön",
     "fb_return": "Sayfaya Dön",
+    "cb_page_title": "İçerik Koruyucu Tarafından Engellendi — Miqat Guard",
+    "cb_badge": "🛡️ Miqat İçerik Koruyucu Etkin",
+    "cb_h1": "İçerik Engellendi",
+    "cb_sub": "Bu sayfa veya arama sorgusu Miqat yetişkin içerik koruma kurallarıyla eşleşti.",
+    "cb_reason_lbl": "Eşleşen Kural",
+    "x_shield_search": "🛡️ Açık arama Miqat Guard tarafından engellendi",
     "sb_page_title": "Kısa Video Duraklatıldı — Miqat Guard",
     "sb_badge_default": "Kısa Video Koruması",
     "sb_paused_heading": "{platform} Duraklatıldı",
@@ -1794,6 +2761,11 @@ def build_x_guard_ext_i18n_js() -> str:
     "notice_budget": "Budget quotidien réglé sur {n} min.",
     "notice_platform": "{platform} réglé sur {mode}.",
     "notice_resumed": "Protection reprise.",
+    "block_action_lbl": "Action de blocage",
+    "block_action_close": "Fermer l'onglet",
+    "block_action_calm": "Afficher le Sas calme",
+    "notice_block_action_close": "Les onglets bloqués sont fermés (le dernier onglet reste ouvert).",
+    "notice_block_action_calm": "Les onglets bloqués ouvrent le Sas calme.",
     "cg_page_title": "Portail Calme Miqat — Prenez un instant",
     "cg_topbar": "Portail Calme Miqat — Apaisement",
     "cg_sound_on": "Son activé",
@@ -1849,6 +2821,12 @@ def build_x_guard_ext_i18n_js() -> str:
     "fb_ended_close": "Session terminée. Vous pouvez fermer cet onglet.",
     "fb_back": "Retour",
     "fb_return": "Revenir à la page",
+    "cb_page_title": "Bloqué par la Garde de contenu — Miqat Guard",
+    "cb_badge": "🛡️ Garde de contenu Miqat active",
+    "cb_h1": "Contenu bloqué",
+    "cb_sub": "Cette page ou recherche correspond aux règles de protection NSFW de Miqat.",
+    "cb_reason_lbl": "Règle correspondante",
+    "x_shield_search": "🛡️ Recherche explicite bloquée par Miqat Guard",
     "sb_page_title": "Vidéos courtes en pause — Miqat Guard",
     "sb_badge_default": "Garde formats courts",
     "sb_paused_heading": "{platform} en pause",
@@ -1969,6 +2947,11 @@ def build_x_guard_ext_i18n_js() -> str:
     "notice_budget": "Kuota harian video pendek diatur ke {n} mnt.",
     "notice_platform": "{platform} diatur ke {mode}.",
     "notice_resumed": "Perlindungan dilanjutkan.",
+    "block_action_lbl": "Tindakan Blokir",
+    "block_action_close": "Tutup Tab",
+    "block_action_calm": "Tampilkan Halaman Gerbang Tenang",
+    "notice_block_action_close": "Tab yang diblokir ditutup dengan aman (tab terakhir tetap terbuka).",
+    "notice_block_action_calm": "Tab yang diblokir menampilkan halaman Gerbang Tenang.",
     "cg_page_title": "Gerbang Tenang Miqat — Ambil Jeda",
     "cg_topbar": "Gerbang Tenang Miqat — Pendinginan",
     "cg_sound_on": "Suara Aktif",
@@ -2024,6 +3007,12 @@ def build_x_guard_ext_i18n_js() -> str:
     "fb_ended_close": "Kunci Fokus selesai. Kamu boleh menutup tab ini.",
     "fb_back": "Kembali",
     "fb_return": "Kembali ke Halaman",
+    "cb_page_title": "Diblokir oleh Penjaga Konten — Miqat Guard",
+    "cb_badge": "🛡️ Penjaga Konten Miqat Aktif",
+    "cb_h1": "Konten Diblokir",
+    "cb_sub": "Halaman atau pencarian ini cocok dengan aturan perlindungan konten dewasa Miqat.",
+    "cb_reason_lbl": "Aturan yang Cocok",
+    "x_shield_search": "🛡️ Pencarian eksplisit diblokir oleh Miqat Guard",
     "sb_page_title": "Video Pendek Dijeda — Miqat Guard",
     "sb_badge_default": "Penjaga Video Pendek",
     "sb_paused_heading": "{platform} Dijeda",
@@ -2144,6 +3133,11 @@ def build_x_guard_ext_i18n_js() -> str:
     "notice_budget": "روزانہ مختصر ویڈیو بجٹ {n} منٹ مقرر ہوا۔",
     "notice_platform": "{platform} کو {mode} پر سیٹ کیا گیا۔",
     "notice_resumed": "تحفظ بحال کر دیا گیا۔",
+    "block_action_lbl": "بلاک کرنے کا عمل",
+    "block_action_close": "ٹیب بند کریں",
+    "block_action_calm": "پرسکون گیٹ صفحہ دکھائیں",
+    "notice_block_action_close": "بلاک شدہ ٹیب محفوظ طریقے سے بند ہو گا (آخری ٹیب کھلا رہے گا)۔",
+    "notice_block_action_calm": "بلاک شدہ ٹیب پر پرسکون گیٹ صفحہ کھلے گا۔",
     "cg_page_title": "میقات پُرسکون دروازہ — ایک لمحہ ٹھہریں",
     "cg_topbar": "میقات پُرسکون دروازہ — سکون",
     "cg_sound_on": "آواز آن",
@@ -2199,6 +3193,12 @@ def build_x_guard_ext_i18n_js() -> str:
     "fb_ended_close": "فوکس لاک ختم۔ آپ یہ ٹیب بند کر سکتے ہیں۔",
     "fb_back": "واپس",
     "fb_return": "صفحے پر واپس جائیں",
+    "cb_page_title": "کانٹینٹ گارڈ نے بلاک کر دیا — میقات گارڈ",
+    "cb_badge": "🛡️ میقات کانٹینٹ گارڈ فعال ہے",
+    "cb_h1": "مواد بلاک کر دیا گیا",
+    "cb_sub": "یہ صفحہ یا تلاش کی اصطلاح میقات کے حفاظتی اصولوں سے مماثل تھی۔",
+    "cb_reason_lbl": "مماثل اصول",
+    "x_shield_search": "🛡️ غیر مناسب تلاش میقات گارڈ نے بلاک کر دی",
     "sb_page_title": "مختصر ویڈیو رکی ہوئی — میقات گارڈ",
     "sb_badge_default": "مختصر ویڈیو گارڈ",
     "sb_paused_heading": "{platform} روک دیا گیا",
@@ -2696,6 +3696,7 @@ def build_x_guard_background_js(default_mode: str = "hide_post", calm_levels: in
 const DEFAULT_STATE = {{
   enabled: true,
   mode: {json.dumps(mode)},
+  blockAction: "close_tab",
   calmLevels: {levels},
   urgesOvercome: 0,
   pausedUntil: 0,
@@ -2726,19 +3727,21 @@ const DEFAULT_STATE = {{
 
 const RESUME_ALARM = "resume_x_guard";
 const BRIDGE_ALARM = "bridge_poll_x_guard";
+const ROLLOVER_ALARM = "shorts_daily_rollover";
+const DEFAULT_ADULT_DOMAINS = {json.dumps(DEFAULT_ADULT_DOMAINS)};
+const DEFAULT_NSFW_KEYWORDS = {json.dumps(DEFAULT_NSFW_KEYWORDS)};
+const SEARCH_QUERY_PARAMS = {json.dumps(list(SEARCH_QUERY_PARAMS))};
 let pollTimer = null;
 let tabListenersAttached = false;
 let currentDesktopStatus = null;
+let currentBlockAction = "close_tab";
 let lastShortsSyncTs = 0;
 let shortsSyncInFlight = false;
 const lastBlockedTabTs = {{}};
 
-function localTodayKey() {{
+function getLocalDateKey() {{
   const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return y + "-" + m + "-" + day;
+  return `${{d.getFullYear()}}-${{String(d.getMonth() + 1).padStart(2, "0")}}-${{String(d.getDate()).padStart(2, "0")}}`;
 }}
 
 function normalizeShortsConfig(raw) {{
@@ -2752,21 +3755,56 @@ function normalizeShortsConfig(raw) {{
   return out;
 }}
 
-function normalizeShortsUsage(raw) {{
-  const today = localTodayKey();
-  const src = raw && typeof raw === "object" ? raw : {{}};
-  if (src.date !== today) {{
-    return Object.assign({{}}, DEFAULT_STATE.shortsUsage, {{ date: today }});
+function normalizeUsageForToday(usage) {{
+  const today = getLocalDateKey();
+  if (!usage || typeof usage !== "object" || usage.date !== today) {{
+    return {{
+      date: today,
+      youtube_shorts: 0,
+      instagram_reels: 0,
+      tiktok: 0,
+      facebook_reels: 0,
+      bonusMin: 0,
+      blockedToday: 0,
+    }};
   }}
   return {{
     date: today,
-    youtube_shorts: Math.max(0, Math.floor(Number(src.youtube_shorts || 0) || 0)),
-    instagram_reels: Math.max(0, Math.floor(Number(src.instagram_reels || 0) || 0)),
-    tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
-    facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
-    bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
-    blockedToday: Math.max(0, Math.floor(Number(src.blockedToday || 0) || 0)),
+    youtube_shorts: Math.max(0, Math.floor(Number(usage.youtube_shorts || 0) || 0)),
+    instagram_reels: Math.max(0, Math.floor(Number(usage.instagram_reels || 0) || 0)),
+    tiktok: Math.max(0, Math.floor(Number(usage.tiktok || 0) || 0)),
+    facebook_reels: Math.max(0, Math.floor(Number(usage.facebook_reels || 0) || 0)),
+    bonusMin: Math.max(0, Math.floor(Number(usage.bonusMin || 0) || 0)),
+    blockedToday: Math.max(0, Math.floor(Number(usage.blockedToday || 0) || 0)),
   }};
+}}
+
+function normalizeShortsUsage(raw) {{
+  return normalizeUsageForToday(raw);
+}}
+
+function ensureRolloverAlarm() {{
+  try {{
+    chrome.alarms.create(ROLLOVER_ALARM, {{ periodInMinutes: 15 }});
+  }} catch (_err) {{
+    // Ignore alarm errors in restricted environments
+  }}
+}}
+
+function resetStaleShortsUsageIfNeeded(callback) {{
+  const today = getLocalDateKey();
+  chrome.storage.local.get(["shortsUsage"], (items) => {{
+    const raw = items && items.shortsUsage;
+    if (!raw || typeof raw !== "object" || raw.date !== today) {{
+      const fresh = normalizeUsageForToday(null);
+      chrome.storage.local.set({{ shortsUsage: fresh }}, () => {{
+        syncShortsUsageToDesktopBridge(fresh);
+        if (typeof callback === "function") callback(fresh, true);
+      }});
+      return;
+    }}
+    if (typeof callback === "function") callback(normalizeUsageForToday(raw), false);
+  }});
 }}
 
 function classifyShortFormUrl(rawUrl) {{
@@ -2808,7 +3846,58 @@ function getDesktopCurfewReason(ds) {{
   return "";
 }}
 
-function recordBlockedIncrement(tabId, done) {{
+function normalizeBlockAction(val) {{
+  return val === "calm_gate" ? "calm_gate" : "close_tab";
+}}
+
+function closeBlockedTabSafely(tabId, windowId, fallbackUrl) {{
+  if (tabId === undefined || tabId === null || !chrome.tabs) return;
+  const safeFallback =
+    typeof fallbackUrl === "string" && fallbackUrl
+      ? fallbackUrl
+      : chrome.runtime.getURL("calm_gate.html?action=preview");
+  const navigateFallback = () => {{
+    try {{
+      if (typeof chrome.tabs.update === "function") {{
+        chrome.tabs.update(tabId, {{ url: safeFallback }});
+      }}
+    }} catch (_err) {{
+      // Tab may already be closed
+    }}
+  }};
+  if (typeof chrome.tabs.query !== "function") {{
+    navigateFallback();
+    return;
+  }}
+  const queryInfo =
+    windowId !== undefined && windowId !== null
+      ? {{ windowId }}
+      : {{ currentWindow: true }};
+  try {{
+    chrome.tabs.query(queryInfo, (tabs) => {{
+      if (
+        (chrome.runtime && chrome.runtime.lastError) ||
+        !Array.isArray(tabs) ||
+        tabs.length <= 1
+      ) {{
+        navigateFallback();
+        return;
+      }}
+      try {{
+        const maybePromise = chrome.tabs.remove(tabId);
+        if (maybePromise && typeof maybePromise.catch === "function") {{
+          maybePromise.catch(() => {{}});
+        }}
+      }} catch (_err) {{
+        navigateFallback();
+      }}
+    }});
+  }} catch (_err) {{
+    navigateFallback();
+  }}
+}}
+
+function recordContentBlockStats(tabId, countUrge, done) {{
   const key = String(tabId === undefined || tabId === null ? "global" : tabId);
   const now = Date.now();
   if (lastBlockedTabTs[key] && now - lastBlockedTabTs[key] < 1500) {{
@@ -2816,24 +3905,33 @@ function recordBlockedIncrement(tabId, done) {{
     return;
   }}
   lastBlockedTabTs[key] = now;
-  chrome.storage.local.get(["shortsUsage"], (items) => {{
-    const usage = normalizeShortsUsage(items && items.shortsUsage);
+  chrome.storage.local.get(["shortsUsage", "urgesOvercome"], (items) => {{
+    const usage = normalizeUsageForToday(items && items.shortsUsage);
     usage.blockedToday = Math.max(0, Number(usage.blockedToday || 0)) + 1;
-    chrome.storage.local.set({{ shortsUsage: usage }}, () => {{
+    const next = {{ shortsUsage: usage }};
+    if (countUrge) {{
+      next.urgesOvercome = Math.max(0, Number((items && items.urgesOvercome) || 0)) + 1;
+    }}
+    chrome.storage.local.set(next, () => {{
       if (typeof done === "function") done();
     }});
   }});
 }}
 
-function handleShortsSpaNavigation(tabId, rawUrl) {{
+function recordBlockedIncrement(tabId, done) {{
+  recordContentBlockStats(tabId, false, done);
+}}
+
+function handleShortsSpaNavigation(tabId, rawUrl, windowId) {{
   const platform = classifyShortFormUrl(rawUrl);
   if (!platform) return;
   if (typeof rawUrl === "string" && rawUrl.indexOf("shorts_blocked.html") !== -1) return;
 
-  chrome.storage.local.get(["shortsConfig", "shortsUsage", "desktopStatus"], (items) => {{
+  chrome.storage.local.get(["shortsConfig", "shortsUsage", "desktopStatus", "blockAction"], (items) => {{
     const cfg = normalizeShortsConfig(items && items.shortsConfig);
     const usage = normalizeShortsUsage(items && items.shortsUsage);
     const ds = (items && items.desktopStatus) || null;
+    const action = normalizeBlockAction((items && items.blockAction) || currentBlockAction);
     const curfewReason = getDesktopCurfewReason(ds);
     const mode = cfg[platform] || "hide";
     const usedSec =
@@ -2857,10 +3955,14 @@ function handleShortsSpaNavigation(tabId, rawUrl) {{
         "&reason=" +
         encodeURIComponent(blockReason);
       recordBlockedIncrement(tabId, () => {{
-        try {{
-          chrome.tabs.update(tabId, {{ url: blockedUrl }});
-        }} catch (_err) {{
-          // Tab may already be closed
+        if (action === "close_tab") {{
+          closeBlockedTabSafely(tabId, windowId, blockedUrl);
+        }} else {{
+          try {{
+            chrome.tabs.update(tabId, {{ url: blockedUrl }});
+          }} catch (_err) {{
+            // Tab may already be closed
+          }}
         }}
       }});
       return;
@@ -2898,34 +4000,23 @@ function ensureDefaultsAndResume() {{
       chrome.alarms.create(RESUME_ALARM, {{ when: pausedUntil }});
     }}
 
+    const today = getLocalDateKey();
+    if (!items.shortsUsage || typeof items.shortsUsage !== "object" || items.shortsUsage.date !== today) {{
+      updates.shortsUsage = normalizeUsageForToday(null);
+    }}
     const mergedToken = String(items.bridgeToken || "");
     const mergedPort = Number(items.bridgePort || 48731) || 48731;
     currentDesktopStatus = items.desktopStatus || null;
+    currentBlockAction = normalizeBlockAction(items.blockAction);
 
     const finalize = () => {{
       if (Object.keys(updates).length > 0) {{
         chrome.storage.local.set(updates, () => {{
-          if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
-    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
-      handleShortsSpaNavigation(tabId, changeInfo.url);
-    }}
-  }});
-}}
-
-ensureTabListeners();
+          ensureTabListeners();
           scheduleBridgePoll(250);
         }});
       }} else {{
-        if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
-    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
-      handleShortsSpaNavigation(tabId, changeInfo.url);
-    }}
-  }});
-}}
-
-ensureTabListeners();
+        ensureTabListeners();
         scheduleBridgePoll(250);
       }}
     }};
@@ -3125,23 +4216,150 @@ function evaluateTabForFocusLock(tab) {{
   }}
 }}
 
+function normalizeHostForBlock(rawHost) {{
+  let host = String(rawHost || "").trim().toLowerCase().replace(/\\.$/, "");
+  if (host.startsWith("www.") && host.indexOf(".", 4) !== -1) {{
+    host = host.slice(4);
+  }}
+  return host;
+}}
+
+function isDomainBlocked(hostname, customDomains) {{
+  const host = normalizeHostForBlock(hostname);
+  if (!host) return "";
+  const pool = DEFAULT_ADULT_DOMAINS.slice();
+  if (Array.isArray(customDomains)) {{
+    customDomains.forEach((d) => {{
+      const clean = normalizeHostForBlock(d);
+      if (clean && pool.indexOf(clean) === -1) pool.push(clean);
+    }});
+  }}
+  for (let i = 0; i < pool.length; i++) {{
+    const dom = pool[i];
+    if (host === dom || host.endsWith("." + dom)) return dom;
+  }}
+  return "";
+}}
+
+function keywordMatchesNormalized(kw, spaced, compact) {{
+  const kwLow = String(kw || "").trim().toLowerCase();
+  if (!kwLow || kwLow.length < 2) return false;
+  if (kwLow.indexOf(".") !== -1) {{
+    return spaced.indexOf(kwLow) !== -1;
+  }}
+  const kwSpaced = kwLow.replace(/[^a-z0-9]+/g, " ").trim();
+  const kwCompact = kwLow.replace(/[^a-z0-9]+/g, "");
+  if (!kwSpaced) return false;
+  const bounded = " " + spaced + " ";
+  if (bounded.indexOf(" " + kwSpaced + " ") !== -1) return true;
+  if (kwCompact.length >= 5 && compact.indexOf(kwCompact) !== -1) return true;
+  return false;
+}}
+
+function matchBlockedUrlOrQuery(rawUrl, customDomains, customKeywords) {{
+  if (!isGuardableHttpUrl(rawUrl)) return null;
+  let parsed;
+  try {{
+    parsed = new URL(rawUrl);
+  }} catch (_err) {{
+    return null;
+  }}
+  const matchedDom = isDomainBlocked(parsed.hostname, customDomains);
+  if (matchedDom) return {{ reason: "domain", value: matchedDom }};
+
+  const kws = DEFAULT_NSFW_KEYWORDS.slice();
+  if (Array.isArray(customKeywords)) {{
+    customKeywords.forEach((k) => {{
+      const clean = String(k || "").trim().toLowerCase();
+      if (clean.length >= 2 && kws.indexOf(clean) === -1) kws.push(clean);
+    }});
+  }}
+
+  const decodeNorm = (val) => {{
+    let decoded = String(val || "");
+    try {{
+      decoded = decodeURIComponent(decoded.replace(/\\+/g, " "));
+    }} catch (_err) {{
+      decoded = decoded.replace(/\\+/g, " ");
+    }}
+    const low = decoded.toLowerCase();
+    return {{
+      spaced: low.replace(/[^a-z0-9.]+/g, " ").trim(),
+      compact: low.replace(/[^a-z0-9]+/g, ""),
+    }};
+  }};
+
+  for (let i = 0; i < SEARCH_QUERY_PARAMS.length; i++) {{
+    const pName = SEARCH_QUERY_PARAMS[i];
+    const values = parsed.searchParams.getAll(pName);
+    for (let j = 0; j < values.length; j++) {{
+      const n = decodeNorm(values[j]);
+      if (!n.spaced && !n.compact) continue;
+      for (let k = 0; k < kws.length; k++) {{
+        if (keywordMatchesNormalized(kws[k], n.spaced, n.compact)) {{
+          return {{ reason: "search_query", value: kws[k] }};
+        }}
+      }}
+    }}
+  }}
+
+  const pathFrag = String(parsed.pathname || "") + " " + String(parsed.hash || "");
+  if (pathFrag.trim()) {{
+    const n = decodeNorm(pathFrag);
+    for (let k = 0; k < kws.length; k++) {{
+      if (keywordMatchesNormalized(kws[k], n.spaced, n.compact)) {{
+        return {{ reason: "url_keyword", value: kws[k] }};
+      }}
+    }}
+  }}
+  return null;
+}}
+
+function evaluateTabForContentBlock(tab) {{
+  if (!tab || tab.id === undefined || tab.id === null) return false;
+  const tabUrl = String(tab.url || "");
+  if (isIgnoredSpecialUrl(tabUrl) || !isGuardableHttpUrl(tabUrl)) return false;
+  const guard = (currentDesktopStatus && currentDesktopStatus.guard) || {{}};
+  const hit = matchBlockedUrlOrQuery(
+    tabUrl,
+    guard.custom_domains || [],
+    guard.custom_keywords || []
+  );
+  if (!hit) return false;
+  const label = hit.reason === "search_query"
+    ? "search: " + hit.value
+    : hit.value;
+  const fallbackUrl = chrome.runtime.getURL(
+    "focus_blocked.html?reason=content_block&label=" + encodeURIComponent(label)
+  );
+  recordContentBlockStats(tab.id, true, () => {{
+    chrome.storage.local.get(["blockAction"], (items) => {{
+      const action = normalizeBlockAction((items && items.blockAction) || currentBlockAction);
+      if (action === "close_tab") {{
+        closeBlockedTabSafely(tab.id, tab.windowId, fallbackUrl);
+      }} else {{
+        try {{
+          chrome.tabs.update(tab.id, {{ url: fallbackUrl }});
+        }} catch (_err) {{
+          // Tab may already be closed
+        }}
+      }}
+    }});
+  }});
+  return true;
+}}
+
 function enforceFocusLockOnActiveTab() {{
   if (!chrome.permissions || !chrome.tabs) return;
   chrome.permissions.contains({{ permissions: ["tabs"] }}, (granted) => {{
     if (!granted) return;
-    if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
-    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
-      handleShortsSpaNavigation(tabId, changeInfo.url);
-    }}
-  }});
-}}
-
-ensureTabListeners();
+    ensureTabListeners();
     try {{
       chrome.tabs.query({{ active: true, currentWindow: true }}, (tabs) => {{
         if (Array.isArray(tabs) && tabs[0]) {{
-          evaluateTabForFocusLock(tabs[0]);
+          if (!evaluateTabForContentBlock(tabs[0])) {{
+            evaluateTabForFocusLock(tabs[0]);
+          }}
         }}
       }});
     }} catch (_err) {{
@@ -3153,7 +4371,9 @@ ensureTabListeners();
 function handleTabUpdated(_tabId, changeInfo, tab) {{
   if (!tab) return;
   if (changeInfo && (changeInfo.url || changeInfo.title || changeInfo.status === "complete")) {{
-    evaluateTabForFocusLock(tab);
+    if (!evaluateTabForContentBlock(tab)) {{
+      evaluateTabForFocusLock(tab);
+    }}
   }}
 }}
 
@@ -3162,7 +4382,9 @@ function handleTabActivated(activeInfo) {{
   try {{
     chrome.tabs.get(activeInfo.tabId, (tab) => {{
       if (chrome.runtime.lastError) return;
-      evaluateTabForFocusLock(tab);
+      if (!evaluateTabForContentBlock(tab)) {{
+        evaluateTabForFocusLock(tab);
+      }}
     }});
   }} catch (_err) {{
     // Ignore tab lookup errors
@@ -3240,6 +4462,7 @@ function syncShortsUsageToDesktopBridge(usage) {{
   if (!usage || typeof usage !== "object") return;
   const now = Date.now();
   if (shortsSyncInFlight || now < lastShortsSyncTs + 5000) return;
+  const safeUsage = normalizeUsageForToday(usage);
 
   chrome.storage.local.get(["bridgeConnected", "bridgeToken", "bridgePort"], (items) => {{
     const connected = Boolean(items && items.bridgeConnected);
@@ -3248,11 +4471,13 @@ function syncShortsUsageToDesktopBridge(usage) {{
     if (!connected || !token) return;
 
     const payload = {{
-      date: String(usage.date || "").slice(0, 32),
-      youtube_shorts: Math.max(0, Math.floor(Number(usage.youtube_shorts || 0) || 0)),
-      instagram_reels: Math.max(0, Math.floor(Number(usage.instagram_reels || 0) || 0)),
-      tiktok: Math.max(0, Math.floor(Number(usage.tiktok || 0) || 0)),
-      facebook_reels: Math.max(0, Math.floor(Number(usage.facebook_reels || 0) || 0)),
+      date: safeUsage.date,
+      youtube_shorts: safeUsage.youtube_shorts,
+      instagram_reels: safeUsage.instagram_reels,
+      tiktok: safeUsage.tiktok,
+      facebook_reels: safeUsage.facebook_reels,
+      bonusMin: safeUsage.bonusMin,
+      blockedToday: safeUsage.blockedToday,
     }};
 
     lastShortsSyncTs = Date.now();
@@ -3288,16 +4513,22 @@ if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {{
       syncShortsUsageToDesktopBridge(msg.usage);
     }} else if (msg.type === "BRIDGE_POLL_NOW") {{
       ensureBridgeAlarm();
-      if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
-    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
-      handleShortsSpaNavigation(tabId, changeInfo.url);
-    }}
-  }});
-}}
-
-ensureTabListeners();
+      ensureTabListeners();
       pollDesktopBridge();
+    }} else if (msg.type === "CLOSE_THIS_TAB") {{
+      if (sender && sender.tab && sender.tab.id !== undefined) {{
+        const extOrigin = chrome.runtime.getURL("");
+        const safeFallback =
+          typeof msg.fallbackUrl === "string" && msg.fallbackUrl.startsWith(extOrigin)
+            ? msg.fallbackUrl
+            : chrome.runtime.getURL("calm_gate.html?action=preview");
+        recordContentBlockStats(sender.tab.id, Boolean(msg.countUrge), () => {{
+          closeBlockedTabSafely(sender.tab.id, sender.tab.windowId, safeFallback);
+          sendResponse({{ ok: true }});
+        }});
+        return true;
+      }}
+      sendResponse({{ ok: false }});
     }} else if (msg.type === "SHORTS_REDIRECT" && typeof msg.url === "string") {{
       const allowedPrefix = chrome.runtime.getURL("shorts_blocked.html");
       const canRedirect =
@@ -3309,12 +4540,20 @@ ensureTabListeners();
         typeof chrome.tabs.update === "function";
       if (canRedirect) {{
         recordBlockedIncrement(sender.tab.id, () => {{
-          try {{
-            chrome.tabs.update(sender.tab.id, {{ url: msg.url }});
-            sendResponse({{ ok: true }});
-          }} catch (_err) {{
-            sendResponse({{ ok: false }});
-          }}
+          chrome.storage.local.get(["blockAction"], (items) => {{
+            const action = normalizeBlockAction((items && items.blockAction) || currentBlockAction);
+            if (action === "close_tab") {{
+              closeBlockedTabSafely(sender.tab.id, sender.tab.windowId, msg.url);
+              sendResponse({{ ok: true, action: "close_tab" }});
+              return;
+            }}
+            try {{
+              chrome.tabs.update(sender.tab.id, {{ url: msg.url }});
+              sendResponse({{ ok: true, action: "calm_gate" }});
+            }} catch (_err) {{
+              sendResponse({{ ok: false }});
+            }}
+          }});
         }});
         return true;
       }} else {{
@@ -3326,15 +4565,7 @@ ensureTabListeners();
 
 if (chrome.permissions && chrome.permissions.onAdded && chrome.permissions.onAdded.addListener) {{
   chrome.permissions.onAdded.addListener(() => {{
-    if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
-    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
-      handleShortsSpaNavigation(tabId, changeInfo.url);
-    }}
-  }});
-}}
-
-ensureTabListeners();
+    ensureTabListeners();
     enforceFocusLockOnActiveTab();
     pollDesktopBridge();
   }});
@@ -3345,16 +4576,11 @@ chrome.storage.onChanged.addListener((changes, areaName) => {{
   if (changes.desktopStatus) {{
     currentDesktopStatus = changes.desktopStatus.newValue || null;
   }}
+  if (changes.blockAction) {{
+    currentBlockAction = normalizeBlockAction(changes.blockAction.newValue);
+  }}
   if (changes.bridgeConnected || changes.bridgeToken || changes.bridgePort) {{
-    if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
-    if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
-      handleShortsSpaNavigation(tabId, changeInfo.url);
-    }}
-  }});
-}}
-
-ensureTabListeners();
+    ensureTabListeners();
     scheduleBridgePoll(250);
   }}
 }});
@@ -3363,11 +4589,15 @@ chrome.runtime.onInstalled.addListener(() => {{
   chrome.storage.local.set({{ pendingUpdateVersion: "" }});
   ensureDefaultsAndResume();
   ensureBridgeAlarm();
+  ensureRolloverAlarm();
+  resetStaleShortsUsageIfNeeded();
 }});
 
 chrome.runtime.onStartup.addListener(() => {{
   ensureDefaultsAndResume();
   ensureBridgeAlarm();
+  ensureRolloverAlarm();
+  resetStaleShortsUsageIfNeeded();
 }});
 
 chrome.alarms.onAlarm.addListener((alarm) => {{
@@ -3376,19 +4606,23 @@ chrome.alarms.onAlarm.addListener((alarm) => {{
     chrome.storage.local.set({{ enabled: true, pausedUntil: 0 }});
   }} else if (alarm.name === BRIDGE_ALARM) {{
     pollDesktopBridge();
+  }} else if (alarm.name === ROLLOVER_ALARM) {{
+    resetStaleShortsUsageIfNeeded();
   }}
 }});
 
 if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {{
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo, _tab) => {{
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {{
     if (changeInfo && typeof changeInfo.url === "string" && changeInfo.url) {{
-      handleShortsSpaNavigation(tabId, changeInfo.url);
+      handleShortsSpaNavigation(tabId, changeInfo.url, tab && tab.windowId);
     }}
   }});
 }}
 
 ensureTabListeners();
 ensureBridgeAlarm();
+ensureRolloverAlarm();
+resetStaleShortsUsageIfNeeded();
 scheduleBridgePoll(400);
 """
 
@@ -3432,6 +4666,7 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
   const SHOW_LABELS = {json.dumps(show_labels, ensure_ascii=False)};
   const PROFILE_BTN_LABELS = {json.dumps(profile_btn_labels, ensure_ascii=False)};
   const SETTING_LABELS = {json.dumps(setting_labels, ensure_ascii=False)};
+  const X_EXPLICIT_KEYWORDS = {json.dumps(DEFAULT_NSFW_KEYWORDS, ensure_ascii=False)};
   const SHIELD_ATTR = "data-xguard-blocked";
   const HIDDEN_TWEET_ATTR = "data-xguard-hidden-tweet";
 
@@ -3449,7 +4684,46 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
   syncLang(null);
   let guardEnabled = true;
   let activeMode = MODE;
+  let blockAction = "close_tab";
   let pausedUntil = 0;
+  let customKeywords = [];
+
+  function combinedExplicitKeywords() {{
+    const pool = X_EXPLICIT_KEYWORDS.slice();
+    if (Array.isArray(customKeywords)) {{
+      customKeywords.forEach((k) => {{
+        const clean = String(k || "").trim().toLowerCase();
+        if (clean.length >= 2 && pool.indexOf(clean) === -1) pool.push(clean);
+      }});
+    }}
+    return pool;
+  }}
+
+  function matchExplicitKeyword(rawText) {{
+    let decoded = String(rawText || "");
+    try {{
+      decoded = decodeURIComponent(decoded.replace(/\\+/g, " "));
+    }} catch (_err) {{
+      decoded = decoded.replace(/\\+/g, " ");
+    }}
+    const low = decoded.toLowerCase();
+    const spaced = " " + low.replace(/[^a-z0-9.]+/g, " ").trim() + " ";
+    const compact = low.replace(/[^a-z0-9]+/g, "");
+    const kws = combinedExplicitKeywords();
+    for (let i = 0; i < kws.length; i++) {{
+      const kw = String(kws[i] || "").trim().toLowerCase();
+      if (!kw || kw.length < 2) continue;
+      if (kw.indexOf(".") !== -1) {{
+        if (spaced.indexOf(kw) !== -1) return kw;
+      }} else {{
+        const kwSpaced = kw.replace(/[^a-z0-9]+/g, " ").trim();
+        const kwCompact = kw.replace(/[^a-z0-9]+/g, "");
+        if (kwSpaced && spaced.indexOf(" " + kwSpaced + " ") !== -1) return kw;
+        if (kwCompact.length >= 5 && compact.indexOf(kwCompact) !== -1) return kw;
+      }}
+    }}
+    return "";
+  }}
 
   function isProtectionActive() {{
     if (pausedUntil > 0 && Date.now() >= pausedUntil) {{
@@ -3579,6 +4853,11 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
       if (tweet.getAttribute(SHIELD_ATTR) === "1" || tweet.getAttribute(HIDDEN_TWEET_ATTR) === "1") {{
         return;
       }}
+      const textNode = tweet.querySelector('[data-testid="tweetText"]');
+      if (textNode && matchExplicitKeyword(textNode.textContent)) {{
+        blockMediaContainer(tweet, tweet);
+        return;
+      }}
       if (!hasAnyPhrase(tweet.textContent, WARNING_PHRASES)) return;
 
       const btns = Array.from(tweet.querySelectorAll('button, [role="button"]')).filter(isShowButton);
@@ -3592,6 +4871,39 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
       }}
       blockMediaContainer(container || btn.parentElement || tweet, tweet);
     }});
+  }}
+
+  function scanSearchQuery() {{
+    if (!isProtectionActive()) return;
+    const path = (window.location.pathname || "").toLowerCase();
+    if (path.indexOf("/search") !== 0) return;
+    let params;
+    try {{
+      params = new URLSearchParams(window.location.search || "");
+    }} catch (_err) {{
+      return;
+    }}
+    const q = params.get("q") || "";
+    if (!q || !matchExplicitKeyword(q)) return;
+    const timeline = document.querySelector('[aria-label*="Timeline: Search" i], main [data-testid="primaryColumn"] section');
+    if (timeline && timeline.getAttribute(SHIELD_ATTR) !== "1") {{
+      timeline.setAttribute(SHIELD_ATTR, "1");
+      timeline.replaceChildren(
+        createShieldElement(trX("x_shield_search", "🛡️ Explicit Search Blocked by Miqat Guard"))
+      );
+      if (
+        blockAction === "close_tab" &&
+        typeof chrome !== "undefined" &&
+        chrome.runtime &&
+        typeof chrome.runtime.sendMessage === "function"
+      ) {{
+        try {{
+          chrome.runtime.sendMessage({{ type: "CLOSE_THIS_TAB", countUrge: true }});
+        }} catch (_err) {{
+          // Ignore messaging errors
+        }}
+      }}
+    }}
   }}
 
   function scanProfileWarning() {{
@@ -3655,6 +4967,7 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
     try {{
       applyLiveModeVisibility();
       if (!isProtectionActive()) return;
+      scanSearchQuery();
       scanTweets();
       scanProfileWarning();
       lockSensitiveSetting();
@@ -3673,13 +4986,16 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
     if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) {{
       return;
     }}
-    chrome.storage.local.get(["enabled", "mode", "pausedUntil", "desktopStatus"], (items) => {{
+    chrome.storage.local.get(["enabled", "mode", "blockAction", "pausedUntil", "desktopStatus"], (items) => {{
       if (items.enabled !== undefined) guardEnabled = Boolean(items.enabled);
       if (items.mode === "hide_post" || items.mode === "replace_badge") {{
         activeMode = items.mode;
       }}
+      blockAction = items.blockAction === "calm_gate" ? "calm_gate" : "close_tab";
       pausedUntil = Number(items.pausedUntil || 0);
-      syncLang(items.desktopStatus || null);
+      const ds = items.desktopStatus || null;
+      customKeywords = (ds && ds.guard && Array.isArray(ds.guard.custom_keywords)) ? ds.guard.custom_keywords : [];
+      syncLang(ds);
       runScan();
     }});
 
@@ -3689,8 +5005,15 @@ def build_x_guard_content_js(mode: str = "hide_post") -> str:
       if (changes.mode && (changes.mode.newValue === "hide_post" || changes.mode.newValue === "replace_badge")) {{
         activeMode = changes.mode.newValue;
       }}
+      if (changes.blockAction) {{
+        blockAction = changes.blockAction.newValue === "calm_gate" ? "calm_gate" : "close_tab";
+      }}
       if (changes.pausedUntil) pausedUntil = Number(changes.pausedUntil.newValue || 0);
-      if (changes.desktopStatus) syncLang(changes.desktopStatus.newValue || null);
+      if (changes.desktopStatus) {{
+        const ds = changes.desktopStatus.newValue || null;
+        customKeywords = (ds && ds.guard && Array.isArray(ds.guard.custom_keywords)) ? ds.guard.custom_keywords : [];
+        syncLang(ds);
+      }}
       runScan();
     }});
   }}
@@ -3795,6 +5118,12 @@ def build_x_guard_popup_html() -> str:
         <option value="5" data-i18n="levels_5">5 Levels (Recommended)</option>
         <option value="6" data-i18n="levels_6">6 Levels</option>
         <option value="7" data-i18n="levels_7">7 Levels (Deep Reset)</option>
+      </select>
+
+      <label class="field-lbl field-gap" for="blockActionSelect" data-i18n="block_action_lbl">Block Action</label>
+      <select id="blockActionSelect" class="control">
+        <option value="close_tab" data-i18n="block_action_close">Close Tab</option>
+        <option value="calm_gate" data-i18n="block_action_calm">Show Calm Gate Page</option>
       </select>
     </section>
 
@@ -4325,6 +5654,7 @@ def build_x_guard_popup_js() -> str:
   const bridgeMsg = document.getElementById("bridgeMsg");
   const modeSelect = document.getElementById("modeSelect");
   const levelsSelect = document.getElementById("levelsSelect");
+  const blockActionSelect = document.getElementById("blockActionSelect");
   const shortsUsageBadge = document.getElementById("shortsUsageBadge");
   const shortsBudgetSelect = document.getElementById("shortsBudgetSelect");
   const shortsSelects = {
@@ -4384,6 +5714,7 @@ def build_x_guard_popup_js() -> str:
   const STORAGE_KEYS = [
     "enabled",
     "mode",
+    "blockAction",
     "calmLevels",
     "urgesOvercome",
     "pausedUntil",
@@ -4401,6 +5732,7 @@ def build_x_guard_popup_js() -> str:
   let state = {
     enabled: true,
     mode: "hide_post",
+    blockAction: "close_tab",
     calmLevels: 5,
     urgesOvercome: 0,
     pausedUntil: 0,
@@ -4415,12 +5747,9 @@ def build_x_guard_popup_js() -> str:
     shortsUsage: Object.assign({}, DEFAULT_SHORTS_USAGE),
   };
 
-  function todayKey() {
+  function getLocalDateKey() {
     const d = new Date();
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    return y + "-" + m + "-" + day;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
   function normalizeShortsConfig(raw) {
@@ -4435,21 +5764,32 @@ def build_x_guard_popup_js() -> str:
     return out;
   }
 
-  function normalizeShortsUsage(raw) {
-    const today = todayKey();
-    const src = raw && typeof raw === "object" ? raw : {};
-    if (src.date !== today) {
-      return Object.assign({}, DEFAULT_SHORTS_USAGE, { date: today });
+  function normalizeUsageForToday(usage) {
+    const today = getLocalDateKey();
+    if (!usage || typeof usage !== "object" || usage.date !== today) {
+      return {
+        date: today,
+        youtube_shorts: 0,
+        instagram_reels: 0,
+        tiktok: 0,
+        facebook_reels: 0,
+        bonusMin: 0,
+        blockedToday: 0,
+      };
     }
     return {
       date: today,
-      youtube_shorts: Math.max(0, Math.floor(Number(src.youtube_shorts || 0) || 0)),
-      instagram_reels: Math.max(0, Math.floor(Number(src.instagram_reels || 0) || 0)),
-      tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
-      facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
-      bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
-      blockedToday: Math.max(0, Math.floor(Number(src.blockedToday || 0) || 0)),
+      youtube_shorts: Math.max(0, Math.floor(Number(usage.youtube_shorts || 0) || 0)),
+      instagram_reels: Math.max(0, Math.floor(Number(usage.instagram_reels || 0) || 0)),
+      tiktok: Math.max(0, Math.floor(Number(usage.tiktok || 0) || 0)),
+      facebook_reels: Math.max(0, Math.floor(Number(usage.facebook_reels || 0) || 0)),
+      bonusMin: Math.max(0, Math.floor(Number(usage.bonusMin || 0) || 0)),
+      blockedToday: Math.max(0, Math.floor(Number(usage.blockedToday || 0) || 0)),
     };
+  }
+
+  function normalizeShortsUsage(raw) {
+    return normalizeUsageForToday(raw);
   }
 
   function formatMMSS(sec) {
@@ -4462,7 +5802,13 @@ def build_x_guard_popup_js() -> str:
   function renderShortsSection(lock) {
     if (!shortsBudgetSelect || !shortsUsageBadge) return;
     const sc = normalizeShortsConfig(state.shortsConfig);
-    const su = normalizeShortsUsage(state.shortsUsage);
+    const today = getLocalDateKey();
+    const rawDate = state.shortsUsage && typeof state.shortsUsage === "object" ? state.shortsUsage.date : "";
+    const su = normalizeUsageForToday(state.shortsUsage);
+    if (rawDate !== today) {
+      state.shortsUsage = su;
+      chrome.storage.local.set({ shortsUsage: su });
+    }
     const modes = [sc.youtube_shorts, sc.instagram_reels, sc.tiktok, sc.facebook_reels];
     const allHide = modes.every((m) => m === "hide");
     const anyBudget = modes.some((m) => m === "budget");
@@ -4702,6 +6048,9 @@ def build_x_guard_popup_js() -> str:
     urgesBadge.textContent = tr("urges_badge", { count: displayUrges });
     modeSelect.value = state.mode;
     levelsSelect.value = String(state.calmLevels);
+    if (blockActionSelect) {
+      blockActionSelect.value = state.blockAction === "calm_gate" ? "calm_gate" : "close_tab";
+    }
 
     // Disable weakening options while Desktop Strict Cooldown is active
     Array.from(modeSelect.options).forEach((opt) => {
@@ -4755,9 +6104,14 @@ def build_x_guard_popup_js() -> str:
 
   function loadState() {
     chrome.storage.local.get(STORAGE_KEYS, (items) => {
+      const today = getLocalDateKey();
+      const rawUsage = items.shortsUsage;
+      const freshUsage = normalizeUsageForToday(rawUsage);
+      const isStaleUsage = !rawUsage || typeof rawUsage !== "object" || rawUsage.date !== today;
       state = {
         enabled: items.enabled !== undefined ? Boolean(items.enabled) : true,
         mode: items.mode === "replace_badge" ? "replace_badge" : "hide_post",
+        blockAction: items.blockAction === "calm_gate" ? "calm_gate" : "close_tab",
         calmLevels: Math.max(3, Math.min(7, Number(items.calmLevels || 5))),
         urgesOvercome: Math.max(0, Number(items.urgesOvercome || 0)),
         pausedUntil: Number(items.pausedUntil || 0),
@@ -4769,8 +6123,11 @@ def build_x_guard_popup_js() -> str:
         uiTheme: String(items.uiTheme || "nocturnal_emerald"),
         pendingUpdateVersion: String(items.pendingUpdateVersion || "").trim(),
         shortsConfig: normalizeShortsConfig(items.shortsConfig),
-        shortsUsage: normalizeShortsUsage(items.shortsUsage),
+        shortsUsage: freshUsage,
       };
+      if (isStaleUsage) {
+        chrome.storage.local.set({ shortsUsage: freshUsage });
+      }
       render();
     });
   }
@@ -4991,6 +6348,20 @@ def build_x_guard_popup_js() -> str:
     levelsSelect.value = String(state.calmLevels);
     openCalmGate({ action: "levels", value: String(nextLevels) });
   });
+
+  if (blockActionSelect) {
+    blockActionSelect.addEventListener("change", () => {
+      const nextAction = blockActionSelect.value === "calm_gate" ? "calm_gate" : "close_tab";
+      if (nextAction === state.blockAction) return;
+      state.blockAction = nextAction;
+      chrome.storage.local.set({ blockAction: nextAction }, () => {
+        render();
+        showNotice(
+          tr(nextAction === "close_tab" ? "notice_block_action_close" : "notice_block_action_calm")
+        );
+      });
+    });
+  }
 
   if (shortsBudgetSelect) {
     shortsBudgetSelect.addEventListener("change", () => {
@@ -5562,12 +6933,37 @@ def build_x_guard_calm_gate_js() -> str:
     return ACTION === "mode" || ACTION === "levels" || isShortsAction();
   }
 
-  function todayKey() {
+  function getLocalDateKey() {
     const d = new Date();
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    return y + "-" + m + "-" + day;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  function normalizeUsageForToday(usage) {
+    const today = getLocalDateKey();
+    if (!usage || typeof usage !== "object" || usage.date !== today) {
+      return {
+        date: today,
+        youtube_shorts: 0,
+        instagram_reels: 0,
+        tiktok: 0,
+        facebook_reels: 0,
+        bonusMin: 0,
+        blockedToday: 0,
+      };
+    }
+    return {
+      date: today,
+      youtube_shorts: Math.max(0, Math.floor(Number(usage.youtube_shorts || 0) || 0)),
+      instagram_reels: Math.max(0, Math.floor(Number(usage.instagram_reels || 0) || 0)),
+      tiktok: Math.max(0, Math.floor(Number(usage.tiktok || 0) || 0)),
+      facebook_reels: Math.max(0, Math.floor(Number(usage.facebook_reels || 0) || 0)),
+      bonusMin: Math.max(0, Math.floor(Number(usage.bonusMin || 0) || 0)),
+      blockedToday: Math.max(0, Math.floor(Number(usage.blockedToday || 0) || 0)),
+    };
+  }
+
+  function todayKey() {
+    return getLocalDateKey();
   }
 
   function isCurfewBlockingExtend() {
@@ -6154,12 +7550,8 @@ def build_x_guard_calm_gate_js() -> str:
         chrome.storage.local.set({ shortsConfig: cur }, closeTab);
       });
     } else if (ACTION === "shorts_extend") {
-      const today = todayKey();
       chrome.storage.local.get(["shortsUsage"], (items) => {
-        const raw = items.shortsUsage && typeof items.shortsUsage === "object" ? items.shortsUsage : {};
-        const cur = raw.date === today
-          ? Object.assign({}, DEFAULT_SHORTS_USAGE, raw, { date: today })
-          : Object.assign({}, DEFAULT_SHORTS_USAGE, { date: today });
+        const cur = normalizeUsageForToday(items && items.shortsUsage);
         cur.bonusMin = Math.max(0, Math.floor(Number(cur.bonusMin || 0) || 0)) + MINUTES;
         chrome.storage.local.set({ shortsUsage: cur }, closeTab);
       });
@@ -6454,12 +7846,29 @@ def build_x_guard_focus_blocked_js() -> str:
     if (THEME) THEME.applyTheme(THEME.resolveTheme(ds, savedUiTheme));
     if (!I18N) return;
     I18N.setLang(I18N.resolveLang(ds), true);
+    if (isContentBlock) {
+      document.title = I18N.t("cb_page_title");
+      const badgeEl = document.querySelector(".badge");
+      const h1El = document.querySelector("h1");
+      const subEl = document.querySelector(".subtitle");
+      const allowedLblEl = document.querySelector(".allowed-label");
+      const countdownBox = document.querySelector(".countdown-box");
+      if (badgeEl) badgeEl.textContent = I18N.t("cb_badge");
+      if (h1El) h1El.textContent = I18N.t("cb_h1");
+      if (subEl) subEl.textContent = I18N.t("cb_sub");
+      if (allowedLblEl) allowedLblEl.textContent = I18N.t("cb_reason_lbl");
+      if (countdownBox) countdownBox.hidden = true;
+      if (rawLabel.trim()) allowedVal.textContent = rawLabel.trim();
+      return;
+    }
     document.title = I18N.t("fb_page_title");
     I18N.applyDom();
     if (rawLabel.trim()) allowedVal.textContent = rawLabel.trim();
   }
 
   const params = new URLSearchParams(window.location.search);
+  const rawReason = params.get("reason") || "";
+  const isContentBlock = rawReason === "content_block";
   const rawTarget = params.get("target") || "";
   const rawLabel = params.get("label") || "";
 
@@ -6530,6 +7939,9 @@ def build_x_guard_focus_blocked_js() -> str:
 
   function applyDesktopStatus(ds) {
     applyI18n(ds);
+    if (isContentBlock) {
+      return;
+    }
     if (!ds || !ds.focus_lock) {
       return;
     }
@@ -6663,12 +8075,9 @@ def build_x_guard_shorts_regulator_js() -> str:
 
   debugLog("boot", HOST, PLATFORM, window.location.href);
 
-  function todayKey() {
+  function getLocalDateKey() {
     const d = new Date();
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    return y + "-" + m + "-" + day;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
   function normalizeConfig(raw) {
@@ -6682,21 +8091,32 @@ def build_x_guard_shorts_regulator_js() -> str:
     return out;
   }
 
-  function normalizeUsage(raw) {
-    const today = todayKey();
-    const src = raw && typeof raw === "object" ? raw : {};
-    if (src.date !== today) {
-      return Object.assign({}, DEFAULT_SHORTS_USAGE, { date: today });
+  function normalizeUsageForToday(usage) {
+    const today = getLocalDateKey();
+    if (!usage || typeof usage !== "object" || usage.date !== today) {
+      return {
+        date: today,
+        youtube_shorts: 0,
+        instagram_reels: 0,
+        tiktok: 0,
+        facebook_reels: 0,
+        bonusMin: 0,
+        blockedToday: 0,
+      };
     }
     return {
       date: today,
-      youtube_shorts: Math.max(0, Math.floor(Number(src.youtube_shorts || 0) || 0)),
-      instagram_reels: Math.max(0, Math.floor(Number(src.instagram_reels || 0) || 0)),
-      tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
-      facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
-      bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
-      blockedToday: Math.max(0, Math.floor(Number(src.blockedToday || 0) || 0)),
+      youtube_shorts: Math.max(0, Math.floor(Number(usage.youtube_shorts || 0) || 0)),
+      instagram_reels: Math.max(0, Math.floor(Number(usage.instagram_reels || 0) || 0)),
+      tiktok: Math.max(0, Math.floor(Number(usage.tiktok || 0) || 0)),
+      facebook_reels: Math.max(0, Math.floor(Number(usage.facebook_reels || 0) || 0)),
+      bonusMin: Math.max(0, Math.floor(Number(usage.bonusMin || 0) || 0)),
+      blockedToday: Math.max(0, Math.floor(Number(usage.blockedToday || 0) || 0)),
     };
+  }
+
+  function normalizeUsage(raw) {
+    return normalizeUsageForToday(raw);
   }
 
   function isBlockedPage() {
@@ -7132,6 +8552,7 @@ def build_x_guard_shorts_regulator_js() -> str:
   }
 
   function flushUsageToStorage(forceSync) {
+    shortsUsage = normalizeUsageForToday(shortsUsage);
     const snapshot = Object.assign({}, shortsUsage);
     try {
       chrome.storage.local.set({ shortsUsage: snapshot });
@@ -7161,9 +8582,9 @@ def build_x_guard_shorts_regulator_js() -> str:
   function enforceState() {
     if (!storageReady || isBlockedPage()) return;
 
-    const today = todayKey();
-    if (shortsUsage.date !== today) {
-      shortsUsage = normalizeUsage({ date: today });
+    const prevDate = shortsUsage && shortsUsage.date;
+    shortsUsage = normalizeUsageForToday(shortsUsage);
+    if (prevDate !== shortsUsage.date) {
       saveUsageAndMaybeSync(true);
     }
 
@@ -7258,10 +8679,11 @@ def build_x_guard_shorts_regulator_js() -> str:
       return;
     }
 
-    const today = todayKey();
-    if (shortsUsage.date !== today) {
-      shortsUsage = normalizeUsage({ date: today });
+    const prevDate = shortsUsage && shortsUsage.date;
+    shortsUsage = normalizeUsageForToday(shortsUsage);
+    if (prevDate !== shortsUsage.date) {
       unsavedTicks = 0;
+      flushUsageToStorage(true);
     }
 
     shortsUsage[PLATFORM] = Math.max(0, Number(shortsUsage[PLATFORM] || 0)) + 1;
@@ -7310,8 +8732,14 @@ def build_x_guard_shorts_regulator_js() -> str:
     }
     try {
       chrome.storage.local.get(["shortsConfig", "shortsUsage", "desktopStatus", "uiTheme"], (items) => {
+        const today = getLocalDateKey();
+        const rawUsage = items && items.shortsUsage;
+        const isStale = !rawUsage || typeof rawUsage !== "object" || rawUsage.date !== today;
         shortsConfig = normalizeConfig(items && items.shortsConfig);
-        shortsUsage = normalizeUsage(items && items.shortsUsage);
+        shortsUsage = normalizeUsageForToday(rawUsage);
+        if (isStale) {
+          chrome.storage.local.set({ shortsUsage: Object.assign({}, shortsUsage) });
+        }
         desktopStatus = (items && items.desktopStatus) || null;
         savedUiTheme = String((items && items.uiTheme) || "nocturnal_emerald");
         storageReady = true;
@@ -7327,17 +8755,33 @@ def build_x_guard_shorts_regulator_js() -> str:
           shortsConfig = normalizeConfig(changes.shortsConfig.newValue);
         }
         if (changes.shortsUsage) {
-          const incoming = normalizeUsage(changes.shortsUsage.newValue);
-          if (incoming.date === shortsUsage.date) {
-            shortsUsage = {
-              date: incoming.date,
-              youtube_shorts: Math.max(shortsUsage.youtube_shorts, incoming.youtube_shorts),
-              instagram_reels: Math.max(shortsUsage.instagram_reels, incoming.instagram_reels),
-              tiktok: Math.max(shortsUsage.tiktok, incoming.tiktok),
-              facebook_reels: Math.max(shortsUsage.facebook_reels, incoming.facebook_reels),
-              bonusMin: incoming.bonusMin,
-              blockedToday: Math.max(shortsUsage.blockedToday, incoming.blockedToday),
-            };
+          const today = getLocalDateKey();
+          const rawPrevDate = shortsUsage && shortsUsage.date;
+          const rawIncoming = changes.shortsUsage.newValue;
+          const rawIncomingDate = rawIncoming && typeof rawIncoming === "object" ? rawIncoming.date : "";
+          const curToday = normalizeUsageForToday(shortsUsage);
+          const incoming = normalizeUsageForToday(rawIncoming);
+          if (rawPrevDate === today && rawIncomingDate === today) {
+            const incomingTotal =
+              incoming.youtube_shorts +
+              incoming.instagram_reels +
+              incoming.tiktok +
+              incoming.facebook_reels +
+              incoming.blockedToday;
+            if (incomingTotal === 0) {
+              shortsUsage = incoming;
+              unsavedTicks = 0;
+            } else {
+              shortsUsage = {
+                date: today,
+                youtube_shorts: Math.max(curToday.youtube_shorts, incoming.youtube_shorts),
+                instagram_reels: Math.max(curToday.instagram_reels, incoming.instagram_reels),
+                tiktok: Math.max(curToday.tiktok, incoming.tiktok),
+                facebook_reels: Math.max(curToday.facebook_reels, incoming.facebook_reels),
+                bonusMin: incoming.bonusMin,
+                blockedToday: Math.max(curToday.blockedToday, incoming.blockedToday),
+              };
+            }
           } else {
             shortsUsage = incoming;
             unsavedTicks = 0;
@@ -7677,28 +9121,37 @@ def build_x_guard_shorts_blocked_js() -> str:
   let desktopStatus = null;
   let savedUiTheme = "nocturnal_emerald";
 
-  function todayKey() {
+  function getLocalDateKey() {
     const d = new Date();
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    return y + "-" + m + "-" + day;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
-  function normalizeUsage(raw) {
-    const today = todayKey();
-    const src = raw && typeof raw === "object" ? raw : {};
-    if (src.date !== today) {
-      return Object.assign({}, DEFAULT_SHORTS_USAGE, { date: today });
+  function normalizeUsageForToday(usage) {
+    const today = getLocalDateKey();
+    if (!usage || typeof usage !== "object" || usage.date !== today) {
+      return {
+        date: today,
+        youtube_shorts: 0,
+        instagram_reels: 0,
+        tiktok: 0,
+        facebook_reels: 0,
+        bonusMin: 0,
+        blockedToday: 0,
+      };
     }
     return {
       date: today,
-      youtube_shorts: Math.max(0, Math.floor(Number(src.youtube_shorts || 0) || 0)),
-      instagram_reels: Math.max(0, Math.floor(Number(src.instagram_reels || 0) || 0)),
-      tiktok: Math.max(0, Math.floor(Number(src.tiktok || 0) || 0)),
-      facebook_reels: Math.max(0, Math.floor(Number(src.facebook_reels || 0) || 0)),
-      bonusMin: Math.max(0, Math.floor(Number(src.bonusMin || 0) || 0)),
+      youtube_shorts: Math.max(0, Math.floor(Number(usage.youtube_shorts || 0) || 0)),
+      instagram_reels: Math.max(0, Math.floor(Number(usage.instagram_reels || 0) || 0)),
+      tiktok: Math.max(0, Math.floor(Number(usage.tiktok || 0) || 0)),
+      facebook_reels: Math.max(0, Math.floor(Number(usage.facebook_reels || 0) || 0)),
+      bonusMin: Math.max(0, Math.floor(Number(usage.bonusMin || 0) || 0)),
+      blockedToday: Math.max(0, Math.floor(Number(usage.blockedToday || 0) || 0)),
     };
+  }
+
+  function normalizeUsage(raw) {
+    return normalizeUsageForToday(raw);
   }
 
   function formatMMSS(sec) {
@@ -7953,7 +9406,7 @@ class _KWinGuardBridge(QObject):
 
 
 class KWinContentGuard(QObject):
-    """Monitors browser window captions on KDE Plasma 6 Wayland and closes/minimizes matches."""
+    """Monitors browser window captions on KDE Plasma 6 Wayland without closing browser apps."""
 
     window_blocked = pyqtSignal(str, str)  # (app, matched_keyword)
 
@@ -7967,21 +9420,22 @@ class KWinContentGuard(QObject):
         self._active = False
         self._dbus_registered = False
 
-        try:
-            bus = QDBusConnection.sessionBus()
-            if bus is not None and bus.isConnected():
-                self.bus = bus
-                self._dbus_registered = bool(
-                    self.bus.registerService(self.service_name)
-                    and self.bus.registerObject(
-                        GUARD_PATH,
-                        self.bridge,
-                        QDBusConnection.RegisterOption.ExportAllSlots,
+        if not IS_WINDOWS and HAS_QT_DBUS and QDBusConnection is not None:
+            try:
+                bus = QDBusConnection.sessionBus()
+                if bus is not None and bus.isConnected():
+                    self.bus = bus
+                    self._dbus_registered = bool(
+                        self.bus.registerService(self.service_name)
+                        and self.bus.registerObject(
+                            GUARD_PATH,
+                            self.bridge,
+                            QDBusConnection.RegisterOption.ExportAllSlots,
+                        )
                     )
-                )
-        except Exception:
-            self.bus = None
-            self._dbus_registered = False
+            except Exception:
+                self.bus = None
+                self._dbus_registered = False
 
         atexit.register(self.stop)
 
@@ -8069,11 +9523,9 @@ class KWinContentGuard(QObject):
                 if (id && lastReported[id] === sig) return;
                 if (id) lastReported[id] = sig;
 
+                // Never close or kill entire browser windows (Edge/Chrome/Firefox/Brave).
+                // Tab-level closing is delegated to the Miqat Guard MV3 extension via bridge.
                 if (ACTION === "minimize") {{
-                    w.minimized = true;
-                }} else if (typeof w.closeWindow === "function") {{
-                    w.closeWindow();
-                }} else {{
                     w.minimized = true;
                 }}
 
@@ -8370,6 +9822,7 @@ class ContentGuardTab(QWidget):
 
         self._build_ui()
         self._refresh_custom_domains()
+        self._refresh_custom_keywords()
         self._refresh_intercept_log()
         self._update_strict_ui()
 
@@ -8454,6 +9907,27 @@ class ContentGuardTab(QWidget):
         """Run Calm Gate / Strict Disable confirmation before weakening a guard control."""
         return self._confirm_disable(action_label)
 
+    def confirm_tamper_unlock(self, action_label: str) -> bool:
+        """Always enforce a full >=5-level Calm Gate (plus strict lock) before tamper-lock unlock."""
+        levels = max(5, min(7, int(self._cfg.get("calm_gate_levels", 5) or 5)))
+        gate = CalmGateDialog(levels=levels, action_label=action_label, parent=self)
+        res = gate.exec()
+        if res == RESULT_KEPT_GUARD:
+            self._cfg["urges_defeated"] = int(self._cfg.get("urges_defeated", 0)) + 1
+            self.data.setdefault("guard", {})["urges_defeated"] = self._cfg["urges_defeated"]
+            self.on_save()
+            self._refresh_urges_badge()
+            return False
+        if res != RESULT_UNLOCK:
+            return False
+
+        locked, _ = is_strict_locked(self._cfg)
+        mode = self._cfg.get("strict_mode", "none")
+        if not locked and mode == "none":
+            return True
+        dlg = StrictDisableDialog(self._cfg, action_label=action_label, parent=self)
+        return dlg.exec() == QDialog.DialogCode.Accepted
+
     def set_game_guard_widget(self, widget: QWidget) -> None:
         """Mount the Game Guard card into the dedicated slot below Layer 3."""
         while self._game_guard_slot.count():
@@ -8477,18 +9951,7 @@ class ContentGuardTab(QWidget):
 
     def update_shorts_usage(self, usage: dict) -> None:
         """Update synced today's short-form watch time summary and persist reference."""
-        src = usage if isinstance(usage, dict) else {}
-        clean: dict = {"date": str(src.get("date", "") or "")[:32]}
-        for plat in SHORTS_PLATFORMS:
-            raw = src.get(plat, 0)
-            if isinstance(raw, bool):
-                val = 0
-            else:
-                try:
-                    val = max(0, int(raw))
-                except (TypeError, ValueError):
-                    val = 0
-            clean[plat] = val
+        clean, _was_reset = normalize_shorts_usage_for_today(usage)
         self._cfg["shorts_usage_today"] = clean
         if hasattr(self, "lbl_shorts_usage"):
             yt = clean["youtube_shorts"]
@@ -8880,7 +10343,108 @@ class ContentGuardTab(QWidget):
         dom_side.addStretch()
         dom_list_row.addLayout(dom_side)
         dl.addLayout(dom_list_row)
+
+        self._kw_custom_sep = QFrame()
+        self._kw_custom_sep.setFrameShape(QFrame.Shape.HLine)
+        self._kw_custom_sep.setStyleSheet(f"color: {t['border_hex']}; background-color: {t['border_hex']}; max-height: 1px;")
+        dl.addWidget(self._kw_custom_sep)
+
+        self._lbl_kw_custom_title = QLabel(tr("cg_kw_custom_title"))
+        self._lbl_kw_custom_title.setStyleSheet(f"font-weight: 700; color: {t['text_secondary']}; font-size: 12px;")
+        dl.addWidget(self._lbl_kw_custom_title)
+
+        kw_add_row = QHBoxLayout()
+        self.txt_keyword = QLineEdit()
+        self.txt_keyword.setPlaceholderText(tr("cg_kw_placeholder"))
+        self.txt_keyword.returnPressed.connect(self._add_keyword)
+        self.btn_add_keyword = QPushButton(tr("cg_btn_add_kw"))
+        self.btn_add_keyword.setObjectName("accent")
+        self.btn_add_keyword.clicked.connect(self._add_keyword)
+        kw_add_row.addWidget(self.txt_keyword, 1)
+        kw_add_row.addWidget(self.btn_add_keyword)
+        dl.addLayout(kw_add_row)
+
+        self.lbl_keyword_msg = QLabel("")
+        self.lbl_keyword_msg.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        dl.addWidget(self.lbl_keyword_msg)
+
+        kw_list_row = QHBoxLayout()
+        self.lst_keywords = QListWidget()
+        self.lst_keywords.setMaximumHeight(100)
+        kw_list_row.addWidget(self.lst_keywords, 1)
+        self.btn_rm_keyword = QPushButton(tr("cg_btn_rm_kw"))
+        self.btn_rm_keyword.clicked.connect(self._remove_keyword)
+        kw_side = QVBoxLayout()
+        kw_side.addWidget(self.btn_rm_keyword)
+        kw_side.addStretch()
+        kw_list_row.addLayout(kw_side)
+        dl.addLayout(kw_list_row)
         lay.addWidget(dom_card)
+
+        # 5b. Strict Tamper Lock & Watchdog Card
+        tamper_card = QFrame()
+        tamper_card.setObjectName("card")
+        tl = QVBoxLayout(tamper_card)
+        tl.setContentsMargins(14, 12, 14, 12)
+        tl.setSpacing(8)
+        self._lbl_tamper_title = QLabel(tr("cg_tamper_title"))
+        self._lbl_tamper_title.setStyleSheet("font-weight: 800; color: #E6C252; font-size: 14px;")
+        tl.addWidget(self._lbl_tamper_title)
+
+        self._lbl_tamper_desc = QLabel(tr("cg_tamper_desc"))
+        self._lbl_tamper_desc.setWordWrap(True)
+        self._lbl_tamper_desc.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        tl.addWidget(self._lbl_tamper_desc)
+
+        self.lbl_tamper_policy_status = QLabel(tr("cg_tamper_policy_inactive"))
+        self.lbl_tamper_policy_status.setStyleSheet("color: #cbd5e1; font-size: 12px; font-weight: 700;")
+        tl.addWidget(self.lbl_tamper_policy_status)
+
+        self.lbl_tamper_watchdog_status = QLabel(tr("cg_tamper_watchdog_inactive"))
+        self.lbl_tamper_watchdog_status.setStyleSheet("color: #cbd5e1; font-size: 12px; font-weight: 700;")
+        tl.addWidget(self.lbl_tamper_watchdog_status)
+
+        ids_grid = QGridLayout()
+        ids_grid.setSpacing(6)
+        self._lbl_edge_id = QLabel(tr("cg_tamper_edge_id"))
+        self.txt_edge_ext_id = QLineEdit(str(self._cfg.get("edge_extension_id", "")))
+        self.txt_edge_ext_id.setPlaceholderText("32-char Edge Store ID")
+        self.txt_edge_ext_id.editingFinished.connect(self._save_tamper_ext_ids)
+        self._lbl_chrome_id = QLabel(tr("cg_tamper_chrome_id"))
+        self.txt_chrome_ext_id = QLineEdit(str(self._cfg.get("chrome_extension_id", "")))
+        self.txt_chrome_ext_id.setPlaceholderText("32-char Chrome Store ID")
+        self.txt_chrome_ext_id.editingFinished.connect(self._save_tamper_ext_ids)
+        self._lbl_firefox_id = QLabel(tr("cg_tamper_firefox_id"))
+        self.txt_firefox_ext_id = QLineEdit(str(self._cfg.get("firefox_extension_id", DEFAULT_FIREFOX_EXT_ID)))
+        self.txt_firefox_ext_id.editingFinished.connect(self._save_tamper_ext_ids)
+        ids_grid.addWidget(self._lbl_edge_id, 0, 0)
+        ids_grid.addWidget(self.txt_edge_ext_id, 0, 1)
+        ids_grid.addWidget(self._lbl_chrome_id, 1, 0)
+        ids_grid.addWidget(self.txt_chrome_ext_id, 1, 1)
+        ids_grid.addWidget(self._lbl_firefox_id, 2, 0)
+        ids_grid.addWidget(self.txt_firefox_ext_id, 2, 1)
+        tl.addLayout(ids_grid)
+
+        tamper_btns = QHBoxLayout()
+        self.btn_tamper_policy_enable = QPushButton(tr("cg_btn_tamper_enable"))
+        self.btn_tamper_policy_enable.setObjectName("primary")
+        self.btn_tamper_policy_enable.clicked.connect(self._enable_browser_policy_lock)
+        self.btn_tamper_policy_disable = QPushButton(tr("cg_btn_tamper_disable"))
+        self.btn_tamper_policy_disable.setObjectName("warn")
+        self.btn_tamper_policy_disable.clicked.connect(self._disable_browser_policy_lock)
+        self.btn_watchdog_toggle = QPushButton(tr("cg_btn_watchdog_install"))
+        self.btn_watchdog_toggle.clicked.connect(self._toggle_watchdog_service)
+        tamper_btns.addWidget(self.btn_tamper_policy_enable)
+        tamper_btns.addWidget(self.btn_tamper_policy_disable)
+        tamper_btns.addWidget(self.btn_watchdog_toggle)
+        tamper_btns.addStretch()
+        tl.addLayout(tamper_btns)
+
+        self.lbl_tamper_msg = QLabel("")
+        self.lbl_tamper_msg.setWordWrap(True)
+        self.lbl_tamper_msg.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        tl.addWidget(self.lbl_tamper_msg)
+        lay.addWidget(tamper_card)
 
         # 6. Anti-Bypass / Strict Mode
         strict_card = QFrame()
@@ -9036,6 +10600,7 @@ class ContentGuardTab(QWidget):
             self.doh_banner.setVisible(False)
 
         self._refresh_bridge_ui()
+        self._refresh_tamper_ui()
         self.refresh_urges_badge()
         self._tick_lock_label()
 
@@ -9093,6 +10658,10 @@ class ContentGuardTab(QWidget):
     def _set_sys_buttons_enabled(self, enabled: bool) -> None:
         self.btn_apply_sys.setEnabled(enabled)
         self.btn_remove_sys.setEnabled(enabled)
+        if hasattr(self, "btn_tamper_policy_enable"):
+            self.btn_tamper_policy_enable.setEnabled(enabled)
+        if hasattr(self, "btn_tamper_policy_disable"):
+            self.btn_tamper_policy_disable.setEnabled(enabled)
 
     def _cleanup_helper_tmp(self) -> None:
         tmp = self._helper_tmp_file
@@ -9206,8 +10775,22 @@ class ContentGuardTab(QWidget):
 
         if not ok:
             self._set_sys_banner(detail, "error")
+            if ctx.get("is_tamper_policy") and hasattr(self, "lbl_tamper_msg"):
+                self.lbl_tamper_msg.setText(detail)
+                self.lbl_tamper_msg.setStyleSheet(f"color: {get_theme()['danger_text']}; font-size: 12px;")
             if show_dialog:
                 QMessageBox.warning(self, "Content Guard — Action Failed", detail)
+            return
+
+        if ctx.get("is_tamper_policy"):
+            enabled_after = bool(ctx.get("tamper_enable", False))
+            self._cfg["tamper_lock_enabled"] = enabled_after
+            self.on_save()
+            self._refresh_tamper_ui()
+            if hasattr(self, "lbl_tamper_msg"):
+                self.lbl_tamper_msg.setText(detail)
+                self.lbl_tamper_msg.setStyleSheet(f"color: {get_theme()['ok_text']}; font-size: 12px;")
+            self._set_sys_banner(detail, "success")
             return
 
         # Verify live runtime state after helper reports success
@@ -9272,12 +10855,31 @@ class ContentGuardTab(QWidget):
         domains = self._combined_domains()
         fd, tmp_name = tempfile.mkstemp(prefix="miqat_domains_", suffix=".txt")
         tmp_file = Path(tmp_name)
-        os.chmod(tmp_file, 0o644)
+        safe_chmod(tmp_file, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write("\n".join(domains) + "\n")
         return tmp_file
 
+    def _run_windows_ps1_elevated(self, script_text: str, prefix: str = "miqat_win_") -> tuple[bool, str]:
+        fd, ps_name = tempfile.mkstemp(prefix=prefix, suffix=".ps1")
+        ps_path = Path(ps_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(script_text)
+        return run_windows_elevated_powershell(ps_path)
+
     def _apply_system_protection(self):
+        if IS_WINDOWS:
+            if not self._cfg.get("hosts_enabled", True):
+                self._set_sys_banner("Enable hosts blocklist first.", "warn")
+                return
+            tmp_file = self._write_domains_temp()
+            ok, msg = self._run_windows_ps1_elevated(
+                build_windows_hosts_script("apply", domains_file=tmp_file),
+                prefix="miqat_hosts_apply_",
+            )
+            self._set_sys_banner(msg, "success" if ok else "error")
+            self.refresh_status()
+            return
         provider = self._cfg.get("dns_provider", "cloudflare_family")
         hosts_on = self._cfg.get("hosts_enabled", True)
         conn_info = get_active_nm_connection_info()
@@ -9319,7 +10921,15 @@ class ContentGuardTab(QWidget):
         )
 
     def _remove_system_protection(self):
-        if not self._confirm_disable("remove system DNS & /etc/hosts protection"):
+        if not self._confirm_disable("remove system DNS & hosts protection"):
+            return
+        if IS_WINDOWS:
+            ok, msg = self._run_windows_ps1_elevated(
+                build_windows_hosts_script("remove"),
+                prefix="miqat_hosts_remove_",
+            )
+            self._set_sys_banner(msg, "success" if ok else "error")
+            self.refresh_status()
             return
         conn_info = get_active_nm_connection_info()
         target_conn = conn_info["uuid"] if conn_info else "auto"
@@ -9355,9 +10965,22 @@ class ContentGuardTab(QWidget):
         self.refresh_status()
 
     def _save_keywords(self):
-        raw = [k.strip().lower() for k in self.txt_keywords.text().split(",") if k.strip()]
-        self._cfg["custom_keywords"] = list(dict.fromkeys(raw))
+        raw_norm: list[str] = []
+        for item in self.txt_keywords.text().split(","):
+            norm = normalize_keyword(item)
+            if norm and norm not in raw_norm:
+                raw_norm.append(norm)
+        existing = [
+            normalize_keyword(k) for k in self._cfg.get("custom_keywords", []) if normalize_keyword(k)
+        ]
+        removed = [k for k in existing if k not in raw_norm]
+        if removed:
+            if not self._confirm_disable(f"remove blocked keyword(s): {', '.join(removed[:3])}"):
+                self.txt_keywords.setText(", ".join(self._cfg.get("custom_keywords", [])))
+                return
+        self._cfg["custom_keywords"] = raw_norm
         self.on_save()
+        self._refresh_custom_keywords()
         if self._cfg.get("kwin_guard_enabled", True):
             self._start_kwin_guard()
         self.refresh_status()
@@ -9400,13 +11023,41 @@ class ContentGuardTab(QWidget):
         self.on_save()
         self._refresh_intercept_log()
 
-    # -- Custom Domains Handlers --
+    # -- Custom Domains & Keywords Handlers --
 
     def _refresh_custom_domains(self):
         self.lst_domains.clear()
         for d in sorted(set(self._cfg.get("custom_domains", []))):
             self.lst_domains.addItem(d)
         self.chk_hosts.setText(tr("cg_chk_hosts", count=len(DEFAULT_ADULT_DOMAINS)))
+
+    def _refresh_custom_keywords(self):
+        if hasattr(self, "lst_keywords"):
+            self.lst_keywords.clear()
+            for k in sorted(set(self._cfg.get("custom_keywords", []))):
+                self.lst_keywords.addItem(k)
+        if hasattr(self, "txt_keywords"):
+            self.txt_keywords.setText(", ".join(sorted(set(self._cfg.get("custom_keywords", [])))))
+        if hasattr(self, "_lbl_kw"):
+            self._lbl_kw.setText(tr("cg_kw_lbl", count=len(DEFAULT_NSFW_KEYWORDS)))
+
+    def _sync_hosts_if_active(self) -> bool:
+        """Auto-apply /etc/hosts update when hosts protection is active in interactive sessions."""
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return False
+        if not self._cfg.get("hosts_enabled", True):
+            return False
+        if not get_hosts_status().get("active"):
+            return False
+        if self._helper_proc is not None and self._helper_proc.state() != QProcess.ProcessState.NotRunning:
+            return False
+        tmp_file = self._write_domains_temp()
+        self._run_helper_async(
+            ["apply-hosts", str(tmp_file)],
+            tmp_file=tmp_file,
+            context={"expect_dns": False, "expect_hosts": True},
+        )
+        return True
 
     def _add_domain(self):
         raw = self.txt_domain.text()
@@ -9425,9 +11076,9 @@ class ContentGuardTab(QWidget):
         self.on_save()
         self.txt_domain.clear()
         self._refresh_custom_domains()
-        self.lbl_domain_msg.setText(
-            f"Added '{norm}'. Click 'Apply System Protection' to update /etc/hosts."
-        )
+        synced = self._sync_hosts_if_active()
+        suffix = "Syncing /etc/hosts & bridge..." if synced else "Click 'Apply System Protection' to update /etc/hosts."
+        self.lbl_domain_msg.setText(f"Added '{norm}'. {suffix}")
         self.lbl_domain_msg.setStyleSheet("color: #10b981; font-size: 12px;")
 
     def _remove_domain(self):
@@ -9441,10 +11092,165 @@ class ContentGuardTab(QWidget):
         self._cfg["custom_domains"] = [d for d in custom if d != domain]
         self.on_save()
         self._refresh_custom_domains()
-        self.lbl_domain_msg.setText(
-            f"Removed '{domain}'. Click 'Apply System Protection' to sync /etc/hosts."
-        )
+        synced = self._sync_hosts_if_active()
+        suffix = "Syncing /etc/hosts & bridge..." if synced else "Click 'Apply System Protection' to sync /etc/hosts."
+        self.lbl_domain_msg.setText(f"Removed '{domain}'. {suffix}")
         self.lbl_domain_msg.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+
+    def _add_keyword(self):
+        raw = self.txt_keyword.text()
+        norm = normalize_keyword(raw)
+        if not norm:
+            self.lbl_keyword_msg.setText("Invalid keyword. Enter at least 2 characters.")
+            self.lbl_keyword_msg.setStyleSheet("color: #f87171; font-size: 12px;")
+            return
+        custom = self._cfg.setdefault("custom_keywords", [])
+        if norm in custom or norm in DEFAULT_NSFW_KEYWORDS:
+            self.lbl_keyword_msg.setText(f"'{norm}' is already in the keyword filter.")
+            self.lbl_keyword_msg.setStyleSheet("color: #f59e0b; font-size: 12px;")
+            return
+        custom.append(norm)
+        custom.sort()
+        self.on_save()
+        self.txt_keyword.clear()
+        self._refresh_custom_keywords()
+        if self._cfg.get("kwin_guard_enabled", True):
+            self._start_kwin_guard()
+        self.lbl_keyword_msg.setText(f"Added keyword '{norm}' (synced to KWin & browser bridge).")
+        self.lbl_keyword_msg.setStyleSheet("color: #10b981; font-size: 12px;")
+
+    def _remove_keyword(self):
+        item = self.lst_keywords.currentItem()
+        if not item:
+            return
+        kw = item.text().strip()
+        if not self._confirm_disable(f"remove blocked keyword '{kw}'"):
+            return
+        custom = self._cfg.get("custom_keywords", [])
+        self._cfg["custom_keywords"] = [k for k in custom if k != kw]
+        self.on_save()
+        self._refresh_custom_keywords()
+        if self._cfg.get("kwin_guard_enabled", True):
+            self._start_kwin_guard()
+        self.lbl_keyword_msg.setText(f"Removed keyword '{kw}'.")
+        self.lbl_keyword_msg.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+
+    # -- Strict Tamper Lock & Watchdog Handlers --
+
+    def _save_tamper_ext_ids(self) -> None:
+        if hasattr(self, "txt_edge_ext_id"):
+            self._cfg["edge_extension_id"] = self.txt_edge_ext_id.text().strip()
+        if hasattr(self, "txt_chrome_ext_id"):
+            self._cfg["chrome_extension_id"] = self.txt_chrome_ext_id.text().strip()
+        if hasattr(self, "txt_firefox_ext_id"):
+            val = self.txt_firefox_ext_id.text().strip() or DEFAULT_FIREFOX_EXT_ID
+            self._cfg["firefox_extension_id"] = val
+        self.on_save()
+
+    def _refresh_tamper_ui(self) -> None:
+        if not hasattr(self, "lbl_tamper_policy_status"):
+            return
+        t = get_theme()
+        ff_id = str(self._cfg.get("firefox_extension_id") or DEFAULT_FIREFOX_EXT_ID)
+        pol_status = get_browser_policy_status(firefox_ext_id=ff_id)
+        if pol_status["any_active"]:
+            self.lbl_tamper_policy_status.setText(
+                tr("cg_tamper_policy_active", browsers=", ".join(pol_status["active_browsers"]))
+            )
+            self.lbl_tamper_policy_status.setStyleSheet(f"color: {t['ok_text']}; font-size: 12px; font-weight: 700;")
+        else:
+            self.lbl_tamper_policy_status.setText(tr("cg_tamper_policy_inactive"))
+            self.lbl_tamper_policy_status.setStyleSheet(f"color: {t['text_secondary']}; font-size: 12px; font-weight: 700;")
+
+        wd_status = get_watchdog_status()
+        if wd_status["installed"]:
+            self.lbl_tamper_watchdog_status.setText(
+                tr("cg_tamper_watchdog_active", path=wd_status["path"])
+            )
+            self.lbl_tamper_watchdog_status.setStyleSheet(f"color: {t['ok_text']}; font-size: 12px; font-weight: 700;")
+            self.btn_watchdog_toggle.setText(tr("cg_btn_watchdog_remove"))
+        else:
+            self.lbl_tamper_watchdog_status.setText(tr("cg_tamper_watchdog_inactive"))
+            self.lbl_tamper_watchdog_status.setStyleSheet(f"color: {t['text_secondary']}; font-size: 12px; font-weight: 700;")
+            self.btn_watchdog_toggle.setText(tr("cg_btn_watchdog_install"))
+
+    def _write_policy_bundle_temp(self) -> Path:
+        self._save_tamper_ext_ids()
+        bundle = build_browser_policy_bundle(self._cfg)
+        fd, tmp_name = tempfile.mkstemp(prefix="miqat_policy_", suffix=".json")
+        tmp_file = Path(tmp_name)
+        safe_chmod(tmp_file, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(bundle, fh, indent=2)
+            fh.write("\n")
+        return tmp_file
+
+    def _enable_browser_policy_lock(self) -> None:
+        if IS_WINDOWS:
+            self._save_tamper_ext_ids()
+            bundle = build_browser_policy_bundle(self._cfg, detected={"edge": True, "chrome": True, "firefox": True})
+            ok, msg = self._run_windows_ps1_elevated(
+                build_windows_policy_ps1(bundle, remove=False),
+                prefix="miqat_pol_apply_",
+            )
+            if ok:
+                self._cfg["tamper_lock_enabled"] = True
+                self.on_save()
+            self.lbl_tamper_msg.setText(msg)
+            self._refresh_tamper_ui()
+            return
+        tmp_file = self._write_policy_bundle_temp()
+        self._run_helper_async(
+            ["apply-browser-policy", str(tmp_file)],
+            tmp_file=tmp_file,
+            context={"is_tamper_policy": True, "tamper_enable": True},
+        )
+
+    def _disable_browser_policy_lock(self) -> None:
+        if not self.confirm_tamper_unlock("remove Browser Policy Tamper Lock"):
+            return
+        ff_id = str(self._cfg.get("firefox_extension_id") or DEFAULT_FIREFOX_EXT_ID)
+        if IS_WINDOWS:
+            ok, msg = self._run_windows_ps1_elevated(
+                build_windows_policy_ps1(None, remove=True, firefox_ext_id=ff_id),
+                prefix="miqat_pol_remove_",
+            )
+            if ok:
+                self._cfg["tamper_lock_enabled"] = False
+                self.on_save()
+            self.lbl_tamper_msg.setText(msg)
+            self._refresh_tamper_ui()
+            return
+        self._run_helper_async(
+            ["remove-browser-policy", ff_id],
+            tmp_file=None,
+            context={"is_tamper_policy": True, "tamper_enable": False},
+        )
+
+    def _toggle_watchdog_service(self) -> None:
+        wd = get_watchdog_status()
+        t = get_theme()
+        if wd["installed"]:
+            if not self.confirm_tamper_unlock("remove Miqat Watchdog Service"):
+                return
+            ok, msg = remove_watchdog_service()
+            if ok:
+                self._cfg["watchdog_enabled"] = False
+                self.on_save()
+            self.lbl_tamper_msg.setText(msg)
+            self.lbl_tamper_msg.setStyleSheet(
+                f"color: {t['ok_text'] if ok else t['danger_text']}; font-size: 12px;"
+            )
+        else:
+            ok, msg = install_watchdog_service()
+            if ok:
+                self._cfg["watchdog_enabled"] = True
+                self.on_save()
+            self.lbl_tamper_msg.setText(msg)
+            self.lbl_tamper_msg.setStyleSheet(
+                f"color: {t['ok_text'] if ok else t['danger_text']}; font-size: 12px;"
+            )
+        self._refresh_tamper_ui()
 
     # -- Layer 3 Handlers (X / Twitter Extension) --
 
@@ -9514,9 +11320,9 @@ class ContentGuardTab(QWidget):
         )
         self.lbl_doh_title.setStyleSheet(f"color: {t['warning_text']}; font-weight: 800; border: none;")
         self.lbl_doh_body.setStyleSheet(f"color: {t['warning_text']}; font-size: 12px; border: none;")
-        for h in (self._lbl_l1_title, self._lbl_l2_title, self._lbl_l3_title, self._lbl_dom_title, self._lbl_strict_title):
+        for h in (self._lbl_l1_title, self._lbl_l2_title, self._lbl_l3_title, self._lbl_dom_title, self._lbl_tamper_title, self._lbl_strict_title):
             h.setStyleSheet(f"font-weight: 800; color: {t['primary']}; font-size: 14px;")
-        for m in (self.lbl_conn_info, self._lbl_kw, self._lbl_x_hint, self._lbl_bridge_hdr, self._lbl_shorts_hdr, self.lbl_domain_msg):
+        for m in (self.lbl_conn_info, self._lbl_kw, self._lbl_kw_custom_title, self._lbl_tamper_desc, self._lbl_x_hint, self._lbl_bridge_hdr, self._lbl_shorts_hdr, self.lbl_domain_msg, self.lbl_keyword_msg, self.lbl_tamper_msg):
             m.setStyleSheet(f"color: {t['text_secondary']}; font-size: 12px;")
         self._lbl_log.setStyleSheet(f"color: {t['text_secondary']}; font-size: 12px; font-weight: 700;")
         self._lbl_x_rem.setStyleSheet(f"color: {t['warning_text']}; font-size: 11.5px; font-weight: 600;")
@@ -9524,6 +11330,7 @@ class ContentGuardTab(QWidget):
         self.lbl_shorts_usage.setStyleSheet(f"color: {t['text']}; font-size: 12px;")
         self._bridge_sep.setStyleSheet(f"color: {t['border_hex']}; background-color: {t['border_hex']}; max-height: 1px;")
         self._shorts_sep.setStyleSheet(f"color: {t['border_hex']}; background-color: {t['border_hex']}; max-height: 1px;")
+        self._kw_custom_sep.setStyleSheet(f"color: {t['border_hex']}; background-color: {t['border_hex']}; max-height: 1px;")
         self.sys_status_banner.setStyleSheet(
             f"QFrame#sysStatusBanner {{ background-color: {t['surface']}; border: 1px solid {t['border']}; border-radius: 8px; }}"
         )
@@ -9571,6 +11378,18 @@ class ContentGuardTab(QWidget):
         self._lbl_dom_title.setText(tr("cg_domains_title"))
         self.btn_add_domain.setText(tr("cg_btn_add_domain"))
         self.btn_rm_domain.setText(tr("cg_btn_rm_domain"))
+        self._lbl_kw_custom_title.setText(tr("cg_kw_custom_title"))
+        self.txt_keyword.setPlaceholderText(tr("cg_kw_placeholder"))
+        self.btn_add_keyword.setText(tr("cg_btn_add_kw"))
+        self.btn_rm_keyword.setText(tr("cg_btn_rm_kw"))
+        self._lbl_tamper_title.setText(tr("cg_tamper_title"))
+        self._lbl_tamper_desc.setText(tr("cg_tamper_desc"))
+        self._lbl_edge_id.setText(tr("cg_tamper_edge_id"))
+        self._lbl_chrome_id.setText(tr("cg_tamper_chrome_id"))
+        self._lbl_firefox_id.setText(tr("cg_tamper_firefox_id"))
+        self.btn_tamper_policy_enable.setText(tr("cg_btn_tamper_enable"))
+        self.btn_tamper_policy_disable.setText(tr("cg_btn_tamper_disable"))
+        self._refresh_tamper_ui()
         self._lbl_strict_title.setText(tr("cg_strict_title"))
         self._lbl_strict_mode.setText(tr("cg_strict_mode_lbl"))
         self.cmb_strict.setItemText(0, tr("cg_strict_off"))

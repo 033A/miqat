@@ -8,7 +8,14 @@ import uuid
 from pathlib import Path
 
 from PyQt6.QtCore import QEventLoop, QObject, Qt, QTimer, pyqtClassInfo, pyqtSignal, pyqtSlot
-from PyQt6.QtDBus import QDBusConnection, QDBusMessage
+try:
+    from PyQt6.QtDBus import QDBusConnection, QDBusMessage  # type: ignore[import-not-found]
+
+    HAS_QT_DBUS = True
+except Exception:
+    QDBusConnection = None  # type: ignore[assignment]
+    QDBusMessage = None  # type: ignore[assignment]
+    HAS_QT_DBUS = False
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -29,14 +36,34 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from i18n import tr
+from platform_utils import IS_WINDOWS, get_data_dir
 from ui_theme import get_theme
 
-APP_DIR = Path.home() / ".local" / "share" / "miqat"
+APP_DIR = get_data_dir()
 BRIDGE_IFACE = "org.ammanschedule.FocusBridge"
 BRIDGE_PATH = "/Bridge"
 LIST_PLUGIN = "amman_focus_list"
 LOCK_PLUGIN = "amman_focus_lock"
 UNLOCK_PLUGIN = "amman_focus_unlock"
+
+PROTECTED_BROWSER_PROCESSES: tuple[str, ...] = (
+    "msedge",
+    "microsoft-edge",
+    "chrome",
+    "google-chrome",
+    "chromium",
+    "firefox",
+    "brave",
+    "brave-browser",
+)
+
+
+def is_browser_window_class(cls: str) -> bool:
+    """Return True if a window class or process name belongs to a protected browser."""
+    low = str(cls or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in PROTECTED_BROWSER_PROCESSES)
 
 DEFAULT_WORKPLACES = [
     {
@@ -165,32 +192,45 @@ class KWinFocusManager(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         APP_DIR.mkdir(parents=True, exist_ok=True)
-        self.bus = QDBusConnection.sessionBus()
+        self.bus = None
         self.service_name = f"org.ammanschedule.FocusBridge.p{os.getpid()}"
         self.bridge = _KWinBridge()
-        self.bus.registerService(self.service_name)
-        self.bus.registerObject(
-            BRIDGE_PATH,
-            self.bridge,
-            QDBusConnection.RegisterOption.ExportAllSlots,
-        )
+        if not IS_WINDOWS and HAS_QT_DBUS and QDBusConnection is not None:
+            try:
+                bus = QDBusConnection.sessionBus()
+                if bus is not None and bus.isConnected():
+                    self.bus = bus
+                    self.bus.registerService(self.service_name)
+                    self.bus.registerObject(
+                        BRIDGE_PATH,
+                        self.bridge,
+                        QDBusConnection.RegisterOption.ExportAllSlots,
+                    )
+            except Exception:
+                self.bus = None
         self.is_locked = False
         self._lock_script_id: int | None = None
         self._restore_ids: list[str] = []
         atexit.register(self.unlock)
 
     def _dbus_call(self, path: str, iface: str, method: str, args: list | None = None):
+        if self.bus is None or QDBusMessage is None:
+            return None
         msg = QDBusMessage.createMethodCall("org.kde.KWin", path, iface, method)
         if args:
             msg.setArguments(args)
         return self.bus.call(msg)
 
     def _unload_script(self, plugin_name: str, script_id: int | None = None):
+        if self.bus is None:
+            return
         if script_id is not None and script_id >= 0:
             self._dbus_call(f"/Scripting/Script{script_id}", "org.kde.kwin.Script", "stop")
         self._dbus_call("/Scripting", "org.kde.kwin.Scripting", "unloadScript", [plugin_name])
 
     def _load_and_run_js(self, js_code: str, filename: str, plugin_name: str) -> int:
+        if self.bus is None or QDBusMessage is None:
+            return -1
         self._unload_script(plugin_name)
         js_path = APP_DIR / filename
         js_path.write_text(js_code, encoding="utf-8")
@@ -198,7 +238,7 @@ class KWinFocusManager(QObject):
         reply = self._dbus_call(
             "/Scripting", "org.kde.kwin.Scripting", "loadScript", [str(js_path), plugin_name]
         )
-        if reply.type() == QDBusMessage.MessageType.ErrorMessage or not reply.arguments():
+        if reply is None or reply.type() == QDBusMessage.MessageType.ErrorMessage or not reply.arguments():
             return -1
 
         script_id = int(reply.arguments()[0])
@@ -206,13 +246,15 @@ class KWinFocusManager(QObject):
             return -1
 
         run_reply = self._dbus_call(f"/Scripting/Script{script_id}", "org.kde.kwin.Script", "run")
-        if run_reply.type() == QDBusMessage.MessageType.ErrorMessage:
+        if run_reply is not None and run_reply.type() == QDBusMessage.MessageType.ErrorMessage:
             alt = self._dbus_call(f"/{script_id}", "org.kde.kwin.Script", "run")
-            if alt.type() == QDBusMessage.MessageType.ErrorMessage:
+            if alt is not None and alt.type() == QDBusMessage.MessageType.ErrorMessage:
                 self._dbus_call("/Scripting", "org.kde.kwin.Scripting", "start")
         return script_id
 
     def list_windows(self, timeout_ms: int = 1200) -> list[dict]:
+        if self.bus is None:
+            return []
         self_pid = os.getpid()
         js = f"""
         (function () {{
@@ -379,6 +421,9 @@ class KWinFocusManager(QObject):
                         active = false;
                         return;
                     }}
+                    // Focus Lock only minimizes non-allowed desktop windows.
+                    // Never close or kill browser processes (tab closing is delegated
+                    // to the Miqat Guard MV3 extension over the localhost bridge).
                     for (var i = 0; i < wins.length; i++) {{
                         var w = wins[i];
                         if (!isAllowed(w) && !w.minimized) {{

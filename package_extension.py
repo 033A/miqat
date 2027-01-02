@@ -25,7 +25,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-DIST_DIR = Path.home() / ".local" / "share" / "miqat" / "dist"
+from platform_utils import get_data_dir
+
+DIST_DIR = get_data_dir() / "dist"
 MIRROR_DIST_DIR = Path.home() / "projects" / "miqat" / "dist"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
